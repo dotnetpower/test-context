@@ -54,9 +54,13 @@ export class WorkspaceRegistry {
     refresh = false,
   ): Promise<WorkspaceSpec[]> {
     let forceRefresh = refresh;
+    const listDeadline = Date.now() + 10_000;
     for (let attempt = 0; attempt < 16; attempt += 1) {
       if (token.isCancellationRequested) {
         throw new RequestCancelledError();
+      }
+      if (attempt > 0 && Date.now() >= listDeadline) {
+        break;
       }
       if (forceRefresh) {
         this.bumpGeneration();
@@ -129,12 +133,27 @@ export class WorkspaceRegistry {
       let wakeGen: (() => void) | undefined;
       let superseded = false;
       let result: WorkspaceSpec[] | undefined;
+      let waiterReleased = false;
       fetchState.waiters += 1;
+      const releaseWaiter = (): void => {
+        if (waiterReleased) {
+          return;
+        }
+        waiterReleased = true;
+        fetchState.waiters = Math.max(0, fetchState.waiters - 1);
+        // If every waiter has left (e.g. cancelled) before this specific fetch settled, cancel
+        // and discard it synchronously so later callers never join an orphaned stalled fetch.
+        if (fetchState.waiters === 0 && this.inFlight === fetchState) {
+          this.inFlight = undefined;
+          fetchState.cancel();
+        }
+      };
       try {
         result = await Promise.race([
           fetchState.promise,
           new Promise<never>((_resolve, reject) => {
             cancelSub = token.onCancellationRequested(() => {
+              releaseWaiter();
               reject(new RequestCancelledError());
             });
           }),
@@ -160,13 +179,7 @@ export class WorkspaceRegistry {
         if (wakeGen) {
           this.genWaiters.delete(wakeGen);
         }
-        fetchState.waiters = Math.max(0, fetchState.waiters - 1);
-        // If every waiter has left (e.g. cancelled) before this specific fetch settled, cancel
-        // and discard it so later callers never join an orphaned stalled fetch.
-        if (fetchState.waiters === 0 && this.inFlight === fetchState) {
-          this.inFlight = undefined;
-          fetchState.cancel();
-        }
+        releaseWaiter();
       }
       // If an invalidation or newer refresh occurred while awaiting, retry immediately without
       // waiting for the stalled older fetch to finish.
@@ -268,8 +281,17 @@ export function workspaceCandidates(
       pushUnique(p);
     }
   }
+  const MAX_INACTIVE_TABS_SCANNED = 64;
+  let scannedTabs = 0;
   for (const group of vscode.window.tabGroups?.all ?? []) {
+    if (scannedTabs >= MAX_INACTIVE_TABS_SCANNED) {
+      break;
+    }
     for (const tab of group.tabs) {
+      if (scannedTabs >= MAX_INACTIVE_TABS_SCANNED) {
+        break;
+      }
+      scannedTabs += 1;
       const input = tab.input as { uri?: vscode.Uri } | undefined;
       if (input?.uri) {
         for (const p of uriCandidatePaths(input.uri)) {
@@ -289,12 +311,22 @@ export function parseWorkspaceSpec(value: unknown): WorkspaceSpec {
     throw new Error('Invalid workspace specification entry.');
   }
   const record = value as Record<string, unknown>;
-  if (typeof record.root !== 'string' || !Array.isArray(record.scopes) || !Array.isArray(record.globs)) {
+  if (
+    typeof record.root !== 'string' ||
+    record.root.length === 0 ||
+    record.root.length > 4096 ||
+    !Array.isArray(record.scopes) ||
+    !Array.isArray(record.globs)
+  ) {
     throw new Error('Workspace specification is missing root, scopes, or globs.');
   }
   return {
     root: record.root,
-    scopes: record.scopes.filter((s): s is string => typeof s === 'string'),
-    globs: record.globs.filter((g): g is string => typeof g === 'string'),
+    scopes: record.scopes
+      .filter((s): s is string => typeof s === 'string' && s.length <= 1024)
+      .slice(0, 256),
+    globs: record.globs
+      .filter((g): g is string => typeof g === 'string' && g.length <= 1024)
+      .slice(0, 256),
   };
 }

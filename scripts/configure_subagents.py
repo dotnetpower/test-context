@@ -201,8 +201,11 @@ def _extract_md_tail_after_managed_block(tail: str) -> str:
     return "".join(lines[idx:])
 
 
+_MAX_AGENT_CONFIG_BYTES = 8 * 1024 * 1024
+
+
 def patch_yaml_agent(path: Path) -> bool:
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > _MAX_AGENT_CONFIG_BYTES:
         return False
     original = path.read_text(encoding="utf-8")
     updated = original
@@ -483,7 +486,7 @@ def patch_yaml_agent(path: Path) -> bool:
 
 
 def patch_explore_agent_md(path: Path) -> bool:
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > _MAX_AGENT_CONFIG_BYTES:
         return False
     original = path.read_text(encoding="utf-8")
     updated = original
@@ -579,10 +582,13 @@ def discover_definition_dirs(home: Path) -> list[Path]:
     found: list[Path] = []
     seen: set[Path] = set()
     for pattern in patterns:
-        for candidate in sorted(home.glob(pattern)):
-            if candidate.is_dir() and candidate not in seen:
+        batch: list[Path] = []
+        for candidate in home.glob(pattern):
+            if candidate not in seen and candidate.is_dir():
                 seen.add(candidate)
-                found.append(candidate)
+                batch.append(candidate)
+        batch.sort()
+        found.extend(batch)
     return found
 
 
@@ -595,10 +601,13 @@ def discover_explore_md_files(home: Path) -> list[Path]:
     found: list[Path] = []
     seen: set[Path] = set()
     for pattern in patterns:
-        for candidate in sorted(home.glob(pattern)):
-            if candidate.is_file() and candidate not in seen:
+        batch: list[Path] = []
+        for candidate in home.glob(pattern):
+            if candidate not in seen and candidate.is_file():
                 seen.add(candidate)
-                found.append(candidate)
+                batch.append(candidate)
+        batch.sort()
+        found.extend(batch)
     return found
 
 

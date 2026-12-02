@@ -6,6 +6,9 @@ pub(super) fn environment_fingerprint(spec: &Spec) -> String {
 }
 
 pub(super) fn is_pytest_collection_override_token(a: &str) -> bool {
+    if !a.starts_with('-') {
+        return false;
+    }
     matches!(
         a,
         "-o" | "--override-ini"
@@ -89,19 +92,29 @@ pub(super) fn pytest_cmd_arg_start(configured_pytest_cmd: &[String]) -> usize {
 
 /// Splits `PYTEST_ADDOPTS` / `addopts=` values using pytest/POSIX `shlex.split`-compatible quoting
 /// so `-k 'not --collect-only'` stays a single argument token instead of splitting into options!
-pub(super) fn split_pytest_shlex(raw: &str) -> Vec<String> {
+pub(super) fn split_pytest_shlex_checked(raw: &str) -> (Vec<String>, bool) {
+    const MAX_SHLEX_TOKENS: usize = 4096;
+    const MAX_SHLEX_TOKEN_BYTES: usize = 16 * 1024;
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_token = false;
+    let mut truncated = false;
     let mut quote: Option<char> = None;
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
+        if out.len() >= MAX_SHLEX_TOKENS {
+            truncated = true;
+            in_token = false;
+            break;
+        }
         match quote {
             Some('\'') => {
                 if c == '\'' {
                     quote = None;
-                } else {
+                } else if cur.len() < MAX_SHLEX_TOKEN_BYTES {
                     cur.push(c);
+                } else {
+                    truncated = true;
                 }
             }
             Some('"') => {
@@ -111,12 +124,21 @@ pub(super) fn split_pytest_shlex(raw: &str) -> Vec<String> {
                     if let Some(&next) = chars.peek()
                         && matches!(next, '"' | '\\' | '$' | '`')
                     {
-                        cur.push(chars.next().unwrap_or(c));
-                    } else {
+                        let ch = chars.next().unwrap_or(c);
+                        if cur.len() < MAX_SHLEX_TOKEN_BYTES {
+                            cur.push(ch);
+                        } else {
+                            truncated = true;
+                        }
+                    } else if cur.len() < MAX_SHLEX_TOKEN_BYTES {
                         cur.push(c);
+                    } else {
+                        truncated = true;
                     }
-                } else {
+                } else if cur.len() < MAX_SHLEX_TOKEN_BYTES {
                     cur.push(c);
+                } else {
+                    truncated = true;
                 }
             }
             Some(_) => unreachable!(),
@@ -131,20 +153,32 @@ pub(super) fn split_pytest_shlex(raw: &str) -> Vec<String> {
                     in_token = true;
                 } else if c == '\\' {
                     if let Some(next) = chars.next() {
-                        cur.push(next);
+                        if cur.len() < MAX_SHLEX_TOKEN_BYTES {
+                            cur.push(next);
+                        } else {
+                            truncated = true;
+                        }
                         in_token = true;
                     }
                 } else {
-                    cur.push(c);
+                    if cur.len() < MAX_SHLEX_TOKEN_BYTES {
+                        cur.push(c);
+                    } else {
+                        truncated = true;
+                    }
                     in_token = true;
                 }
             }
         }
     }
     if in_token {
-        out.push(cur);
+        if out.len() < MAX_SHLEX_TOKENS {
+            out.push(cur);
+        } else {
+            truncated = true;
+        }
     }
-    out
+    (out, truncated)
 }
 
 pub(super) fn is_pytest_two_token_option(a: &str) -> bool {
@@ -199,7 +233,10 @@ pub(super) fn has_pytest_collection_override(pytest_args: &[String], configured_
         return true;
     }
     if let Ok(addopts) = std::env::var("PYTEST_ADDOPTS") {
-        let env_toks = split_pytest_shlex(&addopts);
+        let (env_toks, truncated) = split_pytest_shlex_checked(&addopts);
+        if truncated {
+            return true;
+        }
         let env_refs: Vec<&str> = env_toks.iter().map(String::as_str).collect();
         if tokens_have_pytest_collection_override(&env_refs) {
             return true;
@@ -335,12 +372,17 @@ impl Drop for TempPyPluginDir {
     }
 }
 
-/// Returns `true` ONLY for explicit non-Python file targets (`.rs`, `.go`, frontend sources)
-/// that are NOT directories on disk (e.g. a directory named `integration.rs` containing Python
-/// tests is NOT excluded!).
+/// Returns `true` for explicit non-Python targets:
+/// - Non-directory files that are NOT `.py`, NOT pytest config files (`pytest.ini`,
+///   `pyproject.toml`, `setup.cfg`, `tox.ini`, `conftest.py`), and do NOT match configured
+///   pytest `python_files` patterns (e.g. `.rs`, `.ts`, `.tsx`, `.js`, `.css`, `.toml`, `.json`,
+///   `.md`, `.c`, `.cpp`, `.cs`, `.go`).
+/// - Directories on disk are NOT excluded here (so a directory named `integration.rs` or a
+///   directory containing gitignored Python tests still participates when collection overrides
+///   are active; see `is_non_python_only_directory` for directory-level filtering).
 pub(super) fn is_explicitly_non_python_target(
     root: &Path,
-    _graph: &DependencyGraph,
+    graph: &DependencyGraph,
     raw_target: &str,
 ) -> bool {
     let clean = raw_target
@@ -351,12 +393,125 @@ pub(super) fn is_explicitly_non_python_target(
         .trim_start_matches("./")
         .trim_end_matches('/')
         .replace('\\', "/");
-    if !clean.is_empty() && root.join(&clean).is_dir() {
+    if clean.is_empty() || clean == "." {
         return false;
     }
+    if root.join(&clean).is_dir() {
+        return false;
+    }
+    if clean.ends_with(".py") {
+        return false;
+    }
+    let file_name = Path::new(&clean)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if crate::workspace::PYTEST_CONFIG_FILES.contains(&file_name) || file_name == "conftest.py" {
+        return false;
+    }
+    if !file_name.is_empty()
+        && crate::ast_graph::matches_test_filename(file_name, &graph.test_file_patterns)
+    {
+        return false;
+    }
+    // Any known non-Python source, stylesheet, config, or document file extension.
     clean.ends_with(".rs")
         || clean.ends_with(".go")
         || crate::ast_graph::is_frontend_source_path(&clean)
+        || crate::ast_graph::is_stylesheet_path(&clean)
+        || crate::ast_graph::is_polyglot_source_path(&clean)
+        || matches!(
+            Path::new(&clean).extension().and_then(|e| e.to_str()),
+            Some(
+                "toml"
+                    | "json"
+                    | "jsonc"
+                    | "yaml"
+                    | "yml"
+                    | "md"
+                    | "txt"
+                    | "lock"
+                    | "sh"
+                    | "bash"
+                    | "zsh"
+                    | "sql"
+                    | "proto"
+                    | "graphql"
+                    | "gql"
+                    | "html"
+                    | "htm"
+                    | "xml"
+                    | "svg"
+                    | "csproj"
+                    | "sln"
+            )
+        )
+}
+
+/// Returns `true` when `raw_target` is an existing directory that contains indexed non-Python
+/// project files (e.g. `.rs`, `Cargo.toml`, frontend sources, `package.json`) and ZERO indexed
+/// `.py` files, `conftest.py`, or pytest config files under it.
+pub(super) fn is_non_python_only_directory(
+    root: &Path,
+    graph: &DependencyGraph,
+    raw_target: &str,
+) -> bool {
+    let clean = raw_target
+        .split("::")
+        .next()
+        .unwrap_or(raw_target)
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .replace('\\', "/");
+    if clean.is_empty() || clean == "." {
+        return false;
+    }
+    let full_dir = root.join(&clean);
+    if !full_dir.is_dir() {
+        return false;
+    }
+    if full_dir.join("pytest.ini").is_file()
+        || full_dir.join("conftest.py").is_file()
+        || full_dir.join("pyproject.toml").is_file()
+    {
+        return false;
+    }
+    let prefix = format!("{clean}/");
+    if graph
+        .conftest_paths
+        .iter()
+        .any(|p| p.starts_with(&prefix))
+    {
+        return false;
+    }
+    let mut saw_non_py = false;
+    for path in graph
+        .files
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .map(|(k, _)| k)
+    {
+        if path.ends_with(".py") {
+            return false;
+        }
+        let fname = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if crate::workspace::PYTEST_CONFIG_FILES.contains(&fname) {
+            return false;
+        }
+        if path.ends_with(".rs")
+            || fname == "Cargo.toml"
+            || crate::ast_graph::is_frontend_source_path(path)
+            || fname == "package.json"
+            || crate::ast_graph::is_polyglot_source_path(path)
+        {
+            saw_non_py = true;
+        }
+    }
+    saw_non_py
 }
 
 /// Runs a structured pytest `--collect-only` probe using the configured `py_cmd` verbatim (so
@@ -427,25 +582,36 @@ pub(super) fn probe_pytest_collection_structured(
     let exit_code = out.status.code().unwrap_or(1);
     let stdout_s = String::from_utf8_lossy(&out.stdout);
     let stderr_s = String::from_utf8_lossy(&out.stderr);
-    let parsed_meta: Option<(Vec<PathBuf>, BTreeSet<String>)> = std::fs::read_to_string(&out_file)
+    #[derive(serde::Deserialize)]
+    struct RawProbeMeta {
+        #[serde(default)]
+        files: Vec<String>,
+        #[serde(default)]
+        markers: Vec<String>,
+    }
+    const MAX_PROBE_META_BYTES: u64 = 16 * 1024 * 1024;
+    let parsed_meta: Option<(Vec<PathBuf>, BTreeSet<String>)> = std::fs::File::open(&out_file)
         .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .map(|val| {
-            let files: Vec<PathBuf> = val["files"]
-                .as_array()
+        .and_then(|f| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            f.take(MAX_PROBE_META_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()
+                .filter(|&n| (n as u64) <= MAX_PROBE_META_BYTES)?;
+            serde_json::from_slice::<RawProbeMeta>(&bytes).ok()
+        })
+        .map(|meta| {
+            let files: Vec<PathBuf> = meta
+                .files
                 .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .collect();
-            let markers: BTreeSet<String> = val["markers"]
-                .as_array()
+            let markers: BTreeSet<String> = meta
+                .markers
                 .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
                 .collect();
             (files, markers)
         });
@@ -1279,7 +1445,10 @@ pub(super) fn tokens_have_pytest_info_or_collect_only(tokens: &[&str]) -> bool {
             && let Some((k, val)) = iv.split_once('=')
             && k.trim() == "addopts"
         {
-            let nested = split_pytest_shlex(val);
+            let (nested, truncated) = split_pytest_shlex_checked(val);
+            if truncated {
+                return true;
+            }
             let nested_refs: Vec<&str> = nested.iter().map(String::as_str).collect();
             if tokens_have_pytest_info_or_collect_only(&nested_refs) {
                 return true;
@@ -1307,7 +1476,10 @@ pub(super) fn is_pytest_info_or_collect_only_flag_effective(
         return true;
     }
     if let Ok(addopts) = std::env::var("PYTEST_ADDOPTS") {
-        let env_toks = split_pytest_shlex(&addopts);
+        let (env_toks, truncated) = split_pytest_shlex_checked(&addopts);
+        if truncated {
+            return true;
+        }
         let env_refs: Vec<&str> = env_toks.iter().map(String::as_str).collect();
         if tokens_have_pytest_info_or_collect_only(&env_refs) {
             return true;

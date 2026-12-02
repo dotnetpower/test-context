@@ -16,6 +16,7 @@ impl DependencyGraph {
         // Reset discovery-derived state at the START of each pass before populating it below.
         self.workspace_root = Some(workspace.root.clone());
         self.discovery_budget_exceeded = false;
+        self.untrackable_data_ref_files.clear();
         self.referenced_data_dirs.clear();
         self.required_watch_dirs.clear();
         self.missing_data_ref_candidates.clear();
@@ -27,7 +28,8 @@ impl DependencyGraph {
             .sum();
         let mut pkg_to_dir: BTreeMap<String, String> = BTreeMap::new();
         let mut worklist: VecDeque<String> = VecDeque::new();
-        let mut visited_sources: BTreeSet<String> = BTreeSet::new();
+        let mut visited_sources: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for (path, node) in &self.files {
             if node.is_config {
                 let dir = Path::new(path)
@@ -45,6 +47,15 @@ impl DependencyGraph {
             }
         }
 
+        let mut pkg_json_exists_cache: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let mut c_inc_dir_exists_cache: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let mut dir_exists_cache: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let mut rs_crate_dirs_cache: std::collections::HashMap<(String, bool), Vec<String>> =
+            std::collections::HashMap::new();
+
         // True fixed-point worklist traversal bounded by workspace `max_files` and `max_source_bytes`.
         while let Some(src_path) = worklist.pop_front() {
             let Some(node) = self.files.get(&src_path) else {
@@ -53,12 +64,16 @@ impl DependencyGraph {
             if node.parsed.data_refs.is_empty() {
                 continue;
             }
-            let data_refs = node.parsed.data_refs.clone();
             let parent = Path::new(&src_path)
                 .parent()
                 .unwrap_or_else(|| Path::new(""));
             let rs_crate_dirs = if src_path.ends_with(".rs") {
-                owning_rust_crate_dirs(&src_path, &self.files)
+                let parent_key = normalize_rel_str(parent);
+                let is_build_rs = src_path == "build.rs" || src_path.ends_with("/build.rs");
+                rs_crate_dirs_cache
+                    .entry((parent_key, is_build_rs))
+                    .or_insert_with(|| owning_rust_crate_dirs(&src_path, &self.files))
+                    .clone()
             } else {
                 Vec::new()
             };
@@ -67,8 +82,13 @@ impl DependencyGraph {
                 let mut cur = Path::new(&src_path).parent();
                 while let Some(d) = cur {
                     let ds = normalize_rel_str(d);
-                    if !ds.is_empty() && workspace.root.join(&ds).join("package.json").is_file() {
-                        dirs.push(ds);
+                    if !ds.is_empty() {
+                        let has_pkg = *pkg_json_exists_cache
+                            .entry(ds.clone())
+                            .or_insert_with(|| workspace.root.join(&ds).join("package.json").is_file());
+                        if has_pkg {
+                            dirs.push(ds);
+                        }
                     }
                     cur = d.parent();
                 }
@@ -85,6 +105,7 @@ impl DependencyGraph {
                     && !node.parsed.imports.is_empty());
             let c_include_dirs: Vec<String> = if is_c_cpp_source {
                 let mut dirs = Vec::new();
+                let mut seen_dirs = std::collections::HashSet::new();
                 let mut cur: Option<&Path> = Some(parent);
                 while let Some(d) = cur {
                     for sub in ["include", "inc", "src"] {
@@ -93,7 +114,10 @@ impl DependencyGraph {
                         } else {
                             format!("{}/{sub}", normalize_rel_str(d))
                         };
-                        if workspace.root.join(&cand).is_dir() && !dirs.contains(&cand) {
+                        let is_dir = *c_inc_dir_exists_cache
+                            .entry(cand.clone())
+                            .or_insert_with(|| workspace.root.join(&cand).is_dir());
+                        if is_dir && seen_dirs.insert(cand.clone()) {
                             dirs.push(cand);
                         }
                     }
@@ -106,7 +130,7 @@ impl DependencyGraph {
             } else {
                 Vec::new()
             };
-            let cwd_raw_fs_refs: BTreeSet<&str> = node
+            let cwd_raw_fs_refs: std::collections::HashSet<&str> = node
                 .parsed
                 .defined_symbols
                 .iter()
@@ -116,47 +140,54 @@ impl DependencyGraph {
                         .or_else(|| s.strip_prefix("py_raw_fs:"))
                 })
                 .collect();
-            let url_raw_fs_refs: BTreeSet<&str> = node
+            let url_raw_fs_refs: std::collections::HashSet<&str> = node
                 .parsed
                 .defined_symbols
                 .iter()
                 .filter_map(|s| s.strip_prefix("fe_raw_url_fs:"))
                 .collect();
             let is_rs_source = src_path.ends_with(".rs");
+            let is_py_source = src_path.ends_with(".py");
             let mut candidates = BTreeSet::new();
             let mut missing_candidates = BTreeSet::new();
-            for data_ref in &data_refs {
+            for data_ref in &node.parsed.data_refs {
                 let mut ref_budget_exceeded = false;
                 let mut consider_ref = |cand_rel: String,
                                         candidates: &mut BTreeSet<String>,
                                         missing_candidates: &mut BTreeSet<String>| {
                     let p = Path::new(&cand_rel);
                     let full = workspace.root.join(p);
-                    if let Ok(sym_meta) = std::fs::symlink_metadata(&full)
-                        && sym_meta.file_type().is_symlink()
-                    {
-                        // Explicitly referenced symlink (to an in- or out-of-workspace fixture, or
-                        // even a dangling symlink): `file_stamp` refuses symlinks, so fail closed
-                        // rather than silently dropping the dependency!
-                        ref_budget_exceeded = true;
-                        return;
-                    }
-                    if !full.exists() {
-                        // C/C++ `#include <stdio.h>` or absent local headers do not disable caching
-                        // globally for unrelated Python/Rust/Frontend tests.
-                        if is_c_cpp_source {
+                    match std::fs::symlink_metadata(&full) {
+                        Ok(sym_meta) => {
+                            if sym_meta.file_type().is_symlink() {
+                                // Explicitly referenced symlink (to an in- or out-of-workspace fixture, or
+                                // even a dangling symlink): `file_stamp` refuses symlinks, so fail closed
+                                // rather than silently dropping the dependency!
+                                ref_budget_exceeded = true;
+                                return;
+                            }
+                            dir_exists_cache.insert(cand_rel.clone(), sym_meta.is_dir());
+                        }
+                        Err(_) => {
+                            // C/C++ `#include <stdio.h>` or absent local headers do not disable caching
+                            // globally for unrelated Python/Rust/Frontend tests.
+                            if is_c_cpp_source {
+                                return;
+                            }
+                            // Record absent referenced fixture paths so creating them later (e.g.
+                            // `existsSync("fixtures/ready.bin")`) is admitted by the watcher and
+                            // invalidates cached test results. If the absent target is also ignored
+                            // or excluded (e.g. `existsSync("generated/ready.bin")`), fail closed
+                            // immediately since excluded directories may not be watched.
+                            if workspace.is_excluded_or_ignored_rel(p) {
+                                if is_py_source {
+                                    return;
+                                }
+                                ref_budget_exceeded = true;
+                            }
+                            missing_candidates.insert(cand_rel);
                             return;
                         }
-                        // Record absent referenced fixture paths so creating them later (e.g.
-                        // `existsSync("fixtures/ready.bin")`) is admitted by the watcher and
-                        // invalidates cached test results. If the absent target is also ignored
-                        // or excluded (e.g. `existsSync("generated/ready.bin")`), fail closed
-                        // immediately since excluded directories may not be watched.
-                        if workspace.is_excluded_or_ignored_rel(p) {
-                            ref_budget_exceeded = true;
-                        }
-                        missing_candidates.insert(cand_rel);
-                        return;
                     }
                     if workspace.is_excluded_or_ignored_rel(p) {
                         // C/C++ files including an excluded/gitignored header must not poison
@@ -294,8 +325,12 @@ impl DependencyGraph {
                     escaped_ref_exists = true;
                 }
                 drop(consider_ref);
-                if !is_c_cpp_source && (ref_budget_exceeded || escaped_ref_exists) {
-                    self.discovery_budget_exceeded = true;
+                if !is_c_cpp_source && !is_py_source && (ref_budget_exceeded || escaped_ref_exists) {
+                    // Scope per-file untrackable data_ref issues to `src_path` rather than
+                    // disabling caching globally for unrelated tests in the workspace.
+                    // Python files rely on Zygote's runtime `sys.addaudithook` to detect actual
+                    // reads of ignored/external files rather than poisoning on string constants.
+                    self.untrackable_data_ref_files.insert(src_path.clone());
                 }
                 // Also resolve workspace package-based tsconfig `extends` (e.g. `@acme/config`,
                 // `@acme/config/base`, respecting package.json `tsconfig` and exact/wildcard `exports`).
@@ -368,25 +403,41 @@ impl DependencyGraph {
                 let full_path = workspace.root.join(rel_path);
                 // Recursively expand referenced directories (e.g. `cargo:rerun-if-changed=assets`)
                 // so all descendant files inside the directory become tracked dependencies and
-                // watch directories.
-                if full_path.is_dir() && !std::fs::symlink_metadata(&full_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                // watch directories. Skip directory expansion for Python sources whose runtime
+                // reads are audited dynamically by Zygote (avoiding watching gitignored runtime
+                // data directories mentioned as string constants in `.py` files).
+                let is_non_symlink_dir = match dir_exists_cache.get(&rel_str).copied() {
+                    Some(v) => v,
+                    None => std::fs::symlink_metadata(&full_path)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()),
+                };
+                if is_non_symlink_dir {
+                    if is_py_source {
+                        continue;
+                    }
                     self.required_watch_dirs.insert(rel_str.clone());
                     self.referenced_data_dirs.insert(rel_str.clone());
                     let mut dir_stack = vec![full_path];
                     let mut scanned = 0usize;
                     while let Some(d) = dir_stack.pop() {
                         let Ok(entries) = std::fs::read_dir(&d) else {
-                            self.discovery_budget_exceeded = true;
+                            if !is_py_source {
+                                self.untrackable_data_ref_files.insert(src_path.clone());
+                            }
                             continue;
                         };
                         for ent_res in entries {
                             let Ok(ent) = ent_res else {
-                                self.discovery_budget_exceeded = true;
+                                if !is_py_source {
+                                    self.untrackable_data_ref_files.insert(src_path.clone());
+                                }
                                 continue;
                             };
                             scanned += 1;
                             if scanned > policy.max_files.max(4_096) {
-                                self.discovery_budget_exceeded = true;
+                                if !is_py_source {
+                                    self.untrackable_data_ref_files.insert(src_path.clone());
+                                }
                                 dir_stack.clear();
                                 break;
                             }
@@ -395,8 +446,10 @@ impl DependencyGraph {
                             };
                             if ft.is_symlink() {
                                 // A build script watching `assets` may read a symlinked file/dir
-                                // beneath it: fail closed rather than silently skipping symlinks.
-                                self.discovery_budget_exceeded = true;
+                                // beneath it: fail closed for tests depending on `src_path`.
+                                if !is_py_source {
+                                    self.untrackable_data_ref_files.insert(src_path.clone());
+                                }
                                 continue;
                             }
                             let ep = ent.path();
@@ -406,8 +459,10 @@ impl DependencyGraph {
                             if workspace.is_excluded_or_ignored_rel(erel) {
                                 // A `build.rs` watching this directory (e.g. `cargo::rerun-if-changed=assets`)
                                 // may read gitignored descendants we refuse to index; keep the
-                                // exclusion intact AND fail closed so stale Rust results are never cached.
-                                self.discovery_budget_exceeded = true;
+                                // exclusion intact AND fail closed for tests depending on `src_path`.
+                                if !is_py_source {
+                                    self.untrackable_data_ref_files.insert(src_path.clone());
+                                }
                                 continue;
                             }
                             let erel_str = normalize_rel_str(erel);
@@ -419,8 +474,13 @@ impl DependencyGraph {
                                 && let Some(st) = file_stamp(&ep)
                             {
                                 let fsz = usize::try_from(st.size).unwrap_or(usize::MAX);
+                                if fsz > policy.max_file_bytes {
+                                    if !is_py_source {
+                                        self.untrackable_data_ref_files.insert(src_path.clone());
+                                    }
+                                    continue;
+                                }
                                 if self.files.len() >= policy.max_files
-                                    || fsz > policy.max_file_bytes
                                     || total_source_bytes.saturating_add(fsz)
                                         > policy.max_source_bytes
                                 {
@@ -440,8 +500,8 @@ impl DependencyGraph {
                                     self.insert_file_bytes_with_stamp(&erel_str, &bytes, Some(st));
                                     total_source_bytes = total_source_bytes.saturating_add(blen);
                                     total_fresh += 1;
-                                } else {
-                                    self.discovery_budget_exceeded = true;
+                                } else if !is_py_source {
+                                    self.untrackable_data_ref_files.insert(src_path.clone());
                                 }
                             }
                         }
@@ -450,12 +510,16 @@ impl DependencyGraph {
                 }
                 if let Some(stamp) = file_stamp(&full_path) {
                     let fsize = usize::try_from(stamp.size).unwrap_or(usize::MAX);
+                    if fsize > policy.max_file_bytes {
+                        if !is_py_source {
+                            self.untrackable_data_ref_files.insert(src_path.clone());
+                        }
+                        continue;
+                    }
                     if self.files.len() >= policy.max_files
-                        || fsize > policy.max_file_bytes
                         || total_source_bytes.saturating_add(fsize) > policy.max_source_bytes
                     {
-                        // Fail closed: a real referenced fixture/config on disk could not be
-                        // indexed within policy budgets, so mark the graph incomplete.
+                        // Fail closed globally when workspace-wide discovery budgets are exceeded.
                         self.discovery_budget_exceeded = true;
                         continue;
                     }
@@ -498,8 +562,10 @@ impl DependencyGraph {
                     || std::fs::symlink_metadata(&full_path).is_ok()
                 {
                     // Referenced candidate exists on disk (e.g. symlink or unreadable special file)
-                    // but `file_stamp` refused to stamp it: fail closed!
-                    self.discovery_budget_exceeded = true;
+                    // but `file_stamp` refused to stamp it: fail closed for `src_path`!
+                    if !is_py_source {
+                        self.untrackable_data_ref_files.insert(src_path.clone());
+                    }
                 }
             }
             for missing_rel in missing_candidates {
@@ -545,9 +611,9 @@ impl DependencyGraph {
                             .is_some_and(|norm| self.files.contains_key(&norm));
                         // Non-`.rs` custom build scripts (e.g. `build = "scripts/build.gen"`) are
                         // valid in Cargo but not parsed as Rust for `include_str!` / `rerun-if-changed`;
-                        // fail closed whenever a custom build script is untracked OR non-`.rs`.
+                        // fail closed for tests governed by this `Cargo.toml`.
                         if !tracked || !rel_build.ends_with(".rs") {
-                            self.discovery_budget_exceeded = true;
+                            self.untrackable_data_ref_files.insert(path.clone());
                         }
                     }
                 }

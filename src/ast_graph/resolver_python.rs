@@ -18,7 +18,8 @@ pub(super) fn python_source_has_location_inspection(source: &str) -> bool {
 #[derive(Default)]
 pub(super) struct ModuleIndex {
     pub(super) module_to_files: BTreeMap<String, BTreeSet<String>>,
-    pub(super) reexports: BTreeMap<(String, String), BTreeSet<String>>,
+    pub(super) reexports:
+        std::collections::HashMap<String, std::collections::HashMap<String, BTreeSet<String>>>,
 }
 
 impl ModuleIndex {
@@ -37,15 +38,22 @@ impl ModuleIndex {
         }
         let mut index = Self {
             module_to_files,
-            reexports: BTreeMap::new(),
+            reexports: std::collections::HashMap::new(),
         };
         // Two passes to resolve nested package `__init__.py` re-exports
         let init_files: Vec<(&String, &FileNode)> = files
             .iter()
             .filter(|(path, _)| *path == "__init__.py" || path.ends_with("/__init__.py"))
             .collect();
-        for _ in 0..2 {
-            let mut next_reexports = index.reexports.clone();
+        if init_files.is_empty() {
+            return index;
+        }
+        for pass in 0..2 {
+            let mut next_reexports = if pass == 0 {
+                std::collections::HashMap::with_capacity(init_files.len())
+            } else {
+                index.reexports.clone()
+            };
             for &(path, node) in &init_files {
                 for spec in &node.parsed.imports {
                     if spec.symbols.is_empty() {
@@ -59,8 +67,10 @@ impl ModuleIndex {
                         let mut actual_targets = BTreeSet::new();
                         for t in &targets {
                             if (t == "__init__.py" || t.ends_with("/__init__.py"))
-                                && let Some(forwarded) =
-                                    index.reexports.get(&(t.clone(), sym.clone()))
+                                && let Some(forwarded) = index
+                                    .reexports
+                                    .get(t.as_str())
+                                    .and_then(|m| m.get(sym.as_str()))
                             {
                                 actual_targets.extend(forwarded.iter().cloned());
                             } else {
@@ -69,7 +79,9 @@ impl ModuleIndex {
                         }
                         if !actual_targets.is_empty() {
                             next_reexports
-                                .entry((path.clone(), sym.clone()))
+                                .entry(path.clone())
+                                .or_default()
+                                .entry(sym.clone())
                                 .or_default()
                                 .extend(actual_targets);
                         }
@@ -95,36 +107,40 @@ impl ModuleIndex {
         let mut resolved = BTreeSet::new();
         for target in &raw_targets {
             if target == "__init__.py" || target.ends_with("/__init__.py") {
-                let has_side_effects = files.get(target).is_some_and(|n| {
+                let target_node = files.get(target);
+                let has_side_effects = target_node.is_some_and(|n| {
                     n.parsed
                         .defined_symbols
-                        .iter()
-                        .any(|s| s == "py_has_top_level_code")
+                        .binary_search_by(|s| s.as_str().cmp("py_has_top_level_code"))
+                        .is_ok()
                 });
+                let target_reexports = self.reexports.get(target.as_str());
                 let mut all_symbols_accounted = true;
                 for sym in &spec.symbols {
                     if let Some(reexported_files) =
-                        self.reexports.get(&(target.clone(), sym.clone()))
+                        target_reexports.and_then(|m| m.get(sym.as_str()))
                     {
                         resolved.extend(reexported_files.iter().cloned());
-                    } else if files
-                        .get(target)
+                    } else if target_node
                         .is_some_and(|n| n.parsed.defined_symbols.binary_search(sym).is_ok())
                     {
                         resolved.insert(target.clone());
                     } else {
                         let pkg_dir = target.strip_suffix("/__init__.py").unwrap_or("");
-                        let sub_py = if pkg_dir.is_empty() {
-                            format!("{sym}.py")
-                        } else {
-                            format!("{pkg_dir}/{sym}.py")
+                        let mut cand_buf = String::with_capacity(pkg_dir.len() + sym.len() + 14);
+                        if !pkg_dir.is_empty() {
+                            cand_buf.push_str(pkg_dir);
+                            cand_buf.push('/');
+                        }
+                        cand_buf.push_str(sym);
+                        let base_len = cand_buf.len();
+                        cand_buf.push_str(".py");
+                        let has_sub = raw_targets.contains(cand_buf.as_str()) || {
+                            cand_buf.truncate(base_len);
+                            cand_buf.push_str("/__init__.py");
+                            raw_targets.contains(cand_buf.as_str())
                         };
-                        let sub_init = if pkg_dir.is_empty() {
-                            format!("{sym}/__init__.py")
-                        } else {
-                            format!("{pkg_dir}/{sym}/__init__.py")
-                        };
-                        if !raw_targets.contains(&sub_py) && !raw_targets.contains(&sub_init) {
+                        if !has_sub {
                             all_symbols_accounted = false;
                         }
                     }
@@ -150,26 +166,27 @@ impl ModuleIndex {
     ) -> BTreeSet<String> {
         let mut resolved = BTreeSet::new();
         if spec.level > 0 {
-            // Relative import from importer_path
-            let mut base_dir = Path::new(importer_path)
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .to_path_buf();
+            // Relative import from importer_path; reject impossible levels above workspace root.
+            let mut cur_dir = Path::new(importer_path).parent().unwrap_or_else(|| Path::new(""));
+            let mut stepped_past_root = false;
             for _ in 1..spec.level {
-                base_dir = base_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new(""))
-                    .to_path_buf();
+                if cur_dir.as_os_str().is_empty() {
+                    stepped_past_root = true;
+                    break;
+                }
+                cur_dir = cur_dir.parent().unwrap_or_else(|| Path::new(""));
             }
-            let target_dir = if spec.module.is_empty() {
-                base_dir
-            } else {
-                base_dir.join(spec.module.replace('.', "/"))
-            };
-            add_path_candidates(&target_dir, files, &mut resolved);
-            for sym in &spec.symbols {
-                if sym != "*" {
-                    add_path_candidates(&target_dir.join(sym), files, &mut resolved);
+            if !stepped_past_root {
+                let target_dir = if spec.module.is_empty() {
+                    cur_dir.to_path_buf()
+                } else {
+                    cur_dir.join(spec.module.replace('.', "/"))
+                };
+                add_path_candidates(&target_dir, files, &mut resolved);
+                for sym in &spec.symbols {
+                    if sym != "*" {
+                        add_path_candidates(&target_dir.join(sym), files, &mut resolved);
+                    }
                 }
             }
         } else {
@@ -178,19 +195,25 @@ impl ModuleIndex {
                 if let Some(matches) = self.module_to_files.get(&spec.module) {
                     resolved.extend(filter_by_package_locality(importer_path, matches));
                 }
+                let mod_rel = spec.module.replace('.', "/");
+                let parent_opt = Path::new(importer_path).parent();
                 // Same-directory fallback (e.g. `import helper` inside `tests/unit/test_foo.py`)
-                if let Some(parent) = Path::new(importer_path).parent() {
-                    let rel_target = parent.join(spec.module.replace('.', "/"));
+                if let Some(parent) = parent_opt {
+                    let rel_target = parent.join(&mod_rel);
                     add_path_candidates(&rel_target, files, &mut resolved);
                 }
+                let mut sub_mod = String::with_capacity(spec.module.len() + 32);
                 for sym in &spec.symbols {
                     if sym != "*" {
-                        let sub_mod = format!("{}.{}", spec.module, sym);
-                        if let Some(matches) = self.module_to_files.get(&sub_mod) {
+                        sub_mod.clear();
+                        sub_mod.push_str(&spec.module);
+                        sub_mod.push('.');
+                        sub_mod.push_str(sym);
+                        if let Some(matches) = self.module_to_files.get(sub_mod.as_str()) {
                             resolved.extend(filter_by_package_locality(importer_path, matches));
                         }
-                        if let Some(parent) = Path::new(importer_path).parent() {
-                            let rel_target = parent.join(spec.module.replace('.', "/")).join(sym);
+                        if let Some(parent) = parent_opt {
+                            let rel_target = parent.join(&mod_rel).join(sym);
                             add_path_candidates(&rel_target, files, &mut resolved);
                         }
                     }
@@ -202,7 +225,8 @@ impl ModuleIndex {
         // Add every ancestor `__init__.py` that contains executable top-level code (preserving
         // pure re-export barrel tree-shaking such as PyO3/maturin `hybrid_pkg/__init__.py`,
         // while immediately linking any `__init__.py` with side effects or newly added code!).
-        let mut ancestor_inits = Vec::new();
+        let mut ancestor_inits: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(resolved.len().min(16));
         let init_has_code = |cand: &str| -> bool {
             files.get(cand).is_some_and(|n| {
                 n.parsed
@@ -211,18 +235,21 @@ impl ModuleIndex {
                     .any(|s| s == "py_has_top_level_code")
             })
         };
+        let mut init_buf = String::with_capacity(64);
         for res_path in &resolved {
             let mut cur = Path::new(res_path).parent();
             while let Some(dir) = cur {
                 if dir.as_os_str().is_empty() {
                     if init_has_code("__init__.py") {
-                        ancestor_inits.push("__init__.py".to_string());
+                        ancestor_inits.insert("__init__.py".to_string());
                     }
                     break;
                 }
-                let init_cand = format!("{}/__init__.py", normalize_rel_str(dir));
-                if init_has_code(&init_cand) {
-                    ancestor_inits.push(init_cand);
+                init_buf.clear();
+                init_buf.push_str(&normalize_rel_str(dir));
+                init_buf.push_str("/__init__.py");
+                if init_has_code(init_buf.as_str()) {
+                    ancestor_inits.insert(init_buf.clone());
                 }
                 cur = dir.parent();
             }
@@ -272,9 +299,19 @@ pub(super) fn filter_by_package_locality(
         pythonpath_entries.iter().any(|pp| {
             let clean_pp = pp.trim_start_matches("./").trim_end_matches('/');
             clean_pp == comp
-                || clean_pp.starts_with(&format!("{comp}/"))
-                || clean_pp.ends_with(&format!("/{comp}"))
-                || clean_pp.contains(&format!("/{comp}/"))
+                || (clean_pp.starts_with(comp)
+                    && clean_pp.as_bytes().get(comp.len()) == Some(&b'/'))
+                || (clean_pp.ends_with(comp)
+                    && clean_pp
+                        .len()
+                        .checked_sub(comp.len() + 1)
+                        .and_then(|idx| clean_pp.as_bytes().get(idx))
+                        == Some(&b'/'))
+                || clean_pp.match_indices(comp).any(|(pos, _)| {
+                    pos > 0
+                        && clean_pp.as_bytes()[pos - 1] == b'/'
+                        && clean_pp.as_bytes().get(pos + comp.len()) == Some(&b'/')
+                })
         })
     };
     if let Some(importer_comp) = service_compartment(importer_path) {

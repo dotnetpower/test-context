@@ -10,8 +10,18 @@ pub(super) fn parse_cargo_test_output(
         duration_ms: duration_ms.max(1),
         ..FileXmlStats::default()
     };
-    let mut cases: Vec<(String, TestOutcome)> = Vec::new();
+    const MAX_PARSED_CASES: usize = 100_000;
+    let mut cases: Vec<(&str, TestOutcome)> = Vec::new();
+    let mut saw_compile_error = false;
     for raw_line in combined_out.lines() {
+        if !saw_compile_error
+            && (raw_line.contains("error[E") || raw_line.contains("could not compile"))
+        {
+            saw_compile_error = true;
+        }
+        if cases.len() >= MAX_PARSED_CASES {
+            continue;
+        }
         let line = raw_line.trim();
         let nextest_parsed = if let Some(after_pass) = line.strip_prefix("PASS [") {
             after_pass
@@ -41,7 +51,7 @@ pub(super) fn parse_cargo_test_output(
                     TestOutcome::Skipped => stats.skipped += 1,
                     TestOutcome::Error => stats.errors += 1,
                 }
-                cases.push((clean_nx.to_string(), nx_outcome));
+                cases.push((clean_nx, nx_outcome));
                 continue;
             }
         }
@@ -68,23 +78,25 @@ pub(super) fn parse_cargo_test_output(
         } else {
             continue;
         };
-        cases.push((test_name.to_string(), outcome));
+        cases.push((test_name, outcome));
     }
 
     let case_count = cases.len().max(1) as u64;
     let per_case_ms = (duration_ms / case_count).max(1);
-    let snippet = truncate_str(combined_out, 2048);
+    let mut snippet_cache: Option<String> = None;
+    let mut failed_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // Count short-name collisions within the file (`one::same` + `two::same`) so a passing
     // duplicate can never overwrite a failing short-name alias in `stats.node_results`.
-    let mut short_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for (full_name, _) in &cases {
+    let mut short_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(cases.len().min(256));
+    for &(full_name, _) in &cases {
         let short_name = full_name.rsplit("::").next().unwrap_or(full_name);
-        *short_counts.entry(short_name.to_string()).or_insert(0) += 1;
+        *short_counts.entry(short_name).or_insert(0) += 1;
     }
 
     for (full_name, outcome) in cases {
-        let short_name = full_name.rsplit("::").next().unwrap_or(&full_name);
+        let short_name = full_name.rsplit("::").next().unwrap_or(full_name);
         let primary_nodeid = format!("{test_file}::{short_name}");
         let full_nodeid = format!("{test_file}::{full_name}");
         let is_unique_short = short_counts.get(short_name).copied().unwrap_or(0) == 1;
@@ -94,14 +106,17 @@ pub(super) fn parse_cargo_test_output(
             } else {
                 &full_nodeid
             };
-            if !stats.failed_nodeids.contains(fail_id) {
+            if !failed_seen.contains(fail_id.as_str()) {
+                failed_seen.insert(fail_id.clone());
                 stats.failed_nodeids.push(fail_id.clone());
             }
         }
         let out_snip = if outcome.is_green() {
             String::new()
         } else {
-            snippet.clone()
+            snippet_cache
+                .get_or_insert_with(|| truncate_str(combined_out, 2048))
+                .clone()
         };
         if is_unique_short {
             stats.node_results.insert(
@@ -131,7 +146,7 @@ pub(super) fn parse_cargo_test_output(
     // or segfaulted the test binary after an earlier test passed), record an explicit error so
     // the file can NEVER report or cache as passed.
     if stats.failed == 0 && stats.errors == 0 && !overall_success {
-        if combined_out.contains("error[E") || combined_out.contains("could not compile") {
+        if saw_compile_error {
             stats.errors = 1;
         } else {
             stats.failed = 1;
@@ -148,24 +163,44 @@ pub(super) fn demux_cargo_lib_output(
     duration_ms: u64,
     overall_success: bool,
 ) -> BTreeMap<String, FileXmlStats> {
-    let mut prefixes: Vec<(String, String)> = lib_files
+    const MAX_PARSED_CASES: usize = 100_000;
+    let mut prefixes: Vec<(String, &str)> = lib_files
         .iter()
-        .filter_map(|tf| rust_module_filter_for_file(tf).map(|pfx| (pfx, tf.clone())))
+        .filter_map(|tf| rust_module_filter_for_file(tf).map(|pfx| (pfx, tf.as_str())))
         .collect();
     // Longest module prefix first so nested submodules (`engine::parser::`) match before parent (`engine::`)
-    prefixes.sort_by_key(|(pfx, _)| std::cmp::Reverse(pfx.len()));
-    let fallback_lib = lib_files
+    prefixes.sort_unstable_by_key(|(pfx, _)| std::cmp::Reverse(pfx.len()));
+    // Bucket prefixes by their first `::` segment for O(1) lookup per test case instead of
+    // O(cases * lib_files) linear scanning across large crates.
+    let mut by_first_seg: std::collections::HashMap<&str, Vec<(&str, &str)>> =
+        std::collections::HashMap::with_capacity(prefixes.len());
+    let mut unbucketed: Vec<(&str, &str)> = Vec::new();
+    for (pfx, tf) in &prefixes {
+        if let Some((first_seg, _)) = pfx.split_once("::") {
+            by_first_seg
+                .entry(first_seg)
+                .or_default()
+                .push((pfx.as_str(), *tf));
+        } else {
+            unbucketed.push((pfx.as_str(), *tf));
+        }
+    }
+    let fallback_lib: Option<&str> = lib_files
         .iter()
         .find(|tf| tf.ends_with("src/lib.rs"))
-        .cloned();
+        .map(String::as_str);
 
-    let mut raw_cases_by_file: BTreeMap<String, Vec<(String, TestOutcome)>> = BTreeMap::new();
+    let mut raw_cases_by_file: std::collections::HashMap<&str, Vec<(&str, TestOutcome)>> =
+        std::collections::HashMap::with_capacity(lib_files.len());
     for tf in lib_files {
-        raw_cases_by_file.insert(tf.clone(), Vec::new());
+        raw_cases_by_file.insert(tf.as_str(), Vec::new());
     }
 
     let mut total_cases = 0usize;
     for raw_line in combined_out.lines() {
+        if total_cases >= MAX_PARSED_CASES {
+            break;
+        }
         let line = raw_line.trim();
         let Some(rest) = line.strip_prefix("test ") else {
             continue;
@@ -187,34 +222,47 @@ pub(super) fn demux_cargo_lib_output(
         } else {
             continue;
         };
-        let matched_file = prefixes
-            .iter()
-            .find(|(pfx, _)| test_name.starts_with(pfx.as_str()))
-            .map(|(_, tf)| tf.clone())
-            .or_else(|| fallback_lib.clone());
+        let matched_file = test_name
+            .split_once("::")
+            .and_then(|(first_seg, _)| by_first_seg.get(first_seg))
+            .and_then(|bucket| {
+                bucket
+                    .iter()
+                    .find(|(pfx, _)| test_name.starts_with(*pfx))
+                    .map(|(_, tf)| *tf)
+            })
+            .or_else(|| {
+                unbucketed
+                    .iter()
+                    .find(|(pfx, _)| test_name.starts_with(*pfx))
+                    .map(|(_, tf)| *tf)
+            })
+            .or(fallback_lib);
         if let Some(tf) = matched_file
-            && let Some(bucket) = raw_cases_by_file.get_mut(&tf)
+            && let Some(bucket) = raw_cases_by_file.get_mut(tf)
         {
-            bucket.push((test_name.to_string(), outcome));
+            bucket.push((test_name, outcome));
             total_cases += 1;
         }
     }
 
     let per_case_ms = (duration_ms / (total_cases.max(1) as u64)).max(1);
-    let snippet = truncate_str(combined_out, 2048);
+    let mut snippet_cache: Option<String> = None;
     let mut result = BTreeMap::new();
 
     for tf in lib_files {
-        let cases = raw_cases_by_file.remove(tf).unwrap_or_default();
+        let cases = raw_cases_by_file.remove(tf.as_str()).unwrap_or_default();
         let file_dur = (per_case_ms * (cases.len().max(1) as u64)).max(1);
         let mut stats = FileXmlStats {
             duration_ms: file_dur,
             ..FileXmlStats::default()
         };
-        let mut short_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for (full_name, _) in &cases {
+        let mut failed_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut short_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(cases.len().min(256));
+        for &(full_name, _) in &cases {
             let short_name = full_name.rsplit("::").next().unwrap_or(full_name);
-            *short_counts.entry(short_name.to_string()).or_insert(0) += 1;
+            *short_counts.entry(short_name).or_insert(0) += 1;
         }
         for (full_name, outcome) in cases {
             match outcome {
@@ -223,7 +271,7 @@ pub(super) fn demux_cargo_lib_output(
                 TestOutcome::Skipped => stats.skipped += 1,
                 TestOutcome::Error => stats.errors += 1,
             }
-            let short_name = full_name.rsplit("::").next().unwrap_or(&full_name);
+            let short_name = full_name.rsplit("::").next().unwrap_or(full_name);
             let primary_nodeid = format!("{tf}::{short_name}");
             let full_nodeid = format!("{tf}::{full_name}");
             let is_unique_short = short_counts.get(short_name).copied().unwrap_or(0) == 1;
@@ -233,14 +281,17 @@ pub(super) fn demux_cargo_lib_output(
                 } else {
                     &full_nodeid
                 };
-                if !stats.failed_nodeids.contains(fail_id) {
+                if !failed_seen.contains(fail_id.as_str()) {
+                    failed_seen.insert(fail_id.clone());
                     stats.failed_nodeids.push(fail_id.clone());
                 }
             }
             let out_snip = if outcome.is_green() {
                 String::new()
             } else {
-                snippet.clone()
+                snippet_cache
+                    .get_or_insert_with(|| truncate_str(combined_out, 2048))
+                    .clone()
             };
             if is_unique_short {
                 stats.node_results.insert(
@@ -406,8 +457,24 @@ pub(super) fn apply_cargo_exec_env(cmd: &mut Command, source_label: &str) {
         .env_remove("TCTX_LARGE_ROOT_IDLE_TIMEOUT_SECS")
         .env_remove("TCTX_MAX_RESIDENT_ROOTS")
         .env_remove("TCTX_MAX_RSS_MB");
-    if source_label == "background" && std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-        cmd.env("CARGO_BUILD_JOBS", "4");
+    let is_bg = source_label == "background";
+    let active_fg = ACTIVE_FOREGROUND_RUNS.load(Ordering::Acquire);
+    let jobs = crate::pressure::effective_cargo_build_jobs(is_bg, active_fg);
+    if let Some(j) = jobs {
+        cmd.env("CARGO_BUILD_JOBS", j.to_string());
+    }
+    // Cap compiled Rust test-harness thread pools & Rayon thread pools under Elevated/High/Critical
+    // pressure or background runs so a single test binary cannot still spawn `nproc` threads.
+    let level = crate::pressure::current_pressure_level();
+    if is_bg || level >= crate::pressure::PressureLevel::Elevated {
+        let cap = jobs.unwrap_or_else(|| crate::pressure::effective_parallel_workers(4));
+        let thread_str = cap.max(1).to_string();
+        if std::env::var_os("RUST_TEST_THREADS").is_none() {
+            cmd.env("RUST_TEST_THREADS", &thread_str);
+        }
+        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            cmd.env("RAYON_NUM_THREADS", &thread_str);
+        }
     }
 }
 

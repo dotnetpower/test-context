@@ -4,46 +4,60 @@ pub(super) fn node_has_provider_or_fixture(node: &FileNode) -> bool {
     node.is_config
         || !node.parsed.fixtures_defined.is_empty()
         || node.parsed.defined_symbols.iter().any(|s| {
-            s.starts_with("api_route:")
-                || s.starts_with("proto:")
-                || s.starts_with("gql:")
-                || s.starts_with("openapi:")
-                || s.starts_with("pyo3:")
-                || s.starts_with("wasm:")
-                || s.starts_with("ctx_def:")
-                || s.starts_with("cs_ns:")
-                || s.starts_with("cs_global_using:")
-                || s.starts_with("cs_global_using_static:")
-                || s.starts_with("cs_global_using_alias:")
-                || s.starts_with("css_class:")
-                || s.starts_with("fe_extends:")
-                || s.starts_with("fe_alias:")
-                || s == "fe_has_paths"
-                || s.starts_with("fe_vite_alias:")
-                || s.starts_with("fe_vite_alias_cwd:")
-                || s.starts_with("fe_baseurl:")
-                || s.starts_with("reexport:")
-                || s == "fe_has_side_effects"
-                || s == "fe_mod_side_effects"
-                || s.starts_with("fe_raw_import:")
-                || s.starts_with("fe_raw_fs:")
-                || s.starts_with("fe_raw_url_fs:")
-                || s.starts_with("rust_raw_embed:")
-                || s.starts_with("rust_raw_embed_crate:")
-                || s.starts_with("rust_raw_fs:")
-                || s.starts_with("py_raw_fs:")
-                || s.starts_with("cargo_build_script:")
-                || s == "fe_dynamic_import"
-                || s == "fe_dynamic_env"
-                || s == "py_dynamic_env"
-                || s == "py_dynamic_import"
-                || s == "py_dynamic_io"
-                || s == "py_has_top_level_code"
-                || s == "py_location_sensitive"
-                || s == "rust_dynamic_io"
-                || s == "rust_dynamic_env"
-                || s == "rust_dynamic_include"
-                || s == "css_has_global"
+            let Some(&first) = s.as_bytes().first() else {
+                return false;
+            };
+            match first {
+                b'a' => s.starts_with("api_route:"),
+                b'c' => {
+                    s.starts_with("ctx_def:")
+                        || s.starts_with("cs_ns:")
+                        || s.starts_with("cs_global_using:")
+                        || s.starts_with("cs_global_using_static:")
+                        || s.starts_with("cs_global_using_alias:")
+                        || s.starts_with("css_class:")
+                        || s.starts_with("cargo_build_script:")
+                        || s == "css_has_global"
+                }
+                b'f' => {
+                    s.starts_with("fe_extends:")
+                        || s.starts_with("fe_alias:")
+                        || s == "fe_has_paths"
+                        || s.starts_with("fe_vite_alias:")
+                        || s.starts_with("fe_vite_alias_cwd:")
+                        || s.starts_with("fe_baseurl:")
+                        || s == "fe_has_side_effects"
+                        || s == "fe_mod_side_effects"
+                        || s.starts_with("fe_raw_import:")
+                        || s.starts_with("fe_raw_fs:")
+                        || s.starts_with("fe_raw_url_fs:")
+                        || s == "fe_dynamic_import"
+                        || s == "fe_dynamic_env"
+                }
+                b'g' => s.starts_with("gql:"),
+                b'o' => s.starts_with("openapi:"),
+                b'p' => {
+                    s.starts_with("proto:")
+                        || s.starts_with("pyo3:")
+                        || s.starts_with("py_raw_fs:")
+                        || s == "py_dynamic_env"
+                        || s == "py_dynamic_import"
+                        || s == "py_dynamic_io"
+                        || s == "py_has_top_level_code"
+                        || s == "py_location_sensitive"
+                }
+                b'r' => {
+                    s.starts_with("reexport:")
+                        || s.starts_with("rust_raw_embed:")
+                        || s.starts_with("rust_raw_embed_crate:")
+                        || s.starts_with("rust_raw_fs:")
+                        || s == "rust_dynamic_io"
+                        || s == "rust_dynamic_env"
+                        || s == "rust_dynamic_include"
+                }
+                b'w' => s.starts_with("wasm:"),
+                _ => false,
+            }
         })
 }
 
@@ -72,7 +86,10 @@ pub fn split_target_file_and_node_in_files(
         }
         let dir_prefix = format!("{cand}/");
         files
-            .range(dir_prefix.clone()..)
+            .range::<str, _>((
+                std::ops::Bound::Included(dir_prefix.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
             .next()
             .is_some_and(|(k, _)| k.starts_with(&dir_prefix))
     };
@@ -83,6 +100,9 @@ pub fn split_target_file_and_node_in_files(
     let mut split_positions = Vec::new();
     let mut pos = 0usize;
     while let Some(rel_idx) = norm_full[pos..].find("::") {
+        if split_positions.len() >= 256 {
+            break;
+        }
         let abs_idx = pos + rel_idx;
         split_positions.push(abs_idx);
         pos = abs_idx + 2;
@@ -104,7 +124,7 @@ pub fn split_target_file_and_node_in_files(
 }
 
 pub fn path_matches_testpaths(rel_path: &str, testpaths: &[String]) -> bool {
-    if testpaths.is_empty() {
+    if rel_path.is_empty() || testpaths.is_empty() {
         return false;
     }
     testpaths.iter().any(|tp| {
@@ -113,23 +133,41 @@ pub fn path_matches_testpaths(rel_path: &str, testpaths: &[String]) -> bool {
             return false;
         }
         if trimmed.contains(['*', '?', '[']) {
-            let file_m = globset::GlobBuilder::new(trimmed)
-                .literal_separator(true)
-                .build()
-                .ok()
-                .map(|g| g.compile_matcher())
-                .is_some_and(|m| m.is_match(rel_path));
-            if file_m {
-                return true;
-            }
-            return globset::GlobBuilder::new(&format!("{trimmed}/**"))
-                .literal_separator(true)
-                .build()
-                .ok()
-                .map(|g| g.compile_matcher())
-                .is_some_and(|m| m.is_match(rel_path));
+            type GlobPair = std::sync::Arc<(Option<globset::GlobMatcher>, Option<globset::GlobMatcher>)>;
+            type GlobCacheMap = std::collections::HashMap<String, GlobPair>;
+            static TESTPATH_GLOB_CACHE: std::sync::OnceLock<std::sync::Mutex<GlobCacheMap>> =
+                std::sync::OnceLock::new();
+            let cache = TESTPATH_GLOB_CACHE
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            let pair = {
+                let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(pair) = guard.get(trimmed) {
+                    std::sync::Arc::clone(pair)
+                } else {
+                    if guard.len() >= 512 {
+                        guard.clear();
+                    }
+                    let fm = globset::GlobBuilder::new(trimmed)
+                        .literal_separator(true)
+                        .build()
+                        .ok()
+                        .map(|g| g.compile_matcher());
+                    let dm = globset::GlobBuilder::new(&format!("{trimmed}/**"))
+                        .literal_separator(true)
+                        .build()
+                        .ok()
+                        .map(|g| g.compile_matcher());
+                    let arc = std::sync::Arc::new((fm, dm));
+                    guard.insert(trimmed.to_string(), std::sync::Arc::clone(&arc));
+                    arc
+                }
+            };
+            return pair.0.as_ref().is_some_and(|m| m.is_match(rel_path))
+                || pair.1.as_ref().is_some_and(|m| m.is_match(rel_path));
         }
-        rel_path == trimmed || rel_path.starts_with(&format!("{trimmed}/"))
+        rel_path == trimmed
+            || (rel_path.starts_with(trimmed)
+                && rel_path.as_bytes().get(trimmed.len()) == Some(&b'/'))
     })
 }
 
@@ -617,8 +655,11 @@ pub(super) fn python_fnmatch_segment(seg: &str, pat: &str) -> bool {
                             last.push('-');
                         }
                         for idx in (1..chunks.len()).rev() {
-                            let lo = *chunks[idx - 1].last().unwrap();
-                            let hi = chunks[idx][0];
+                            let (Some(&lo), Some(&hi)) =
+                                (chunks[idx - 1].last(), chunks[idx].first())
+                            else {
+                                continue;
+                            };
                             if lo > hi {
                                 chunks[idx - 1].pop();
                                 let rest = chunks[idx][1..].to_vec();

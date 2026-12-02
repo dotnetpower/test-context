@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, posix, resolve } from 'node:path';
 
 import {
@@ -30,6 +31,8 @@ import {
   buildRunArguments,
   extractInputPathHints,
   extractRawRootInput,
+  extractSubdirPrefixFromRawRoot,
+  rebaseTargetFromSubdir,
 } from './toolArgBuilder.js';
 import type { WorkspaceSpec } from './types.js';
 
@@ -44,10 +47,12 @@ export {
   disambiguateRootByRelativePaths,
   extractInputPathHints,
   extractRawRootInput,
+  extractSubdirPrefixFromRawRoot,
   extractWslUncDistribution,
   findCommonRootForInputHints,
   matchingRootsByRelativePaths,
   normalizeTargetForRoot,
+  rebaseTargetFromSubdir,
   RootConflictError,
   RootResolutionError,
   stripLineAndNodeSuffix,
@@ -63,31 +68,69 @@ export function resolveWslRoot(
   wslDistribution?: string,
   openFolderCandidates?: readonly string[],
 ): string {
-  const posixRoots = workspaces
-    .map((w) => w.root)
-    .filter((r) => posix.isAbsolute(r))
-    .map((r) => posix.normalize(r));
+  const posixRoots: string[] = [];
+  for (const w of workspaces) {
+    if (posix.isAbsolute(w.root)) {
+      posixRoots.push(posix.normalize(w.root));
+    }
+  }
+  const configuredDistroLower = wslDistribution?.toLowerCase();
 
   if (explicitPath !== undefined && explicitPath.trim().length > 0) {
+    if (/[\0\r\n]/u.test(explicitPath.trim())) {
+      throw new RootResolutionError('Invalid root path containing NUL or control newline byte.');
+    }
     assertWslDistributionMatches(explicitPath, wslDistribution);
-    const cleanedExplicit = stripLineAndNodeSuffix(
-      explicitPath,
-      wslDistribution ?? extractWslUncDistribution(explicitPath),
-    );
+    const effectiveDistro = wslDistribution ?? extractWslUncDistribution(explicitPath);
+    const cleanedExplicit = stripLineAndNodeSuffix(explicitPath, effectiveDistro);
     if (
       cleanedExplicit &&
       !posix.isAbsolute(cleanedExplicit) &&
-      !/[\\/:\0\r\n]/u.test(cleanedExplicit)
+      !/[\\:\0\r\n]/u.test(cleanedExplicit)
     ) {
-      const byName = posixRoots.filter((r) => posix.basename(r) === cleanedExplicit);
-      if (byName.length === 1 && byName[0] !== undefined) {
-        return byName[0];
+      if (!cleanedExplicit.includes('/')) {
+        const lowerExplicit = cleanedExplicit.toLowerCase();
+        let exactMatch: string | undefined;
+        let exactCount = 0;
+        let ciMatch: string | undefined;
+        let ciCount = 0;
+        for (const r of posixRoots) {
+          const base = posix.basename(r);
+          if (base === cleanedExplicit) {
+            exactMatch = r;
+            exactCount += 1;
+          }
+          if (base.toLowerCase() === lowerExplicit) {
+            ciMatch = r;
+            ciCount += 1;
+          }
+        }
+        if (exactCount === 1 && exactMatch !== undefined) {
+          return exactMatch;
+        }
+        if (ciCount === 1 && ciMatch !== undefined) {
+          return ciMatch;
+        }
+      } else {
+        const slashIdx = cleanedExplicit.indexOf('/');
+        const firstSeg = cleanedExplicit.slice(0, slashIdx);
+        const rest = cleanedExplicit.slice(slashIdx + 1);
+        if (!rest.split('/').includes('..')) {
+          let exactMatch: string | undefined;
+          let exactCount = 0;
+          for (const r of posixRoots) {
+            if (posix.basename(r) === firstSeg) {
+              exactMatch = r;
+              exactCount += 1;
+            }
+          }
+          if (exactCount === 1 && exactMatch !== undefined) {
+            return exactMatch;
+          }
+        }
       }
     }
-    const uncConverted = toPosixPathIfPossible(
-      explicitPath,
-      wslDistribution ?? extractWslUncDistribution(explicitPath),
-    );
+    const uncConverted = toPosixPathIfPossible(explicitPath, effectiveDistro);
     const rawTarget = uncConverted ?? cleanedExplicit;
     if (!posix.isAbsolute(rawTarget) || /[\0\r\n]/u.test(rawTarget)) {
       throw new RootResolutionError('WSL Test Context root must be an absolute Linux path.');
@@ -102,9 +145,9 @@ export function resolveWslRoot(
   let mismatchedAmbientDistro: string | undefined;
   let hasValidPosixCandidate = false;
   for (const candidate of candidates) {
-    if (wslDistribution) {
+    if (wslDistribution && configuredDistroLower !== undefined) {
       const candDistro = extractWslUncDistribution(candidate);
-      if (candDistro && candDistro.toLowerCase() !== wslDistribution.toLowerCase()) {
+      if (candDistro && candDistro.toLowerCase() !== configuredDistroLower) {
         if (!hasValidPosixCandidate) {
           // The FIRST authoritative WSL candidate belongs to a conflicting distribution!
           throw new RootConflictError(
@@ -136,11 +179,13 @@ export function resolveWslRoot(
     openFolderCandidates.length >= 1
   ) {
     const allOpenPosix: string[] = [];
+    const openSeen = new Set<string>();
     for (const folder of openFolderCandidates) {
       const pf = toPosixPathIfPossible(folder, wslDistribution);
       if (pf) {
         const normPf = posix.normalize(pf);
-        if (!allOpenPosix.includes(normPf)) {
+        if (!openSeen.has(normPf)) {
+          openSeen.add(normPf);
           allOpenPosix.push(normPf);
         }
       }
@@ -287,22 +332,48 @@ export function resolveRegisteredRoot(
 ): string {
   const roots = workspaces.map((workspace) => resolve(workspace.root));
   if (explicitPath !== undefined && explicitPath.trim().length > 0) {
-    const cleanedExplicit = stripLineAndNodeSuffix(explicitPath);
+    let expandedExplicit = explicitPath.trim();
+    if (/[\0\r\n]/u.test(expandedExplicit)) {
+      throw new RootResolutionError('Invalid root path containing NUL or control newline byte.');
+    }
+    if (expandedExplicit === '~' || expandedExplicit.startsWith('~/') || expandedExplicit.startsWith('~\\')) {
+      const home = homedir();
+      if (home) {
+        expandedExplicit =
+          expandedExplicit === '~'
+            ? home
+            : `${home.replace(/[\\/]+$/u, '')}/${expandedExplicit.slice(2)}`;
+      }
+    }
+    const cleanedExplicit = stripLineAndNodeSuffix(expandedExplicit);
     if (
       cleanedExplicit &&
       !isAbsolute(cleanedExplicit) &&
-      !/[\\/:\0\r\n]/u.test(cleanedExplicit)
+      !/[:\0\r\n]/u.test(cleanedExplicit)
     ) {
-      const byName = roots.filter((root) => basename(root) === cleanedExplicit);
-      if (byName.length === 1 && byName[0] !== undefined) {
-        return byName[0];
-      }
-      const lowerExplicit = cleanedExplicit.toLowerCase();
-      const byCiName = roots.filter(
-        (root) => basename(root).toLowerCase() === lowerExplicit,
-      );
-      if (byCiName.length === 1 && byCiName[0] !== undefined) {
-        return byCiName[0];
+      const normExplicit = cleanedExplicit.replace(/\\/gu, '/');
+      if (!normExplicit.includes('/')) {
+        const byName = roots.filter((root) => basename(root) === normExplicit);
+        if (byName.length === 1 && byName[0] !== undefined) {
+          return byName[0];
+        }
+        const lowerExplicit = normExplicit.toLowerCase();
+        const byCiName = roots.filter(
+          (root) => basename(root).toLowerCase() === lowerExplicit,
+        );
+        if (byCiName.length === 1 && byCiName[0] !== undefined) {
+          return byCiName[0];
+        }
+      } else {
+        const slashIdx = normExplicit.indexOf('/');
+        const firstSeg = normExplicit.slice(0, slashIdx);
+        const rest = normExplicit.slice(slashIdx + 1);
+        if (!rest.split('/').includes('..')) {
+          const byName = roots.filter((root) => basename(root) === firstSeg);
+          if (byName.length === 1 && byName[0] !== undefined) {
+            return byName[0];
+          }
+        }
       }
     }
     if (!isAbsolute(cleanedExplicit)) {

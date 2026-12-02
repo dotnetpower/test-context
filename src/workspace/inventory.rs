@@ -95,7 +95,7 @@ pub struct Workspace {
     pub default_excludes: bool,
     pub(super) include_matcher: GlobSet,
     pub(super) exclude_matcher: GlobSet,
-    pub(super) gitignore: GitignoreMatcher,
+    pub(super) gitignore: std::sync::Arc<GitignoreMatcher>,
 }
 
 
@@ -637,7 +637,7 @@ impl Workspace {
     }
 
     pub fn files_limited(&self, policy: &MemoryPolicy) -> Result<Inventory> {
-        let mut files = BTreeSet::new();
+        let mut files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut file_stamps = BTreeMap::new();
         let mut stack = Vec::new();
         let mut seen_init_dirs = std::collections::HashSet::new();
@@ -813,27 +813,23 @@ impl Workspace {
                                     {
                                         continue;
                                     }
-                                    if track_visited_dirs
-                                        && !visited_dirs_ref
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner())
-                                            .insert(path.clone())
+                                    local_dirs.push(path);
+                                } else if file_type.is_file() {
+                                    let Some(file_name) =
+                                        path.file_name().and_then(|n| n.to_str())
+                                    else {
+                                        unreadable_dirs_ref.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    };
+                                    if (dir.file_name().and_then(|n| n.to_str()) == Some(".cargo")
+                                        && !is_cargo_dot_config_rel(rel))
+                                        || (self.default_excludes
+                                            && is_excluded_dir_name(file_name)
+                                            && !is_dotenv_filename(file_name))
+                                        || !self.matches_permitted_filename_or_glob(rel, file_name)
                                     {
                                         continue;
                                     }
-                                    local_dirs.push(path);
-                                } else if file_type.is_file()
-                                    && let Some(file_name) =
-                                        path.file_name().and_then(|n| n.to_str())
-                                    && !(dir.file_name().and_then(|n| n.to_str()) == Some(".cargo")
-                                        && !is_cargo_dot_config_rel(rel))
-                                    && !(self.default_excludes
-                                        && is_excluded_dir_name(file_name)
-                                        && !is_dotenv_filename(file_name))
-                                    && self.matches_permitted_filename_or_glob(
-                                        rel, file_name,
-                                    )
-                                {
                                     if self.exclude_matcher.is_match(rel)
                                         || (!is_cargo_dot_config_rel(rel)
                                             && self.is_gitignored_rel(rel))
@@ -887,6 +883,12 @@ impl Workspace {
                                 unreadable_dirs_ref.fetch_add(1, Ordering::Relaxed);
                             }
                         }
+                        if track_visited_dirs && !local_dirs.is_empty() {
+                            let mut visited = visited_dirs_ref
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            local_dirs.retain(|d| visited.insert(d.clone()));
+                        }
                         let mut guard = queue_ref.lock().unwrap_or_else(|p| p.into_inner());
                         guard.1 -= 1;
                         if limit_ref.load(Ordering::Acquire) != 0 {
@@ -938,8 +940,10 @@ impl Workspace {
             .unwrap_or_else(|p| p.into_inner());
         skipped_oversized_paths.sort();
         skipped_oversized_paths.dedup();
+        let mut sorted_files: Vec<PathBuf> = files.into_iter().collect();
+        sorted_files.sort_unstable();
         Ok(Inventory {
-            files: files.into_iter().collect(),
+            files: sorted_files,
             file_stamps,
             total_path_bytes,
             metadata_source_bytes,
@@ -958,10 +962,10 @@ impl Workspace {
     }
 
     pub fn directories_limited_checked(&self, policy: &MemoryPolicy) -> (Vec<PathBuf>, bool) {
-        let mut dirs = BTreeSet::new();
+        let mut dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         dirs.insert(self.root.clone());
         let mut stack: Vec<PathBuf> = Vec::new();
-        let mut enqueued: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut enqueued: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut truncated = false;
         for scope in &self.scopes {
             let start = if scope == "." {
@@ -1038,7 +1042,9 @@ impl Workspace {
                 break;
             }
         }
-        (dirs.into_iter().collect(), truncated)
+        let mut sorted_dirs: Vec<PathBuf> = dirs.into_iter().collect();
+        sorted_dirs.sort_unstable();
+        (sorted_dirs, truncated)
     }
 
     pub fn watch_directories_for<'a>(
@@ -1046,17 +1052,22 @@ impl Workspace {
         rel_files: impl Iterator<Item = &'a Path>,
         policy: &MemoryPolicy,
     ) -> Result<Vec<PathBuf>> {
-        let mut dirs = BTreeSet::new();
+        let mut dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut checked_cargo_parents: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
+        let mut seen_rel_parents: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
         dirs.insert(self.root.clone());
         let root_cargo = self.root.join(".cargo");
         if root_cargo.is_dir() {
             dirs.insert(root_cargo);
         }
+        checked_cargo_parents.insert(PathBuf::new());
         for rel in rel_files {
             let is_cargo_toml = rel.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml");
             let mut cur = rel.parent();
             while let Some(parent) = cur {
-                if is_cargo_toml {
+                if is_cargo_toml && checked_cargo_parents.insert(parent.to_path_buf()) {
                     // Cargo searches `.cargo/config[.toml]` at every ancestor directory of a crate.
                     let anc_cargo = if parent.as_os_str().is_empty() {
                         self.root.join(".cargo")
@@ -1070,6 +1081,11 @@ impl Workspace {
                 if parent.as_os_str().is_empty() {
                     break;
                 }
+                // If this parent (and therefore all of its ancestors) were already inserted,
+                // stop walking unless we still need to probe `.cargo` for a Cargo.toml file.
+                if !seen_rel_parents.insert(parent.to_path_buf()) && !is_cargo_toml {
+                    break;
+                }
                 dirs.insert(self.root.join(parent));
                 cur = parent.parent();
             }
@@ -1077,7 +1093,9 @@ impl Workspace {
         if dirs.len() > policy.max_watch_dirs {
             return Err(invalid("workspace exceeds max_watch_dirs policy limit").into());
         }
-        Ok(dirs.into_iter().collect())
+        let mut sorted: Vec<PathBuf> = dirs.into_iter().collect();
+        sorted.sort_unstable();
+        Ok(sorted)
     }
 
     pub fn read_known_with_limit(&self, rel: &Path, max_bytes: usize) -> Result<Vec<u8>> {

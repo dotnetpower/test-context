@@ -1,5 +1,21 @@
 use super::*;
 
+fn collect_ancestor_cfg_dirs(importer_path: &str) -> Vec<String> {
+    let mut ancestor_cfg_dirs: Vec<String> = Vec::with_capacity(6);
+    let mut anc_cur = Path::new(importer_path).parent();
+    while let Some(d) = anc_cur {
+        let ds = normalize_rel_str(d);
+        if ancestor_cfg_dirs.last().is_none_or(|prev| prev != &ds) {
+            ancestor_cfg_dirs.push(ds);
+        }
+        anc_cur = d.parent();
+    }
+    if ancestor_cfg_dirs.last().is_none_or(|prev| !prev.is_empty()) {
+        ancestor_cfg_dirs.push(String::new());
+    }
+    ancestor_cfg_dirs
+}
+
 impl FrontendModuleIndex {
     pub(super) fn resolve_file_dependencies(
         &self,
@@ -49,10 +65,6 @@ impl FrontendModuleIndex {
                 .parent()
                 .map(normalize_rel_str)
                 .unwrap_or_default();
-            let file_name = Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
             let snap_in_dir = if parent.is_empty() {
                 format!("__snapshots__/{file_name}.snap")
             } else {
@@ -72,9 +84,17 @@ impl FrontendModuleIndex {
     pub(super) fn collect_raw_imported_files(&self, files: &BTreeMap<String, FileNode>) -> BTreeSet<String> {
         let mut raw_files = BTreeSet::new();
         for (path, node) in files {
-            let parent = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+            if node.parsed.defined_symbols.is_empty() {
+                continue;
+            }
+            let mut parent_opt: Option<&Path> = None;
             let mut pkg_dirs: Option<Vec<String>> = None;
             for sym in &node.parsed.defined_symbols {
+                if !sym.starts_with("fe_raw_") {
+                    continue;
+                }
+                let parent = *parent_opt
+                    .get_or_insert_with(|| Path::new(path).parent().unwrap_or_else(|| Path::new("")));
                 if let Some(raw_spec) = sym.strip_prefix("fe_raw_import:") {
                     for resolved in self.resolve_raw_specifier(path, raw_spec, files) {
                         raw_files.insert(resolved);
@@ -164,12 +184,13 @@ impl FrontendModuleIndex {
                     // retain it directly as a dependency.
                     resolved.insert(target.clone());
                 }
+                let target_reexports = self.reexports.get(target.as_str());
+                let target_node = files.get(target);
                 let mut all_accounted = true;
                 for sym in &spec.symbols {
-                    if let Some(reexported) = self.reexports.get(&(target.clone(), sym.clone())) {
+                    if let Some(reexported) = target_reexports.and_then(|m| m.get(sym.as_str())) {
                         resolved.extend(reexported.iter().cloned());
-                    } else if files
-                        .get(target)
+                    } else if target_node
                         .is_some_and(|n| n.parsed.defined_symbols.binary_search(sym).is_ok())
                     {
                         resolved.insert(target.clone());
@@ -195,11 +216,20 @@ impl FrontendModuleIndex {
                 if !all_accounted {
                     resolved.insert(target.clone());
                     if let Some(wild) = self.wildcard_reexports.get(target) {
+                        let sym_set: Option<std::collections::HashSet<&str>> =
+                            (spec.symbols.len() >= 8)
+                                .then(|| spec.symbols.iter().map(String::as_str).collect());
                         for w in wild {
-                            if files.get(w).is_some_and(|n| {
-                                spec.symbols
+                            if files.get(w).is_some_and(|n| match &sym_set {
+                                Some(set) => n
+                                    .parsed
+                                    .defined_symbols
                                     .iter()
-                                    .any(|s| n.parsed.defined_symbols.contains(s))
+                                    .any(|s| set.contains(s.as_str())),
+                                None => spec
+                                    .symbols
+                                    .iter()
+                                    .any(|s| n.parsed.defined_symbols.contains(s)),
                             }) {
                                 resolved.insert(w.clone());
                             }
@@ -639,18 +669,7 @@ impl FrontendModuleIndex {
         {
             return false;
         }
-        let mut ancestor_cfg_dirs: Vec<String> = Vec::new();
-        let mut anc_cur = Path::new(importer_path).parent();
-        while let Some(d) = anc_cur {
-            let ds = normalize_rel_str(d);
-            if !ancestor_cfg_dirs.contains(&ds) {
-                ancestor_cfg_dirs.push(ds);
-            }
-            anc_cur = d.parent();
-        }
-        if !ancestor_cfg_dirs.iter().any(String::is_empty) {
-            ancestor_cfg_dirs.push(String::new());
-        }
+        let ancestor_cfg_dirs = collect_ancestor_cfg_dirs(importer_path);
         let Some(gov_dir) = ancestor_cfg_dirs
             .iter()
             .find(|ds| self.ts_config_dirs.contains(ds.as_str()))
@@ -856,18 +875,7 @@ impl FrontendModuleIndex {
         if clean_mod.starts_with("./") || clean_mod.starts_with("../") || clean_mod.starts_with('/') {
             return None;
         }
-        let mut ancestor_cfg_dirs: Vec<String> = Vec::new();
-        let mut anc_cur = Path::new(importer_path).parent();
-        while let Some(d) = anc_cur {
-            let ds = normalize_rel_str(d);
-            if !ancestor_cfg_dirs.contains(&ds) {
-                ancestor_cfg_dirs.push(ds);
-            }
-            anc_cur = d.parent();
-        }
-        if !ancestor_cfg_dirs.iter().any(String::is_empty) {
-            ancestor_cfg_dirs.push(String::new());
-        }
+        let ancestor_cfg_dirs = collect_ancestor_cfg_dirs(importer_path);
         for lookup_dir in &ancestor_cfg_dirs {
             if let Some(vite_aliases) = self.vite_aliases_by_dir.get(lookup_dir) {
                 for (alias_pat, target_pat, declaring_dir) in vite_aliases {
@@ -936,18 +944,7 @@ impl FrontendModuleIndex {
         if clean_mod.starts_with("./") || clean_mod.starts_with("../") || clean_mod.starts_with('/') {
             return None;
         }
-        let mut ancestor_cfg_dirs: Vec<String> = Vec::new();
-        let mut anc_cur = Path::new(importer_path).parent();
-        while let Some(d) = anc_cur {
-            let ds = normalize_rel_str(d);
-            if !ancestor_cfg_dirs.contains(&ds) {
-                ancestor_cfg_dirs.push(ds);
-            }
-            anc_cur = d.parent();
-        }
-        if !ancestor_cfg_dirs.iter().any(String::is_empty) {
-            ancestor_cfg_dirs.push(String::new());
-        }
+        let ancestor_cfg_dirs = collect_ancestor_cfg_dirs(importer_path);
         let resolves_runtime_file = |mapped: &str| -> bool {
             let mut tmp = BTreeSet::new();
             if let Some(norm) = normalize_lexical_rel(Path::new(mapped)) {

@@ -15,10 +15,41 @@ pub(super) fn run_tracked_direct_cargo_test(
     } else {
         root.join(base)
     };
-    let is_build_subcmd = target_args.iter().any(|a| a == "__cargo_build__");
-    let per_run_node_exact: Option<&str> = target_args
-        .iter()
-        .find_map(|a| a.strip_prefix("__node_exact__:"));
+    if !workdir.is_dir() {
+        eprintln!(
+            "error: cargo package directory does not exist: {}",
+            workdir.display()
+        );
+        return Ok(101);
+    }
+    let mut is_build_subcmd = false;
+    let mut per_run_node_exact: Option<&str> = None;
+    let mut target_has_no_run = false;
+    let mut has_doc_flag = false;
+    let mut target_has_pkg_or_manifest = false;
+    for ta in target_args {
+        if ta == "__cargo_build__" {
+            is_build_subcmd = true;
+        } else if let Some(exact) = ta.strip_prefix("__node_exact__:") {
+            per_run_node_exact = Some(exact);
+        } else if ta == "--no-run" {
+            target_has_no_run = true;
+        } else if ta == "--doc" {
+            has_doc_flag = true;
+        } else if matches!(ta.as_str(), "-p" | "--package" | "--manifest-path" | "-m") {
+            target_has_pkg_or_manifest = true;
+        }
+    }
+    let auto_pkg_name: Option<String> = if !target_has_pkg_or_manifest
+        && !parsed
+            .extra_args
+            .iter()
+            .any(|a| a == "-p" || a == "--package")
+    {
+        test_context::runner::cargo_manifest_package_name(&workdir)
+    } else {
+        None
+    };
     let mut cmd = std::process::Command::new(prog);
     cmd.current_dir(&workdir);
     cmd.args(base_args);
@@ -27,18 +58,9 @@ pub(super) fn run_tracked_direct_cargo_test(
     // with `default-members = ["a"]` never tests `a` when `root` was explicitly selected!
     // Skip auto-adding `-p` when `target_args` already specifies `-p` or `--manifest-path`
     // (e.g. unified multi-package runs or external `--manifest-path` delegations).
-    if !target_args
-        .iter()
-        .any(|a| a == "-p" || a == "--package" || a == "--manifest-path" || a == "-m")
-        && !parsed
-            .extra_args
-            .iter()
-            .any(|a| a == "-p" || a == "--package")
-        && let Some(pkg_name) = test_context::runner::cargo_manifest_package_name(&workdir)
-    {
+    if let Some(ref pkg_name) = auto_pkg_name {
         cmd.arg("-p").arg(pkg_name);
     }
-    let target_has_no_run = target_args.iter().any(|a| a == "--no-run");
     for ta in target_args {
         if ta == "__cargo_build__" || ta.starts_with("__node_exact__:") {
             continue;
@@ -109,7 +131,6 @@ pub(super) fn run_tracked_direct_cargo_test(
             .iter()
             .take_while(|a| a.as_str() != "--")
             .any(|a| a == "--no-run");
-    let has_doc_flag = target_args.iter().any(|a| a == "--doc");
     // When running (not compile-only) and workspace execution timeout is shorter than compile
     // timeout (including `--doc` doctests and custom harnesses!), precompile first under
     // `compile_timeout` (`--lib --no-run` for `--doc`, `--no-run` otherwise) and then execute
@@ -130,15 +151,7 @@ pub(super) fn run_tracked_direct_cargo_test(
         } else {
             pre_cmd.arg("test").arg("--no-run");
         }
-        if !target_args
-            .iter()
-            .any(|a| a == "-p" || a == "--package" || a == "--manifest-path" || a == "-m")
-            && !parsed
-                .extra_args
-                .iter()
-                .any(|a| a == "-p" || a == "--package")
-            && let Some(pkg_name) = test_context::runner::cargo_manifest_package_name(&workdir)
-        {
+        if let Some(ref pkg_name) = auto_pkg_name {
             pre_cmd.arg("-p").arg(pkg_name);
         }
         for ta in target_args {

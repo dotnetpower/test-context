@@ -1,5 +1,85 @@
 use super::*;
 
+fn file_matches_language_filter(path: &str, lang: Option<&str>) -> bool {
+    match lang {
+        None => true,
+        Some("python") => path.ends_with(".py"),
+        Some("rust") => path.ends_with(".rs"),
+        Some("frontend" | "vitest" | "jest" | "node") => {
+            crate::ast_graph::is_frontend_source_path(path)
+        }
+        Some(_) => true,
+    }
+}
+
+pub(super) fn same_lint_ecosystem(test_file: &str, dep_path: &str) -> bool {
+    if test_file.ends_with(".py") {
+        dep_path.ends_with(".py")
+    } else if test_file.ends_with(".rs") {
+        dep_path.ends_with(".rs")
+    } else if crate::ast_graph::is_frontend_source_path(test_file) {
+        crate::ast_graph::is_frontend_source_path(dep_path)
+    } else {
+        false
+    }
+}
+
+pub(super) fn lint_label_for_diagnostics(diags: &[RuffDiagnostic]) -> &'static str {
+    let mut saw_py = false;
+    let mut saw_rs = false;
+    let mut saw_fe = false;
+    let mut all_biome = true;
+    for d in diags {
+        if d.file.ends_with(".py") {
+            saw_py = true;
+            all_biome = false;
+        } else if d.file.ends_with(".rs") {
+            saw_rs = true;
+            all_biome = false;
+        } else if crate::ast_graph::is_frontend_source_path(&d.file) {
+            saw_fe = true;
+            if !d.code.starts_with("lint/") {
+                all_biome = false;
+            }
+        } else {
+            return "lint";
+        }
+    }
+    match (saw_py, saw_rs, saw_fe) {
+        (true, false, false) => "ruff",
+        (false, true, false) => "clippy",
+        (false, false, true) => {
+            if all_biome {
+                "biome"
+            } else {
+                "eslint"
+            }
+        }
+        _ => "lint",
+    }
+}
+
+pub(super) fn runner_label_for_targets(files: &[String]) -> &'static str {
+    let mut saw_py = false;
+    let mut saw_rs = false;
+    let mut saw_fe = false;
+    for f in files {
+        if f.ends_with(".py") {
+            saw_py = true;
+        } else if f.ends_with(".rs") {
+            saw_rs = true;
+        } else if crate::ast_graph::is_frontend_source_path(f) {
+            saw_fe = true;
+        }
+    }
+    match (saw_py, saw_rs, saw_fe) {
+        (true, false, false) => "pytest",
+        (false, true, false) => "cargo test",
+        (false, false, true) => "frontend tests",
+        _ => "tests",
+    }
+}
+
 impl ManagedRoot {
     /// Re-runs once or twice when sources were edited mid-run, so the caller receives a result for the
     /// current content instead of a discarded one. Long attempts are not repeated.
@@ -19,7 +99,16 @@ impl ManagedRoot {
                         && !self.stopped.load(Ordering::Acquire) =>
                 {
                     attempt += 1;
-                    std::thread::sleep(Duration::from_millis(250 * u64::from(attempt)));
+                    let backoff_ms = 250 * u64::from(attempt);
+                    let mut slept = 0u64;
+                    while slept < backoff_ms && !self.stopped.load(Ordering::Acquire) {
+                        let step = (backoff_ms - slept).min(25);
+                        std::thread::sleep(Duration::from_millis(step));
+                        slept += step;
+                    }
+                    if self.stopped.load(Ordering::Acquire) {
+                        return Err(error);
+                    }
                 }
                 result => return result,
             }
@@ -162,14 +251,65 @@ impl ManagedRoot {
         let rust_unified_workspace_mode: bool;
 
         let norm_targets: Vec<String>;
+        let initial_probe_scope = {
+            let guard = self.lock_state();
+            let preview_targets = normalize_targets_for_root(&guard.workspace.root, &req.targets);
+            ProbeScope::for_request(
+                &guard.spec.root,
+                &guard.graph,
+                &preview_targets,
+                req.language_filter.as_deref(),
+                req.cargo_target.as_deref(),
+            )
+        };
         if req.no_cache {
-            self.warm_environment_probes_unlocked();
+            self.warm_environment_probes_scoped_unlocked(initial_probe_scope);
         } else {
-            self.warm_environment_probes_if_stale(Duration::from_secs(60));
+            self.warm_environment_probes_scoped_if_stale(
+                initial_probe_scope,
+                Duration::from_secs(60),
+            );
+        }
+        // Adaptive edit-churn quiescence: when a real multi-file/multi-agent edit burst is actively
+        // arriving (threshold above a single-file save's 2–3 inotify events: `eps >= 6` for Rust
+        // builds, `eps >= 12` for fast Python/Frontend suites), wait for a bounded sliding quiet
+        // gap so rapid edits settle cleanly without penalizing single-save 0ms-delay leaf runs.
+        {
+            const QUIET_GAP_MS: u64 = 200;
+            const MAX_SETTLE_MS: u64 = 1_200;
+            let last_ev_ms = self.fs_last_event_unix_ms.load(Ordering::Acquire);
+            let now_ms = now_unix_ms();
+            let recent_eps = self.recent_fs_events_per_sec();
+            let min_burst_eps: u64 = if initial_probe_scope.rust { 6 } else { 12 };
+            let is_heavy_or_multi = initial_probe_scope.rust
+                || req.targets.is_empty()
+                || req.targets.len() > 1;
+            if is_heavy_or_multi
+                && recent_eps >= min_burst_eps
+                && last_ev_ms > 0
+                && now_ms.saturating_sub(last_ev_ms) <= 500
+            {
+                let settle_budget_ms = crate::pressure::effective_edit_quiescence_ms(recent_eps)
+                    .min(MAX_SETTLE_MS);
+                if settle_budget_ms > 0 {
+                    let settle_deadline = Instant::now() + Duration::from_millis(settle_budget_ms);
+                    while Instant::now() < settle_deadline
+                        && !scoped_cancelled.load(Ordering::Acquire)
+                        && !self.stopped.load(Ordering::Acquire)
+                    {
+                        let latest_ev = self.fs_last_event_unix_ms.load(Ordering::Acquire);
+                        if now_unix_ms().saturating_sub(latest_ev) >= QUIET_GAP_MS {
+                            break;
+                        }
+                        let rem = settle_deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(rem.min(Duration::from_millis(25)));
+                    }
+                }
+            }
         }
         {
             let mut guard = self.lock_state();
-            guard.last_activity = Instant::now();
+            self.touch_activity_locked(&mut guard);
             self.drain_fs_events_locked(&mut guard);
             norm_targets = normalize_targets_for_root(&guard.workspace.root, &req.targets);
             // Enforce strict workspace containment on every normalized target BEFORE `ruff_fix`
@@ -213,7 +353,11 @@ impl ManagedRoot {
             Self::ingest_explicit_paths_locked(&mut guard, &norm_targets);
 
             if req.ruff_fix {
+                let lang_filter = req.language_filter.as_deref();
                 let mut fix_set: BTreeSet<String> = BTreeSet::new();
+                let mut root_scanned_for_fix = false;
+                let mut seen_fix_prefixes: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for raw in &norm_targets {
                     let raw_trimmed = raw
                         .split("::")
@@ -225,27 +369,36 @@ impl ManagedRoot {
                     let norm = raw_trimmed
                         .trim_start_matches("./")
                         .trim_end_matches('/');
-                    if norm.ends_with(".py")
+                    if (norm.ends_with(".py")
                         || norm.ends_with(".rs")
-                        || crate::ast_graph::is_frontend_source_path(norm)
+                        || crate::ast_graph::is_frontend_source_path(norm))
+                        && file_matches_language_filter(norm, lang_filter)
                     {
                         fix_set.insert(norm.to_string());
                     } else if is_root_equiv || norm == "." {
-                        for k in guard.graph.files.keys() {
-                            if k.ends_with(".py")
-                                || k.ends_with(".rs")
-                                || crate::ast_graph::is_frontend_source_path(k)
-                            {
-                                fix_set.insert(k.clone());
+                        if !root_scanned_for_fix {
+                            root_scanned_for_fix = true;
+                            for k in guard.graph.files.keys() {
+                                if (k.ends_with(".py")
+                                    || k.ends_with(".rs")
+                                    || crate::ast_graph::is_frontend_source_path(k))
+                                    && file_matches_language_filter(k, lang_filter)
+                                {
+                                    fix_set.insert(k.clone());
+                                }
                             }
                         }
-                    } else if !norm.is_empty() {
-                        let prefix = format!("{norm}/");
+                    } else if !norm.is_empty()
+                        && !root_scanned_for_fix
+                        && seen_fix_prefixes.insert(norm.to_string())
+                    {
                         for k in guard.graph.files.keys() {
                             if (k.ends_with(".py")
                                 || k.ends_with(".rs")
                                 || crate::ast_graph::is_frontend_source_path(k))
-                                && k.starts_with(&prefix)
+                                && file_matches_language_filter(k, lang_filter)
+                                && k.starts_with(norm)
+                                && k.as_bytes().get(norm.len()) == Some(&b'/')
                             {
                                 fix_set.insert(k.clone());
                             }
@@ -262,6 +415,7 @@ impl ManagedRoot {
                         if (norm.ends_with(".py")
                             || norm.ends_with(".rs")
                             || crate::ast_graph::is_frontend_source_path(&norm))
+                            && file_matches_language_filter(&norm, lang_filter)
                             && guard.graph.files.contains_key(&norm)
                         {
                             fix_set.insert(norm);
@@ -392,7 +546,10 @@ impl ManagedRoot {
                     .apply_all_environment_hashes(env_h, non_py_h, fe_h);
             }
             environment_hash = guard.graph.environment_hash.clone();
+            let allow_parallel_delta = !crate::pressure::adaptive_enabled()
+                || crate::pressure::current_pressure_level() < crate::pressure::PressureLevel::High;
             parallel_delta = guard.spec.policy.parallel_delta_enabled
+                && allow_parallel_delta
                 && target_test_files.len() > 1
                 && !has_serial_frontend_flag(&req.pytest_args)
                 && !target_test_files.iter().any(|tf| tf.ends_with(".rs"))
@@ -426,11 +583,26 @@ impl ManagedRoot {
                     .collect();
                 let all_targets_explicitly_non_py =
                     !norm_targets.is_empty() && py_probe_targets.is_empty();
-                let has_py_context = !guard.graph.conftest_paths.is_empty()
-                    || guard.graph.files.keys().any(|p| p.ends_with(".py"))
-                    || guard.spec.root.join("pyproject.toml").is_file()
-                    || guard.spec.root.join("pytest.ini").is_file();
+                let has_py_context = has_python_test_context(&guard.spec, &guard.graph)
+                    || py_probe_targets.iter().any(|t| {
+                        let clean = t
+                            .split("::")
+                            .next()
+                            .unwrap_or(t)
+                            .trim()
+                            .trim_start_matches("./");
+                        clean.ends_with(".py")
+                    });
                 let effective_py_cmd_for_probe = spec.effective_pytest_cmd();
+                let has_collection_override = has_pytest_collection_override(
+                    &req.pytest_args,
+                    &effective_py_cmd_for_probe,
+                );
+                let all_probe_targets_non_py_dirs = !py_probe_targets.is_empty()
+                    && !has_collection_override
+                    && py_probe_targets
+                        .iter()
+                        .all(|t| is_non_python_only_directory(&guard.spec.root, &guard.graph, t));
                 let all_norm_targets_exist = norm_targets.iter().all(|t| {
                     let clean = t
                         .split("::")
@@ -441,23 +613,18 @@ impl ManagedRoot {
                     clean.is_empty() || guard.spec.root.join(clean).exists()
                 });
                 let should_probe_empty_pytest = !all_targets_explicitly_non_py
+                    && !all_probe_targets_non_py_dirs
                     && match req.language_filter.as_deref() {
                         Some("python") => {
                             !req.pytest_args.is_empty()
                                 || req.k.is_some()
                                 || req.mark.is_some()
                                 || (!guard.graph.conftest_paths.is_empty() && all_norm_targets_exist)
-                                || has_pytest_collection_override(
-                                    &req.pytest_args,
-                                    &effective_py_cmd_for_probe,
-                                )
+                                || has_collection_override
                         }
                         None => {
                             (!guard.graph.conftest_paths.is_empty() && all_norm_targets_exist)
-                                || has_pytest_collection_override(
-                                    &req.pytest_args,
-                                    &effective_py_cmd_for_probe,
-                                )
+                                || has_collection_override
                                 || (has_py_context
                                     && (!req.pytest_args.is_empty()
                                         || req.k.is_some()
@@ -837,6 +1004,7 @@ impl ManagedRoot {
                     }
                     let untested = guard.graph.untested_modified_files(&norm_targets);
                     let root_clone = guard.workspace.root.clone();
+                    let lang_filter = req.language_filter.as_deref();
                     let lint_targets: Vec<String> = guard
                         .graph
                         .files
@@ -845,6 +1013,7 @@ impl ManagedRoot {
                             (k.ends_with(".py")
                                 || k.ends_with(".rs")
                                 || crate::ast_graph::is_frontend_source_path(k))
+                                && file_matches_language_filter(k, lang_filter)
                                 && norm_targets.iter().any(|raw| {
                                     let clean = raw
                                         .trim()
@@ -864,8 +1033,9 @@ impl ManagedRoot {
                     let diags = Self::collect_ruff_diagnostics_locked(&mut guard, &lint_targets);
                     let mut out_lines = Vec::new();
                     if !diags.is_empty() {
+                        let lint_label = lint_label_for_diagnostics(&diags);
                         out_lines.push(format!(
-                            "[ruff] {} pre-flight lint/syntax issue(s) detected:",
+                            "[{lint_label}] {} pre-flight lint/syntax issue(s) detected:",
                             diags.len()
                         ));
                         for diag in diags.iter().take(10) {
@@ -948,7 +1118,12 @@ impl ManagedRoot {
                 .iter()
                 .flat_map(|test_file| test_resource_keys(&guard.graph, test_file).into_iter())
                 .collect();
-            let resource_deadline = Instant::now() + Duration::from_secs(30);
+            let has_cargo_build = requested_resources.contains("cargo_build");
+            let wait_secs = crate::pressure::effective_resource_wait_secs(
+                has_cargo_build,
+                guard.spec.policy.pytest_timeout_secs,
+            );
+            let resource_deadline = Instant::now() + Duration::from_secs(wait_secs);
             while (!requested_resources.is_disjoint(&guard.background_resources)
                 || requested_resources
                     .iter()
@@ -970,9 +1145,22 @@ impl ManagedRoot {
                 .cloned()
                 .collect();
             if !busy_resources.is_empty() {
+                let bg_held: Vec<String> = busy_resources
+                    .iter()
+                    .filter(|r| guard.background_resources.contains(*r))
+                    .cloned()
+                    .collect();
+                let fg_held: Vec<String> = busy_resources
+                    .iter()
+                    .filter(|r| guard.foreground_resources.contains_key(*r))
+                    .cloned()
+                    .collect();
+                let pressure_label = crate::pressure::current_pressure_level().as_str();
                 return Err(invalid(format!(
-                    "TEST_RESOURCE_BUSY resources={}",
-                    busy_resources.join(",")
+                    "TEST_RESOURCE_BUSY resources={} waited_secs={wait_secs} pressure={pressure_label} bg_held=[{}] fg_held=[{}]",
+                    busy_resources.join(","),
+                    bg_held.join(","),
+                    fg_held.join(","),
                 ))
                 .into());
             }
@@ -994,9 +1182,16 @@ impl ManagedRoot {
             // source-target expansion, checking probe cancellation before executing, reserving
             // resources for newly collected markers, and continuing to remaining Rust/FE/testless
             // Cargo targets when Python passes or exits 5!
-            let effective_py_cmd = spec.effective_pytest_cmd();
-            let has_py_override =
-                has_pytest_collection_override(&req.pytest_args, &effective_py_cmd);
+            let may_run_direct_py = direct_py_mix.is_none()
+                && req.cargo_target.is_none()
+                && req.language_filter.as_deref().is_none_or(|l| l == "python");
+            let effective_py_cmd = if may_run_direct_py {
+                spec.effective_pytest_cmd()
+            } else {
+                Vec::new()
+            };
+            let has_py_override = may_run_direct_py
+                && has_pytest_collection_override(&req.pytest_args, &effective_py_cmd);
             let has_non_py_target = target_test_files.iter().any(|f| !f.ends_with(".py"));
             let has_testless_cargo_work = has_testless_cargo_targets_for_request(
                 &guard.spec.root,
@@ -1005,10 +1200,7 @@ impl ManagedRoot {
                 &norm_targets,
             );
             let has_non_py_work = has_non_py_target || has_testless_cargo_work;
-            if has_py_override
-                && direct_py_mix.is_none()
-                && req.language_filter.as_deref().is_none_or(|l| l == "python")
-            {
+            if has_py_override {
                 let root_clone = guard.workspace.root.clone();
                 let timeout = Duration::from_secs(spec.policy.pytest_timeout_secs.max(1));
                 let start_gen = guard.generation;
@@ -1609,25 +1801,38 @@ impl ManagedRoot {
                     let is_rs_file = tf.ends_with(".rs");
                     let is_vitest_or_jest_rec =
                         matches!(record.runner_mode.as_str(), "vitest" | "jest");
+                    let tf_prefix = format!("{tf}::");
                     let mut matched_nodes: Vec<&CachedNodeResult> = Vec::new();
                     let mut seen_matched: BTreeSet<&str> = BTreeSet::new();
                     let mut all_selectors_matched = true;
                     for nodeid in &requested_nodeids {
                         let sel = nodeid
-                            .strip_prefix(&format!("{tf}::"))
+                            .strip_prefix(tf_prefix.as_str())
                             .unwrap_or(nodeid.as_str());
                         let mut sel_found = false;
                         for (k, v) in &record.node_results {
-                            let k_sel = k.strip_prefix(&format!("{tf}::")).unwrap_or(k.as_str());
-                            // Match runner-specific execution semantics:
+                            let k_sel = k.strip_prefix(tf_prefix.as_str()).unwrap_or(k.as_str());
+                            // Match runner-specific execution semantics without per-iteration format! allocations:
                             // - Rust: exact or `::sel` suffix
                             // - Vitest/Jest (`^(?:.* )?sel$`): exact or ` sel` suffix
                             // - Node (`^sel$`): exact title match ONLY!
                             let matches = k == nodeid
                                 || (is_rs_file
-                                    && (k_sel == sel || k_sel.ends_with(&format!("::{sel}"))))
+                                    && (k_sel == sel
+                                        || (k_sel.ends_with(sel)
+                                            && k_sel
+                                                .len()
+                                                .checked_sub(sel.len() + 2)
+                                                .and_then(|idx| k_sel.as_bytes().get(idx..idx + 2))
+                                                == Some(b"::"))))
                                 || (is_vitest_or_jest_rec
-                                    && (k_sel == sel || k_sel.ends_with(&format!(" {sel}"))));
+                                    && (k_sel == sel
+                                        || (k_sel.ends_with(sel)
+                                            && k_sel
+                                                .len()
+                                                .checked_sub(sel.len() + 1)
+                                                .and_then(|idx| k_sel.as_bytes().get(idx))
+                                                == Some(&b' '))));
                             if matches {
                                 sel_found = true;
                                 if seen_matched.insert(k.as_str()) {
@@ -1646,26 +1851,29 @@ impl ManagedRoot {
                         // carrying the exact same outcome is already present in `matched_nodes`.
                         // That prevents double-counting `calc::tests::foo` + `foo` without ever
                         // dropping a distinct root-level failing test alongside a nested pass.
-                        let prefix = format!("{tf}::");
-                        let qualified: Vec<(String, TestOutcome)> = matched_nodes
+                        let qualified: Vec<(&str, TestOutcome)> = matched_nodes
                             .iter()
                             .filter_map(|n| {
-                                let s = n.nodeid.strip_prefix(&prefix)?;
-                                s.contains("::").then(|| (s.to_string(), n.outcome))
+                                let s = n.nodeid.strip_prefix(tf_prefix.as_str())?;
+                                s.contains("::").then_some((s, n.outcome))
                             })
                             .collect();
                         if !qualified.is_empty() {
                             matched_nodes.retain(|n| {
-                                let Some(s) = n.nodeid.strip_prefix(&prefix) else {
+                                let Some(s) = n.nodeid.strip_prefix(tf_prefix.as_str()) else {
                                     return true;
                                 };
                                 if s.contains("::") {
                                     return true;
                                 }
-                                let suffix = format!("::{s}");
-                                !qualified
-                                    .iter()
-                                    .any(|(q, q_out)| q.ends_with(&suffix) && *q_out == n.outcome)
+                                !qualified.iter().any(|&(q, q_out)| {
+                                    q_out == n.outcome
+                                        && q.ends_with(s)
+                                        && q.len()
+                                            .checked_sub(s.len() + 2)
+                                            .and_then(|idx| q.as_bytes().get(idx..idx + 2))
+                                            == Some(b"::")
+                                })
                             });
                         }
                     }
@@ -1792,6 +2000,7 @@ impl ManagedRoot {
             };
 
             let executing_rust = to_execute.iter().any(|tf| tf.ends_with(".rs"));
+            let lang_filter = req.language_filter.as_deref();
             let mut ruff_scope: BTreeSet<String> = BTreeSet::new();
             for raw in &norm_targets {
                 let norm = raw
@@ -1804,24 +2013,25 @@ impl ManagedRoot {
                 if (norm.ends_with(".py")
                     || norm.ends_with(".rs")
                     || crate::ast_graph::is_frontend_source_path(&norm))
+                    && file_matches_language_filter(&norm, lang_filter)
                     && guard.graph.files.contains_key(&norm)
                 {
                     ruff_scope.insert(norm);
                 }
             }
             for tf in &target_test_files {
-                if tf.ends_with(".py")
+                if (tf.ends_with(".py")
                     || tf.ends_with(".rs")
-                    || crate::ast_graph::is_frontend_source_path(tf)
+                    || crate::ast_graph::is_frontend_source_path(tf))
+                    && file_matches_language_filter(tf, lang_filter)
                 {
                     ruff_scope.insert(tf.clone());
                 }
                 if let Some(ids) = guard.graph.transitive_dep_ids_for_test.get(tf) {
                     for &id in ids {
                         if let Some(dep_path) = guard.graph.file_index_to_path.get(id as usize)
-                            && (dep_path.ends_with(".py")
-                                || dep_path.ends_with(".rs")
-                                || crate::ast_graph::is_frontend_source_path(dep_path))
+                            && same_lint_ecosystem(tf, dep_path)
+                            && file_matches_language_filter(dep_path, lang_filter)
                         {
                             ruff_scope.insert(dep_path.clone());
                         }
@@ -2074,7 +2284,10 @@ impl ManagedRoot {
                 }
             };
 
-            self.warm_environment_probes_if_stale(Duration::from_secs(60));
+            self.warm_environment_probes_scoped_if_stale(
+                ProbeScope::for_concrete_files(&to_execute),
+                Duration::from_secs(60),
+            );
             let mut guard = self.lock_state();
             for (tf, dh) in &dep_hashes_for_exec {
                 guard.in_flight.remove(&flight_key(tf, dh));
@@ -2250,6 +2463,7 @@ impl ManagedRoot {
                     guard.graph.recompute_edges();
                     let environment_hash = guard.graph.environment_hash.clone();
                     guard.graph.apply_environment_hash(environment_hash);
+                    self.sync_watcher_data_directives_locked(&guard);
                     for record in &mut stable_records {
                         if let Some(dep_hash) =
                             guard.graph.dep_hash_for_test_or_explicit(&record.test_file)
@@ -2441,6 +2655,7 @@ impl ManagedRoot {
                         // execution AND `exec_timeout < compile_timeout` NEVER lets harnesses hang!
                         let mut pre_cmd = Command::new(prog);
                         pre_cmd.current_dir(&spec.root);
+                        apply_cargo_exec_env(&mut pre_cmd, "on_demand");
                         pre_cmd.args(base_args);
                         if extra_has_doc {
                             pre_cmd.arg("build").arg("--lib");
@@ -2516,6 +2731,7 @@ impl ManagedRoot {
                     if !precompile_failed {
                     let mut cmd = Command::new(prog);
                     cmd.current_dir(&spec.root);
+                    apply_cargo_exec_env(&mut cmd, "on_demand");
                     cmd.args(base_args);
                     cmd.arg("test");
                     for (_, pn) in &pkgs {
@@ -2645,6 +2861,7 @@ impl ManagedRoot {
                         // Always precompile under `compile_timeout` and execute under `exec_timeout`!
                         let mut pre_cmd = Command::new(prog);
                         pre_cmd.current_dir(&cdir_abs);
+                        apply_cargo_exec_env(&mut pre_cmd, "on_demand");
                         pre_cmd.args(base_args);
                         if is_doc_group {
                             // `cargo test --doc` links against the non-test library (`cargo build --lib`),
@@ -2724,6 +2941,7 @@ impl ManagedRoot {
                     };
                     let mut cmd = Command::new(prog);
                     cmd.current_dir(&cdir_abs);
+                    apply_cargo_exec_env(&mut cmd, "on_demand");
                     cmd.args(base_args);
                     cmd.arg(if is_build_subcmd { "build" } else { "test" });
                     if let Some(ref pn) = pn_opt {
@@ -2826,7 +3044,7 @@ impl ManagedRoot {
         // 3. Reconcile live source files & verify cached/executed `dep_hash`, watermarks, AND
         //    uncovered crate fingerprints (so mid-check edits to a custom harness NEVER pass stale)!
         if ran_uncovered_cargo_check {
-            self.warm_environment_probes_unlocked();
+            self.warm_environment_probes_scoped_unlocked(ProbeScope::rust_only());
             let mut guard = self.lock_state();
             if guard.cache.disk_changed_since_sync() {
                 drop(guard);
@@ -3046,10 +3264,22 @@ impl ManagedRoot {
         );
         let mut output_parts = Vec::new();
         if !ruff_diagnostics.is_empty() {
-            let mut ruff_lines = vec![format!(
-                "[ruff] {} pre-flight lint/syntax issue(s) detected (pass ruff_fix=true or run `tctx ruff --fix` to auto-fix safe rules):",
-                ruff_diagnostics.len()
-            )];
+            let lint_label = lint_label_for_diagnostics(&ruff_diagnostics);
+            let header = match lint_label {
+                "ruff" => format!(
+                    "[ruff] {} pre-flight lint/syntax issue(s) detected (pass ruff_fix=true or run `tctx ruff --fix` to auto-fix safe rules):",
+                    ruff_diagnostics.len()
+                ),
+                "clippy" => format!(
+                    "[clippy] {} pre-flight Rust lint/compiler issue(s) detected (pass ruff_fix=true on a crate directory to auto-fix safe suggestions):",
+                    ruff_diagnostics.len()
+                ),
+                other => format!(
+                    "[{other}] {} pre-flight lint/syntax issue(s) detected (pass ruff_fix=true to auto-fix safe rules):",
+                    ruff_diagnostics.len()
+                ),
+            };
+            let mut ruff_lines = vec![header];
             for diag in ruff_diagnostics.iter().take(10) {
                 let fix_tag = if diag.fixable { " [fixable]" } else { "" };
                 ruff_lines.push(format!(
@@ -3073,8 +3303,9 @@ impl ManagedRoot {
             output_parts.push(effective_delta_stdout);
         }
         if skipped > 0 {
+            let runner_label = runner_label_for_targets(&target_test_files);
             output_parts.push(format!(
-                "[test-context] {skipped} skipped tests are never cached or treated as verified. TCTX runs pytest in the daemon environment, so tests that skip for a missing variable or service (see the SKIPPED lines above) must be run directly with the project's own wrapper."
+                "[test-context] {skipped} skipped tests are never cached or treated as verified. TCTX runs {runner_label} in the daemon environment, so tests that skip for a missing variable or service (see the SKIPPED lines above) must be run directly with the project's own wrapper."
             ));
         }
         if cached_summaries.iter().any(|item| !item.outcome.is_green()) {

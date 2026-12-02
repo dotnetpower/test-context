@@ -1,7 +1,10 @@
 use super::*;
 
 pub(super) fn unescape_css_token(raw: &str) -> std::borrow::Cow<'_, str> {
-    if !raw.as_bytes().contains(&b'\\') {
+    if raw.len() > 64 * 1024 {
+        return std::borrow::Cow::Borrowed("");
+    }
+    if memchr::memchr(b'\\', raw.as_bytes()).is_none() {
         return std::borrow::Cow::Borrowed(raw);
     }
     let bytes = raw.as_bytes();
@@ -62,6 +65,9 @@ pub fn parse_css_source(source: &str) -> ParsedPythonFile {
 }
 
 pub fn parse_css_source_for_path(rel_path: &str, source: &str) -> ParsedPythonFile {
+    if source.is_empty() {
+        return ParsedPythonFile::default();
+    }
     let is_plain_css = rel_path.ends_with(".css");
     let mut imports = BTreeSet::new();
     let mut data_refs = BTreeSet::new();
@@ -70,6 +76,20 @@ pub fn parse_css_source_for_path(rel_path: &str, source: &str) -> ParsedPythonFi
     let len = bytes.len();
     let mut i = 0usize;
 
+    let find_block_comment_end = |mut p: usize| -> usize {
+        while p < len {
+            let Some(off) = memchr::memchr(b'*', &bytes[p..]) else {
+                return len;
+            };
+            p += off;
+            if p + 1 < len && bytes[p + 1] == b'/' {
+                return p + 2;
+            }
+            p += 1;
+        }
+        len
+    };
+
     let scan_css_string = |start: usize| -> Option<(&str, usize)> {
         let q = *bytes.get(start)?;
         if q != b'"' && q != b'\'' {
@@ -77,14 +97,13 @@ pub fn parse_css_source_for_path(rel_path: &str, source: &str) -> ParsedPythonFi
         }
         let mut p = start + 1;
         while p < len {
-            if bytes[p] == b'\\' && p + 1 < len {
-                p += 2;
+            let off = memchr::memchr2(q, b'\\', &bytes[p..])?;
+            p += off;
+            if bytes[p] == b'\\' {
+                p = (p + 2).min(len);
                 continue;
             }
-            if bytes[p] == q {
-                return Some((&source[start + 1..p], p + 1));
-            }
-            p += 1;
+            return Some((&source[start + 1..p], p + 1));
         }
         None
     };
@@ -94,11 +113,7 @@ pub fn parse_css_source_for_path(rel_path: &str, source: &str) -> ParsedPythonFi
             if bytes[p].is_ascii_whitespace() {
                 p += 1;
             } else if bytes[p] == b'/' && p + 1 < len && bytes[p + 1] == b'*' {
-                p += 2;
-                while p + 1 < len && !(bytes[p] == b'*' && bytes[p + 1] == b'/') {
-                    p += 1;
-                }
-                p = (p + 2).min(len);
+                p = find_block_comment_end(p + 2);
             } else {
                 break;
             }
@@ -111,11 +126,7 @@ pub fn parse_css_source_for_path(rel_path: &str, source: &str) -> ParsedPythonFi
             if bytes[p].is_ascii_whitespace() {
                 p += 1;
             } else if bytes[p] == b'/' && p + 1 < len && bytes[p + 1] == b'*' {
-                p += 2;
-                while p + 1 < len && !(bytes[p] == b'*' && bytes[p + 1] == b'/') {
-                    p += 1;
-                }
-                p = (p + 2).min(len);
+                p = find_block_comment_end(p + 2);
             } else if !is_plain_css && bytes[p] == b'/' && p + 1 < len && bytes[p + 1] == b'/' {
                 p = memchr::memchr(b'\n', &bytes[p..])
                     .map(|off| p + off + 1)
@@ -132,17 +143,13 @@ pub fn parse_css_source_for_path(rel_path: &str, source: &str) -> ParsedPythonFi
         Rule,
         GroupingAtRule,
     }
-    let mut block_stack: Vec<CssBlockKind> = Vec::new();
+    let mut block_stack: Vec<CssBlockKind> = Vec::with_capacity(16);
     let mut pending_grouping_at_rule = false;
     let mut after_local_prefix = false;
     while i < len {
         let b = bytes[i];
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
+            i = find_block_comment_end(i + 2);
             continue;
         }
         // Plain CSS has no `//` comments (`--url: https://example.com;`), so only SCSS/SASS/LESS
@@ -153,13 +160,18 @@ pub fn parse_css_source_for_path(rel_path: &str, source: &str) -> ParsedPythonFi
                 .unwrap_or(len);
             continue;
         }
+        const MAX_CSS_BLOCK_DEPTH: usize = 512;
         if b == b'{' {
             let kind = if pending_grouping_at_rule {
                 CssBlockKind::GroupingAtRule
             } else {
                 CssBlockKind::Rule
             };
-            block_stack.push(kind);
+            if block_stack.len() < MAX_CSS_BLOCK_DEPTH {
+                block_stack.push(kind);
+            } else {
+                defined_symbols.insert("css_has_global".to_string());
+            }
             pending_grouping_at_rule = false;
             after_local_prefix = false;
             i += 1;
@@ -226,19 +238,33 @@ pub fn parse_css_source_for_path(rel_path: &str, source: &str) -> ParsedPythonFi
                 p += 1;
             }
             let kw = &source[kw_start..p];
-            let kw_lower = kw.to_ascii_lowercase();
-            // Match CSS at-rule names case-insensitively (`@MEDIA`, `@Supports`) and treat
-            // unknown block at-rules conservatively as grouping rules so nested selectors are checked.
-            if matches!(
-                kw_lower.as_str(),
-                "font-face" | "keyframes" | "property" | "layer" | "page" | "import"
-            ) || kw_lower.ends_with("-keyframes")
+            let ends_with_ci_keyframes = kw.len() >= 10
+                && kw
+                    .as_bytes()
+                    .get(kw.len() - 10..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(b"-keyframes"));
+            // Match CSS at-rule names case-insensitively (`@MEDIA`, `@Supports`) without allocating.
+            if kw.eq_ignore_ascii_case("font-face")
+                || kw.eq_ignore_ascii_case("keyframes")
+                || kw.eq_ignore_ascii_case("property")
+                || kw.eq_ignore_ascii_case("layer")
+                || kw.eq_ignore_ascii_case("page")
+                || kw.eq_ignore_ascii_case("import")
+                || ends_with_ci_keyframes
             {
                 defined_symbols.insert("css_has_global".to_string());
-            } else if !matches!(kw_lower.as_str(), "charset" | "namespace" | "use" | "forward") {
+            } else if !(kw.eq_ignore_ascii_case("charset")
+                || kw.eq_ignore_ascii_case("namespace")
+                || kw.eq_ignore_ascii_case("use")
+                || kw.eq_ignore_ascii_case("forward"))
+            {
                 pending_grouping_at_rule = true;
             }
-            if matches!(kw_lower.as_str(), "import" | "use" | "forward" | "require") {
+            if kw.eq_ignore_ascii_case("import")
+                || kw.eq_ignore_ascii_case("use")
+                || kw.eq_ignore_ascii_case("forward")
+                || kw.eq_ignore_ascii_case("require")
+            {
                 p = skip_ws_and_comments(p);
                 if let Some((spec, next_p)) = scan_css_string(p) {
                     let decoded = unescape_css_token(spec);

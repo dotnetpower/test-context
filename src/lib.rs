@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod exclusion_policy;
 pub mod mcp;
 pub mod policy;
+pub mod pressure;
 pub mod registration;
 pub mod runner;
 pub mod shared_mcp;

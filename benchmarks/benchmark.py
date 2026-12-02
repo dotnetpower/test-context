@@ -311,7 +311,13 @@ def percentile(values, fraction):
     return values[lower] + (values[upper] - values[lower]) * (position - lower)
 
 
-def summarize(records, sessions, bootstrap=5000):
+def summarize(records, sessions, bootstrap=None):
+    if bootstrap is None:
+        raw_draws = os.environ.get("TCTX_BENCH_BOOTSTRAP_DRAWS", "5000")
+        try:
+            bootstrap = max(100, min(50000, int(raw_draws)))
+        except ValueError:
+            bootstrap = 5000
     summaries = {}
     rng = random.Random(83171)
     for kind in (*KINDS, "all"):
@@ -645,9 +651,15 @@ def main():
                         (res_on["cached_files_count"] == 3 and res_on["executed_files_count"] == 1)
                         or (
                             res_on["cached_files_count"] == 4
-                            and res_on["joined_background_files_count"] > 0
+                            and (
+                                res_on["joined_background_files_count"] > 0
+                                or any(
+                                    f.get("source") == "cached(background)"
+                                    for f in res_on.get("cached_files", [])
+                                )
+                            )
                         )
-                    ), f"Expected 3 cached + 1 executed (or singleflight join), got: {res_on}"
+                    ), f"Expected 3 cached + 1 executed (or background/singleflight completion), got: {res_on}"
                     records.append(
                         {
                             "session": session,

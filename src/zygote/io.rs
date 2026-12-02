@@ -3,13 +3,30 @@ use super::*;
 pub(super) const MAX_ZYGOTE_FRAME: usize = 4 * 1024 * 1024;
 pub(super) const ZYGOTE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn fill_buf_retry_eintr(reader: &mut BufReader<ChildStdout>) -> std::io::Result<&[u8]> {
+    loop {
+        match reader.fill_buf() {
+            Ok(buf) => {
+                // Re-borrow with the method return lifetime cleanly via length check below.
+                let len = buf.len();
+                return Ok(&reader.buffer()[..len]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub(super) fn read_line_with_deadline(
     reader: &mut BufReader<ChildStdout>,
     max_bytes: usize,
     deadline: Instant,
     context: &str,
 ) -> Result<String> {
-    let mut out = Vec::with_capacity(64);
+    if max_bytes == 0 {
+        return Err(invalid(format!("{context} exceeded max line length")).into());
+    }
+    let mut out = Vec::with_capacity(max_bytes.min(64));
     loop {
         let buffered = reader.buffer();
         if !buffered.is_empty() {
@@ -34,7 +51,7 @@ pub(super) fn read_line_with_deadline(
             return Err(invalid(format!("{context} timed out")).into());
         }
         wait_readable(reader.get_ref().as_raw_fd(), remaining, context)?;
-        let chunk = reader.fill_buf()?;
+        let chunk = fill_buf_retry_eintr(reader)?;
         if chunk.is_empty() {
             return Ok(String::from_utf8_lossy(&out).into_owned());
         }
@@ -47,6 +64,9 @@ pub(super) fn read_exact_with_deadline(
     deadline: Instant,
     context: &str,
 ) -> Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
     let mut filled = 0usize;
     while filled < buf.len() {
         let buffered = reader.buffer();
@@ -62,7 +82,7 @@ pub(super) fn read_exact_with_deadline(
             return Err(invalid(format!("{context} timed out")).into());
         }
         wait_readable(reader.get_ref().as_raw_fd(), remaining, context)?;
-        let chunk = reader.fill_buf()?;
+        let chunk = fill_buf_retry_eintr(reader)?;
         if chunk.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -93,6 +113,21 @@ pub(super) fn wait_readable(fd: i32, timeout: Duration, context: &str) -> Result
         };
         let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
         if ready > 0 {
+            if (descriptor.revents & libc::POLLNVAL) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    format!("{context} invalid file descriptor"),
+                )
+                .into());
+            }
+            if (descriptor.revents & libc::POLLERR) != 0 && (descriptor.revents & libc::POLLIN) == 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    format!("{context} pipe error"),
+                )
+                .into());
+            }
             return Ok(());
         }
         if ready == 0 {
@@ -106,20 +141,24 @@ pub(super) fn wait_readable(fd: i32, timeout: Duration, context: &str) -> Result
 }
 
 pub(super) fn write_all_with_deadline(stdin: &mut ChildStdin, data: &[u8], deadline: Instant) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
     let fd = stdin.as_raw_fd();
     let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if orig_flags >= 0 {
+    let changed_flags = orig_flags >= 0 && (orig_flags & libc::O_NONBLOCK) == 0;
+    if changed_flags {
         let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK) };
     }
-    struct RestoreFlags(i32, i32);
+    struct RestoreFlags(i32, i32, bool);
     impl Drop for RestoreFlags {
         fn drop(&mut self) {
-            if self.1 >= 0 {
+            if self.2 && self.1 >= 0 {
                 let _ = unsafe { libc::fcntl(self.0, libc::F_SETFL, self.1) };
             }
         }
     }
-    let _restore = RestoreFlags(fd, orig_flags);
+    let _restore = RestoreFlags(fd, orig_flags, changed_flags);
 
     let mut written = 0usize;
     while written < data.len() {
@@ -143,6 +182,13 @@ pub(super) fn write_all_with_deadline(stdin: &mut ChildStdin, data: &[u8], deadl
                 continue;
             }
             return Err(err.into());
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "zygote stdin pipe closed or errored",
+            )
+            .into());
         }
         match stdin.write(&data[written..]) {
             Ok(0) => {

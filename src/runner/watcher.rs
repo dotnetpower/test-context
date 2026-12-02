@@ -5,31 +5,40 @@ impl ManagedRoot {
         if directories.is_empty() {
             return;
         }
-        let mut watcher = self
-            .watcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(watcher) = watcher.as_mut() else {
-            return;
-        };
-        for directory in directories {
-            if let Err(error) = watcher.unwatch(directory) {
-                let already_removed = match &error.kind {
-                    notify::ErrorKind::WatchNotFound => true,
-                    notify::ErrorKind::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
-                    _ => false,
-                };
-                if !already_removed {
-                    guard.last_watcher_error =
-                        Some(format!("unwatch {}: {error}", directory.display()));
-                    continue;
-                }
-            }
-            guard.watched_dirs.remove(directory);
-            self.watcher_filter_dirs
+        let mut removed = Vec::with_capacity(directories.len());
+        {
+            let mut watcher = self
+                .watcher
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(directory);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(watcher) = watcher.as_mut() else {
+                return;
+            };
+            for directory in directories {
+                if let Err(error) = watcher.unwatch(directory) {
+                    let already_removed = match &error.kind {
+                        notify::ErrorKind::WatchNotFound => true,
+                        notify::ErrorKind::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+                        _ => false,
+                    };
+                    if !already_removed {
+                        guard.last_watcher_error =
+                            Some(format!("unwatch {}: {error}", directory.display()));
+                        continue;
+                    }
+                }
+                guard.watched_dirs.remove(directory);
+                removed.push(directory);
+            }
+        }
+        if !removed.is_empty() {
+            let mut filter_dirs = self
+                .watcher_filter_dirs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for directory in removed {
+                filter_dirs.remove(directory);
+            }
         }
     }
 
@@ -214,6 +223,7 @@ impl ManagedRoot {
     }
 
     pub(super) fn drain_fs_events_locked(&self, guard: &mut RootState) {
+        self.fs_wake_pending.store(false, Ordering::Release);
         let mut raw_paths = BTreeSet::new();
         let mut retired_watch_roots = BTreeSet::new();
         let mut directory_moves = Vec::new();
@@ -419,11 +429,9 @@ impl ManagedRoot {
             }
         }
 
-        // Batch-check missing files at most once (max 1 brief yield, never N × 25ms inside lock)
+        // Re-check missing candidates without sleeping while holding `RootState` lock so
+        // concurrent IPC readers never stall on file-delete events.
         if !missing_candidates.is_empty() {
-            if missing_candidates.len() <= 4 {
-                std::thread::sleep(Duration::from_millis(10));
-            }
             for (rel, rel_str) in missing_candidates {
                 let full = guard.workspace.root.join(&rel);
                 if let Some(stamp) = file_stamp(&full) {
@@ -507,6 +515,7 @@ impl ManagedRoot {
             let mut scan_stack = newly_watched_roots;
             let mut scanned_entries = 0usize;
             let mut scan_truncated = false;
+            let mut saw_excluded_watched_data = false;
             while let Some(dir) = scan_stack.pop() {
                 if scanned_entries >= 1_024 {
                     scan_truncated = true;
@@ -547,7 +556,8 @@ impl ManagedRoot {
                         if guard.graph.matches_any_watched_data_dir(&dir_rel_str)
                             && guard.workspace.is_excluded_or_ignored_rel(rel)
                         {
-                            guard.graph.discovery_budget_exceeded = true;
+                            // Keep exclusions intact and re-evaluate data_refs so only referencing tests fail closed.
+                            saw_excluded_watched_data = true;
                             continue;
                         }
                         if let Some(name) = ep.file_name().and_then(|n| n.to_str())
@@ -583,8 +593,8 @@ impl ManagedRoot {
                         if (matches_watched_dir || matches_missing_ref)
                             && guard.workspace.is_excluded_or_ignored_rel(rel)
                         {
-                            // Preserve exclusions during catch-up scans AND fail closed.
-                            guard.graph.discovery_budget_exceeded = true;
+                            // Preserve exclusions during catch-up scans and re-evaluate referencing tests.
+                            saw_excluded_watched_data = true;
                             continue;
                         }
                         if !guard.workspace.is_permitted_rel(rel)
@@ -641,6 +651,13 @@ impl ManagedRoot {
                     }
                 }
             }
+            if saw_excluded_watched_data {
+                guard
+                    .graph
+                    .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
+                guard.graph.refresh_untrackable_tests();
+                guard.generation = guard.generation.saturating_add(1);
+            }
             if scan_truncated {
                 // Complete full overflow reconciliation inline before returning so the current
                 // request never resolves targets against a truncated directory scan.
@@ -655,8 +672,7 @@ impl ManagedRoot {
             return;
         }
         if !changed_rels.is_empty() {
-            self.has_raw_or_data_watches
-                .store(guard.graph.has_raw_or_data_watch_directives(), Ordering::Release);
+            self.sync_watcher_data_directives_locked(guard);
             invalidate_git_dirty_cache(&guard.workspace.root);
             let pytest_cfg_touched = changed_rels.iter().any(|rel| {
                 matches!(
@@ -682,8 +698,7 @@ impl ManagedRoot {
                     .watcher_testpaths
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = guard.graph.testpaths.clone();
-                self.has_raw_or_data_watches
-                    .store(guard.graph.has_raw_or_data_watch_directives(), Ordering::Release);
+                self.sync_watcher_data_directives_locked(guard);
                 let tp_watch_dirs: BTreeSet<PathBuf> = collect_testpath_watch_dirs(
                     &guard.workspace.root,
                     &guard.graph.testpaths,
@@ -720,8 +735,7 @@ impl ManagedRoot {
                 guard
                     .graph
                     .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
-                self.has_raw_or_data_watches
-                    .store(guard.graph.has_raw_or_data_watch_directives(), Ordering::Release);
+                self.sync_watcher_data_directives_locked(guard);
                 // Install watches for any newly discovered Go embed or cgo header directories
                 // BEFORE finalizing edges, then rescan once if new watches were added so files
                 // created in the watch-installation race window cannot be missed.
@@ -752,31 +766,34 @@ impl ManagedRoot {
                 Self::enqueue_affected_locked(guard, affected);
                 self.condvar.notify_all();
             }
+            self.sync_atomic_counters_locked(guard);
         }
     }
 
     pub(super) fn invalidate_ruff_for_changed_locked(guard: &mut RootState, changed_rels: &[String]) {
         let mut touched_rust_crates = BTreeSet::new();
+        let mut invalidate_all_rust = false;
+        let mut invalidate_all_py = false;
+        let mut invalidate_all_fe = false;
         for rel_str in changed_rels {
             let file_name = Path::new(rel_str).file_name().and_then(|n| n.to_str());
             if matches!(
                 file_name,
-                Some(
-                    "pyproject.toml"
-                        | "ruff.toml"
-                        | ".ruff.toml"
-                        | "Cargo.toml"
-                        | "clippy.toml"
-                        | ".clippy.toml"
-                        | "biome.json"
-                        | "biome.jsonc"
-                        | "tsconfig.json"
-                )
+                Some("pyproject.toml" | "ruff.toml" | ".ruff.toml")
+            ) {
+                invalidate_all_py = true;
+            } else if matches!(
+                file_name,
+                Some("Cargo.toml" | "clippy.toml" | ".clippy.toml")
+            ) {
+                invalidate_all_rust = true;
+            } else if matches!(
+                file_name,
+                Some("biome.json" | "biome.jsonc" | "tsconfig.json")
             ) || file_name
                 .is_some_and(|n| n.starts_with("eslint.config.") || n.starts_with(".eslintrc"))
             {
-                guard.ruff_cache.clear();
-                guard.ruff_config_generation = guard.ruff_config_generation.saturating_add(1);
+                invalidate_all_fe = true;
             } else if rel_str.ends_with(".rs") {
                 touched_rust_crates.insert(crate::ast_graph::rust_crate_dir(rel_str));
                 guard.ruff_cache.remove(rel_str);
@@ -792,7 +809,23 @@ impl ManagedRoot {
                 }
             }
         }
-        if !touched_rust_crates.is_empty() {
+        if invalidate_all_py {
+            guard.ruff_cache.retain(|k, _| !k.ends_with(".py"));
+            guard.ruff_py_config_gen = guard.ruff_py_config_gen.saturating_add(1);
+        }
+        if invalidate_all_fe {
+            guard
+                .ruff_cache
+                .retain(|k, _| !crate::ast_graph::is_frontend_source_path(k));
+            guard.ruff_fe_config_gen = guard.ruff_fe_config_gen.saturating_add(1);
+        }
+        if invalidate_all_rust {
+            guard.ruff_cache.retain(|k, _| !k.ends_with(".rs"));
+            guard.ruff_rs_config_gen = guard.ruff_rs_config_gen.saturating_add(1);
+            for gen_val in guard.ruff_crate_generations.values_mut() {
+                *gen_val = gen_val.saturating_add(1);
+            }
+        } else if !touched_rust_crates.is_empty() {
             for crate_dir in &touched_rust_crates {
                 let entry = guard
                     .ruff_crate_generations
@@ -904,6 +937,7 @@ impl ManagedRoot {
     }
 
     pub(super) fn run_overflow_reconcile_locked(&self, guard: &mut RootState) {
+        guard.watcher_overflows_total = guard.watcher_overflows_total.saturating_add(1);
         invalidate_git_dirty_cache(&guard.workspace.root);
         invalidate_pythonpath_cache(&guard.workspace.root);
         // Always refresh `.gitignore` matcher on overflow recovery (cached by `FileStamp`, so
@@ -955,12 +989,16 @@ impl ManagedRoot {
                     || inventory.skipped_oversized_files > inventory.skipped_oversized_paths.len()
                     || inventory.skipped_unreadable_dirs > 0;
                 let mut extra_dirs = BTreeSet::new();
+                let mut seen_ancestors: std::collections::HashSet<PathBuf> =
+                    std::collections::HashSet::new();
                 for rel_path in &inventory.files {
                     let rel_str = rel_path.to_string_lossy().replace('\\', "/");
                     let full = guard.workspace.root.join(rel_path);
                     let mut cur = full.parent();
                     while let Some(dir) = cur {
-                        if !dir.starts_with(&guard.workspace.root) {
+                        if !dir.starts_with(&guard.workspace.root)
+                            || !seen_ancestors.insert(dir.to_path_buf())
+                        {
                             break;
                         }
                         if !guard.watched_dirs.contains(dir) {
@@ -1016,8 +1054,7 @@ impl ManagedRoot {
                     .watcher_testpaths
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = guard.graph.testpaths.clone();
-                self.has_raw_or_data_watches
-                    .store(guard.graph.has_raw_or_data_watch_directives(), Ordering::Release);
+                self.sync_watcher_data_directives_locked(guard);
                 let new_tp_dirs: BTreeSet<PathBuf> = collect_testpath_watch_dirs(
                     &guard.workspace.root,
                     &guard.graph.testpaths,
@@ -1073,8 +1110,7 @@ impl ManagedRoot {
             guard
                 .graph
                 .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
-            self.has_raw_or_data_watches
-                .store(guard.graph.has_raw_or_data_watch_directives(), Ordering::Release);
+            self.sync_watcher_data_directives_locked(guard);
             let embed_watch_dirs: BTreeSet<PathBuf> = guard
                 .graph
                 .required_watch_dirs
@@ -1120,8 +1156,7 @@ impl ManagedRoot {
             guard
                 .graph
                 .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
-            self.has_raw_or_data_watches
-                .store(guard.graph.has_raw_or_data_watch_directives(), Ordering::Release);
+            self.sync_watcher_data_directives_locked(guard);
             let mut late_dirs: BTreeSet<PathBuf> = guard
                 .graph
                 .required_watch_dirs
@@ -1192,10 +1227,13 @@ impl ManagedRoot {
     }
 
     pub(super) fn maybe_safety_reconcile_locked(&self, guard: &mut RootState) {
-        if guard.last_safety_scan.elapsed() >= Duration::from_secs(300) {
+        let interval_secs =
+            crate::pressure::effective_safety_scan_interval_secs(guard.graph.files.len());
+        if guard.last_safety_scan.elapsed() >= Duration::from_secs(interval_secs) {
             self.prune_missing_watch_dirs_locked(guard);
             Self::reconcile_live_files_locked(guard, None);
             guard.last_safety_scan = Instant::now();
+            self.sync_atomic_counters_locked(guard);
         }
     }
 
@@ -1234,17 +1272,33 @@ impl ManagedRoot {
     /// lock to compare directly against `guard.graph`'s stored hashes and apply any updates.
     /// This avoids BOTH stale fingerprints from pre-warmed caches AND holding the root mutex
     /// across slow subprocess probes or dotenv/site-packages filesystem scans.
-    pub(super) fn warm_environment_probes_if_stale(&self, max_age: Duration) {
-        {
-            let guard = self.lock_state();
-            if guard.last_environment_check.elapsed() < max_age {
-                return;
-            }
+    pub(super) fn warm_environment_probes_scoped_if_stale(
+        &self,
+        scope: ProbeScope,
+        max_age: Duration,
+    ) {
+        if scope.is_empty() {
+            return;
         }
-        self.warm_environment_probes_unlocked();
+        let stale_scope = {
+            let guard = self.lock_state();
+            let is_stale = |ts: Option<Instant>| ts.is_none_or(|t| t.elapsed() >= max_age);
+            ProbeScope {
+                python: scope.python && is_stale(guard.last_py_env_check),
+                rust: scope.rust && is_stale(guard.last_rs_env_check),
+                frontend: scope.frontend && is_stale(guard.last_fe_env_check),
+            }
+        };
+        if stale_scope.is_empty() {
+            return;
+        }
+        self.warm_environment_probes_scoped_unlocked(stale_scope);
     }
 
-    pub(super) fn warm_environment_probes_unlocked(&self) {
+    pub(super) fn warm_environment_probes_scoped_unlocked(&self, scope: ProbeScope) {
+        if scope.is_empty() {
+            return;
+        }
         // Serialize concurrent env probes outside `RootState` mutex so an older probe finishing
         // last can never overwrite a newer probe's freshly observed external config/toolchain hash.
         let _probe_guard = self
@@ -1270,19 +1324,24 @@ impl ManagedRoot {
                 .files
                 .keys()
                 .any(|p| crate::ast_graph::is_frontend_source_path(p));
-            let has_py = !guard.spec.pytest_cmd.is_empty()
-                || guard.graph.files.keys().any(|p| p.ends_with(".py"));
-            let fe_dirs = if has_fe {
+            let has_py = has_python_test_context(&guard.spec, &guard.graph);
+            let probe_fe = scope.frontend && has_fe;
+            let probe_rs_parts = (scope.rust || (scope.python && has_py)) && has_rs;
+            let fe_dirs = if probe_fe {
                 collect_frontend_env_dirs(&guard.spec, Some(&guard.graph))
             } else {
                 BTreeSet::new()
             };
-            let rs_tc_dirs = if has_rs {
+            let rs_tc_dirs = if probe_rs_parts {
                 rust_toolchain_dirs_for_graph(&guard.spec.root, Some(&guard.graph))
             } else {
                 Vec::new()
             };
-            let cargo_cfg_cands = cargo_config_candidates_for_spec(&guard.spec, Some(&guard.graph));
+            let cargo_cfg_cands = if probe_rs_parts || scope.rust || (scope.python && has_py) {
+                cargo_config_candidates_for_spec(&guard.spec, Some(&guard.graph))
+            } else {
+                BTreeSet::new()
+            };
             (
                 guard.spec.clone(),
                 guard.workspace.clone(),
@@ -1294,66 +1353,122 @@ impl ManagedRoot {
                 cargo_cfg_cands,
             )
         };
-        let has_ext_now = has_rs
-            && (cargo_cfg_cands
-                .iter()
-                .any(|cand| cargo_config_traverses_symlink(&spec.root, cand))
-                || !effective_external_cargo_configs(&spec).is_empty());
-        let non_py_hash = environment_fingerprint_from_parts(
-            &spec,
-            false,
-            has_rs,
-            &rs_tc_dirs,
-            &cargo_cfg_cands,
-        );
-        let (env_hash, py_uncacheable) = if has_py {
-            let (ident, plugs) = python_runtime_identity(&spec);
-            let py_unc = ident.contains(PY_ENV_UNCACHEABLE_SENTINEL)
-                || plugs.iter().any(|p| p.contains(PY_ENV_UNCACHEABLE_SENTINEL));
-            let h = environment_fingerprint_from_parts(
+        let probe_non_py = scope.rust || (!has_rs && scope.frontend);
+        let has_ext_now = if scope.rust {
+            Some(
+                has_rs
+                    && (cargo_cfg_cands
+                        .iter()
+                        .any(|cand| cargo_config_traverses_symlink(&spec.root, cand))
+                        || !effective_external_cargo_configs(&spec).is_empty()),
+            )
+        } else {
+            None
+        };
+        let non_py_hash_opt = if probe_non_py {
+            Some(environment_fingerprint_from_parts(
                 &spec,
-                true,
+                false,
                 has_rs,
                 &rs_tc_dirs,
                 &cargo_cfg_cands,
-            );
-            (h, py_unc)
+            ))
         } else {
-            (non_py_hash.clone(), false)
+            None
         };
-        let (fe_hash, fe_uncacheable) = if has_fe {
-            frontend_environment_fingerprint_and_cacheability(&spec, &fe_dirs, Some(&workspace))
+        let py_probe_opt = if scope.python {
+            if has_py {
+                let (ident, plugs) = python_runtime_identity(&spec);
+                let py_unc = ident.contains(PY_ENV_UNCACHEABLE_SENTINEL)
+                    || plugs.iter().any(|p| p.contains(PY_ENV_UNCACHEABLE_SENTINEL));
+                let h = environment_fingerprint_from_parts(
+                    &spec,
+                    true,
+                    has_rs,
+                    &rs_tc_dirs,
+                    &cargo_cfg_cands,
+                );
+                Some((h, py_unc))
+            } else {
+                non_py_hash_opt.as_ref().map(|non_py| (non_py.clone(), false))
+            }
         } else {
-            (String::new(), false)
+            None
+        };
+        let fe_probe_opt = if scope.frontend {
+            if has_fe {
+                Some(frontend_environment_fingerprint_and_cacheability(
+                    &spec,
+                    &fe_dirs,
+                    Some(&workspace),
+                ))
+            } else {
+                Some((String::new(), false))
+            }
+        } else {
+            None
         };
 
         let mut guard = self.lock_state();
         let state = &mut *guard;
-        state.had_external_cargo_cfg = has_ext_now;
-        state.fe_env_uncacheable = fe_uncacheable;
-        state.py_env_uncacheable = py_uncacheable;
-        let part = state.env_partition.as_deref();
-        let env_hash = partition_env_hash(&env_hash, part);
-        let non_py_hash = partition_env_hash(&non_py_hash, part);
-        let fe_hash = partition_env_hash(&fe_hash, part);
-        if non_py_hash != state.graph.non_python_environment_hash
-            || env_hash != state.graph.environment_hash
-            || fe_hash != state.graph.frontend_environment_hash
+        let now = Instant::now();
+        if let Some(has_ext) = has_ext_now {
+            state.had_external_cargo_cfg = has_ext;
+        }
+        let part = state.env_partition.as_deref().map(ToOwned::to_owned);
+        let part_ref = part.as_deref();
+        let next_non_py = if let Some(h) = non_py_hash_opt {
+            partition_env_hash(&h, part_ref)
+        } else {
+            state.graph.non_python_environment_hash.clone()
+        };
+        let next_env = if let Some((h, py_unc)) = py_probe_opt {
+            state.py_env_uncacheable = py_unc;
+            partition_env_hash(&h, part_ref)
+        } else if !has_py && (scope.rust || scope.python) {
+            // When there is no Python test context, keep `environment_hash` aligned with
+            // `non_python_environment_hash` without running Python probes or corrupting Rust hash.
+            state.py_env_uncacheable = false;
+            next_non_py.clone()
+        } else {
+            state.graph.environment_hash.clone()
+        };
+        let next_fe = if let Some((h, fe_unc)) = fe_probe_opt {
+            state.fe_env_uncacheable = fe_unc;
+            partition_env_hash(&h, part_ref)
+        } else {
+            state.graph.frontend_environment_hash.clone()
+        };
+        if next_non_py != state.graph.non_python_environment_hash
+            || next_env != state.graph.environment_hash
+            || next_fe != state.graph.frontend_environment_hash
         {
             state
                 .graph
-                .apply_all_environment_hashes(env_hash, non_py_hash, fe_hash);
+                .apply_all_environment_hashes(next_env, next_non_py, next_fe);
         }
-        state.last_environment_check = Instant::now();
+        if scope.rust {
+            state.last_rs_env_check = Some(now);
+        }
+        if scope.python {
+            state.last_py_env_check = Some(now);
+        }
+        if scope.frontend {
+            state.last_fe_env_check = Some(now);
+        }
+        state.last_environment_check = now;
     }
 
     /// Foreground callers skip 300s full-workspace scans while the background worker handles them,
     /// but still perform an overdue scan if the background worker has been occupied for >= 600s.
     /// Environment fingerprinting is performed unlocked via `warm_environment_probes_unlocked`.
     pub(super) fn maybe_foreground_safety_reconcile_locked(&self, guard: &mut RootState) {
+        let overdue_secs = crate::pressure::effective_safety_scan_interval_secs(guard.graph.files.len())
+            .saturating_mul(2)
+            .max(600);
         if !guard.spec.policy.background_enabled
-            || guard.last_safety_scan.elapsed() >= Duration::from_secs(600)
-            || guard.last_environment_check.elapsed() >= Duration::from_secs(600)
+            || guard.last_safety_scan.elapsed() >= Duration::from_secs(overdue_secs)
+            || guard.last_environment_check.elapsed() >= Duration::from_secs(overdue_secs)
         {
             self.maybe_safety_reconcile_locked(guard);
         }
@@ -1452,10 +1567,7 @@ impl ManagedRoot {
             if files_to_check.len() >= 256 {
             let root_ref = &guard.workspace.root;
             let indexed_ref = &guard.graph.files;
-            let workers = std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(4)
-                .clamp(2, 8);
+            let workers = crate::pressure::effective_parallel_workers(8).max(1);
             let chunk_size = files_to_check.len().div_ceil(workers).max(1);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = files_to_check

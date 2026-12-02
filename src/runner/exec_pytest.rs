@@ -14,25 +14,40 @@ pub(super) fn execute_pytest_parallel(
     capture_dynamic_dependencies: bool,
     active_pgids: &Mutex<BTreeSet<i32>>,
 ) -> Result<(Vec<CachedTestRecord>, String)> {
-    let parallelism = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, 4);
-    let mut all_records = Vec::new();
-    let mut outputs = Vec::new();
-    for wave in invocation_targets.chunks(parallelism) {
-        let results = std::thread::scope(|scope| {
-            let handles: Vec<_> = wave
-                .iter()
-                .map(|target| {
-                    scope.spawn(move || {
-                        let file = target.split("::").next().unwrap_or(target);
-                        let mut one_hash = BTreeMap::new();
+    const MAX_PARALLEL_PYTEST_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+    let parallelism = crate::pressure::effective_parallel_workers(4)
+        .min(invocation_targets.len().max(1))
+        .max(1);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let abort_workers = std::sync::atomic::AtomicBool::new(false);
+    let idx_ref = &next_idx;
+    let abort_ref = &abort_workers;
+    let worker_results = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..parallelism)
+            .map(|_| {
+                scope.spawn(move || {
+                    use std::sync::atomic::Ordering;
+                    // Reuse one ZygoteManager and single-entry dep_hash map per worker across all stolen targets.
+                    let local_manager = Mutex::new(ZygoteManager::default());
+                    let mut worker_records = Vec::new();
+                    let mut worker_outputs = Vec::new();
+                    let mut worker_output_bytes = 0usize;
+                    let mut worker_truncated = false;
+                    let mut one_hash = BTreeMap::new();
+                    loop {
+                        if abort_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let i = idx_ref.fetch_add(1, Ordering::AcqRel);
+                        let Some(target) = invocation_targets.get(i) else {
+                            break;
+                        };
+                        let (file, _) = split_target_file_and_node_on_disk(&spec.root, target);
+                        one_hash.clear();
                         if let Some(hash) = dep_hashes.get(file) {
                             one_hash.insert(file.to_string(), hash.clone());
                         }
-                        let local_manager = Mutex::new(ZygoteManager::default());
-                        execute_pytest_batch(
+                        let batch_res = execute_pytest_batch(
                             spec,
                             std::slice::from_ref(target),
                             &one_hash,
@@ -47,29 +62,92 @@ pub(super) fn execute_pytest_parallel(
                             environment_hash,
                             pytest_plugins,
                             capture_dynamic_dependencies,
-                        )
+                        );
+                        let (mut records, output) = match batch_res {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                abort_ref.store(true, Ordering::Release);
+                                return Err(err);
+                            }
+                        };
+                        worker_records.append(&mut records);
+                        if !output.trim().is_empty() {
+                            if worker_output_bytes < MAX_PARALLEL_PYTEST_OUTPUT_BYTES {
+                                worker_output_bytes =
+                                    worker_output_bytes.saturating_add(output.len());
+                                worker_outputs.push(output);
+                            } else {
+                                worker_truncated = true;
+                            }
+                        }
+                    }
+                    Ok::<
+                        (Vec<CachedTestRecord>, Vec<String>, bool),
+                        Box<dyn std::error::Error + Send + Sync>,
+                    >((worker_records, worker_outputs, worker_truncated))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|payload| {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown panic payload");
+                        invalid(format!("parallel pytest worker panicked: {detail}")).into()
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| invalid("parallel pytest worker panicked").into())
-                        .and_then(|result| result)
-                })
-                .collect::<Vec<Result<(Vec<CachedTestRecord>, String)>>>()
-        });
-        for result in results {
-            let (mut records, output) = result?;
-            all_records.append(&mut records);
-            if !output.trim().is_empty() {
-                outputs.push(output);
+                    .and_then(|result| result)
+            })
+            .collect::<Vec<Result<(Vec<CachedTestRecord>, Vec<String>, bool)>>>()
+    });
+    let mut all_records = Vec::new();
+    let mut combined_output = String::new();
+    let mut truncated_output = false;
+    let mut any_worker_truncated = false;
+    for result in worker_results {
+        let (mut records, worker_outs, w_trunc) = result?;
+        any_worker_truncated |= w_trunc;
+        all_records.append(&mut records);
+        for chunk in worker_outs {
+            if truncated_output {
+                continue;
+            }
+            let sep_len = usize::from(!combined_output.is_empty());
+            if combined_output.len().saturating_add(sep_len).saturating_add(chunk.len())
+                > MAX_PARALLEL_PYTEST_OUTPUT_BYTES
+            {
+                let remaining = MAX_PARALLEL_PYTEST_OUTPUT_BYTES
+                    .saturating_sub(combined_output.len())
+                    .saturating_sub(sep_len);
+                if remaining > 0 {
+                    if !combined_output.is_empty() {
+                        combined_output.push('\n');
+                    }
+                    let mut cut = remaining.min(chunk.len());
+                    while cut > 0 && !chunk.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    combined_output.push_str(&chunk[..cut]);
+                }
+                combined_output.push_str("\n...[parallel pytest output truncated at 2 MiB budget]");
+                truncated_output = true;
+            } else {
+                if !combined_output.is_empty() {
+                    combined_output.push('\n');
+                }
+                combined_output.push_str(&chunk);
             }
         }
     }
-    Ok((all_records, outputs.join("\n")))
+    if !truncated_output && any_worker_truncated {
+        combined_output.push_str("\n...[parallel pytest output truncated at 2 MiB budget]");
+    }
+    Ok((all_records, combined_output))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -89,20 +167,19 @@ pub(super) fn execute_pytest_batch(
     pytest_plugins: &[String],
     capture_dynamic_dependencies: bool,
 ) -> Result<(Vec<CachedTestRecord>, String)> {
-    let rs_targets: Vec<String> = invocation_targets
-        .iter()
-        .filter(|t| split_target_file_and_node_on_disk(&spec.root, t).0.ends_with(".rs"))
-        .cloned()
-        .collect();
-    let fe_targets: Vec<String> = invocation_targets
-        .iter()
-        .filter(|t| {
-            crate::ast_graph::is_frontend_source_path(
-                split_target_file_and_node_on_disk(&spec.root, t).0,
-            )
-        })
-        .cloned()
-        .collect();
+    let mut rs_targets: Vec<String> = Vec::new();
+    let mut fe_targets: Vec<String> = Vec::new();
+    let mut py_targets: Vec<String> = Vec::new();
+    for t in invocation_targets {
+        let f = split_target_file_and_node_on_disk(&spec.root, t).0;
+        if f.ends_with(".rs") {
+            rs_targets.push(t.clone());
+        } else if crate::ast_graph::is_frontend_source_path(f) {
+            fe_targets.push(t.clone());
+        } else {
+            py_targets.push(t.clone());
+        }
+    }
     let sanitized_extra_args: Vec<String> = extra_args
         .iter()
         .filter(|a| {
@@ -115,14 +192,6 @@ pub(super) fn execute_pytest_batch(
         .cloned()
         .collect();
     let extra_args_for_non_rs = sanitized_extra_args.as_slice();
-    let py_targets: Vec<String> = invocation_targets
-        .iter()
-        .filter(|t| {
-            let f = split_target_file_and_node_on_disk(&spec.root, t).0;
-            !f.ends_with(".rs") && !crate::ast_graph::is_frontend_source_path(f)
-        })
-        .cloned()
-        .collect();
 
     if !rs_targets.is_empty() && fe_targets.is_empty() && py_targets.is_empty() {
         return execute_cargo_test_batch(

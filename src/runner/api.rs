@@ -1,13 +1,17 @@
 use super::*;
 
 impl ManagedRoot {
+    pub fn workspace_root(&self) -> PathBuf {
+        self.lock_state().workspace.root.clone()
+    }
+
     pub fn sync(&self, wait_background: bool) -> Result<serde_json::Value> {
         // Retry if a concurrent request updated/discovered files while we built `new_graph`
         // unlocked, so `sync` never overwrites a newer graph with a stale snapshot.
         for attempt in 0..3 {
             let (workspace, spec, start_gen, env_partition) = {
                 let mut guard = self.lock_state();
-                guard.last_activity = Instant::now();
+                self.touch_activity_locked(&mut guard);
                 self.drain_fs_events_locked(&mut guard);
                 (
                     guard.workspace.clone(),
@@ -29,28 +33,25 @@ impl ManagedRoot {
                 part,
             );
             new_graph.apply_all_environment_hashes(environment_hash, non_py_hash, fe_hash);
-            let mut watch_dirs = workspace
+            let watch_dirs = workspace
                 .watch_directories_for(new_graph.files.keys().map(Path::new), &spec.policy)?;
-            let mut sync_watch_set: BTreeSet<PathBuf> = watch_dirs.iter().cloned().collect();
+            let mut sync_watch_set: BTreeSet<PathBuf> = watch_dirs.into_iter().collect();
             for rel_dir in &new_graph.required_watch_dirs {
+                if sync_watch_set.len() >= spec.policy.max_watch_dirs {
+                    break;
+                }
                 let full_dir = workspace.root.join(rel_dir);
-                if full_dir.is_dir()
-                    && !sync_watch_set.contains(&full_dir)
-                    && sync_watch_set.len() < spec.policy.max_watch_dirs
-                    && sync_watch_set.insert(full_dir.clone())
-                {
-                    watch_dirs.push(full_dir);
+                if full_dir.is_dir() {
+                    sync_watch_set.insert(full_dir);
                 }
             }
             for tp_dir in
                 collect_testpath_watch_dirs(&workspace.root, &new_graph.testpaths, &spec.policy)
             {
-                if !sync_watch_set.contains(&tp_dir)
-                    && sync_watch_set.len() < spec.policy.max_watch_dirs
-                    && sync_watch_set.insert(tp_dir.clone())
-                {
-                    watch_dirs.push(tp_dir);
+                if sync_watch_set.len() >= spec.policy.max_watch_dirs {
+                    break;
                 }
+                sync_watch_set.insert(tp_dir);
             }
             let (sync_enum_dirs, sync_dirs_truncated) =
                 workspace.directories_limited_checked(&spec.policy);
@@ -58,12 +59,10 @@ impl ManagedRoot {
                 if sync_watch_set.len() >= spec.policy.max_watch_dirs {
                     break;
                 }
-                if sync_watch_set.insert(dir.clone()) {
-                    watch_dirs.push(dir);
-                }
+                sync_watch_set.insert(dir);
             }
             let mut guard = self.lock_state();
-            guard.last_activity = Instant::now();
+            self.touch_activity_locked(&mut guard);
             self.drain_fs_events_locked(&mut guard);
             if guard.generation != start_gen {
                 if attempt < 2 {
@@ -100,32 +99,7 @@ impl ManagedRoot {
                     applied_runtime_deps = true;
                 }
             }
-            let need_reconcile = guard.generation != start_gen;
-            if need_reconcile {
-                // Merge any newly ingested/created files from `guard.graph` that aren't in `new_graph`,
-                // then reconcile live disk state (edits & deletions) after installing `new_graph`.
-                let mut merged_any = false;
-                for (rel_str, old_node) in &guard.graph.files {
-                    if !new_graph.files.contains_key(rel_str) {
-                        let full = guard.workspace.root.join(rel_str);
-                        if let Some(stamp) = file_stamp(&full)
-                            && let Ok(bytes) = guard.workspace.read_known_with_limit(
-                                Path::new(rel_str),
-                                guard.spec.policy.max_file_bytes,
-                            )
-                        {
-                            new_graph.insert_file_bytes_with_stamp(rel_str, &bytes, Some(stamp));
-                            merged_any = true;
-                        } else if old_node.stamp.is_some() && full.is_file() {
-                            new_graph.files.insert(rel_str.clone(), old_node.clone());
-                            merged_any = true;
-                        }
-                    }
-                }
-                if merged_any || applied_runtime_deps {
-                    new_graph.recompute_edges();
-                }
-            } else if applied_runtime_deps {
+            if applied_runtime_deps {
                 new_graph.recompute_edges();
             }
             guard.workspace = workspace.clone();
@@ -137,32 +111,47 @@ impl ManagedRoot {
             guard.inventory_incomplete =
                 sync_dirs_truncated || new_graph.skipped_oversized_inventory;
             guard.unreadable_files = new_graph.unreadable_inventory_files.clone();
+            let sync_now = Instant::now();
+            let sync_has_py = has_python_test_context(&guard.spec, &new_graph);
+            let sync_has_fe = new_graph
+                .dep_hash_for_test
+                .keys()
+                .any(|p| crate::ast_graph::is_frontend_source_path(p))
+                || new_graph
+                    .files
+                    .keys()
+                    .any(|p| crate::ast_graph::is_frontend_source_path(p));
             guard.graph = new_graph;
+            guard.last_environment_check = sync_now;
+            guard.last_rs_env_check = Some(sync_now);
+            guard.last_py_env_check = sync_has_py.then_some(sync_now);
+            guard.last_fe_env_check = sync_has_fe.then_some(sync_now);
             *self
                 .watcher_testpaths
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = guard.graph.testpaths.clone();
-            self.has_raw_or_data_watches
-                .store(guard.graph.has_raw_or_data_watch_directives(), Ordering::Release);
-            if need_reconcile {
-                Self::reconcile_live_files_locked(&mut guard, None);
-            }
+            self.sync_watcher_data_directives_locked(&guard);
             self.prune_missing_watch_dirs_locked(&mut guard);
-            self.add_watch_dirs_locked(&mut guard, watch_dirs.into_iter().collect());
+            self.add_watch_dirs_locked(&mut guard, sync_watch_set);
             Self::refresh_required_watches_flag(&mut guard);
             guard.generation = guard.generation.saturating_add(1);
+            self.sync_atomic_counters_locked(&guard);
             if guard.spec.policy.background_enabled {
-                let candidates: Vec<(String, String)> = guard
+                let mut existing_queued: std::collections::HashSet<String> =
+                    guard.pending_queue.iter().cloned().collect();
+                let to_enqueue: Vec<String> = guard
                     .graph
                     .dep_hash_for_test
                     .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .filter(|(test_file, dep_hash)| {
+                        guard.cache.get_matching(test_file, dep_hash).is_none()
+                            && background_eligible_with_cache(&guard, test_file)
+                            && !existing_queued.contains(test_file.as_str())
+                    })
+                    .map(|(test_file, _)| test_file.clone())
                     .collect();
-                for (test_file, dep_hash) in candidates {
-                    if guard.cache.get_matching(&test_file, &dep_hash).is_none()
-                        && background_eligible_with_cache(&guard, &test_file)
-                        && !guard.pending_queue.contains(&test_file)
-                    {
+                for test_file in to_enqueue {
+                    if existing_queued.insert(test_file.clone()) {
                         guard.pending_queue.push_back(test_file);
                     }
                 }
@@ -188,7 +177,7 @@ impl ManagedRoot {
 
     pub fn invalidate(&self, files: &[String]) -> Result<serde_json::Value> {
         let mut guard = self.lock_state();
-        guard.last_activity = Instant::now();
+        self.touch_activity_locked(&mut guard);
         let norm_files = normalize_targets_for_root(&guard.workspace.root, files);
         let removed = if norm_files.is_empty() {
             guard.next_invalidation_seq = guard.next_invalidation_seq.saturating_add(1);
@@ -197,11 +186,13 @@ impl ManagedRoot {
             if guard.spec.policy.background_enabled {
                 let all_tests: Vec<String> =
                     guard.graph.dep_hash_for_test.keys().cloned().collect();
+                let mut queued_set: std::collections::HashSet<String> =
+                    guard.pending_queue.iter().cloned().collect();
                 for test_file in all_tests {
                     if !background_eligible_with_cache(&guard, &test_file) {
                         continue;
                     }
-                    if !guard.pending_queue.contains(&test_file) {
+                    if queued_set.insert(test_file.clone()) {
                         guard.pending_queue.push_back(test_file);
                     }
                 }
@@ -211,6 +202,8 @@ impl ManagedRoot {
         } else {
             let resolved = guard.graph.resolve_target_test_files(&norm_files);
             let mut count = 0usize;
+            let mut queued_set: std::collections::HashSet<String> =
+                guard.pending_queue.iter().cloned().collect();
             for test_file in resolved {
                 guard.next_invalidation_seq = guard.next_invalidation_seq.saturating_add(1);
                 let seq = guard.next_invalidation_seq;
@@ -220,7 +213,7 @@ impl ManagedRoot {
                 count += guard.cache.invalidate_file(&test_file);
                 if guard.spec.policy.background_enabled
                     && background_eligible_with_cache(&guard, &test_file)
-                    && !guard.pending_queue.contains(&test_file)
+                    && queued_set.insert(test_file.clone())
                 {
                     guard.pending_queue.push_back(test_file);
                 }
@@ -244,8 +237,131 @@ impl ManagedRoot {
     }
 
     pub fn status(&self) -> serde_json::Value {
-        let mut guard = self.lock_state();
-        self.drain_fs_events_locked(&mut guard);
+        let eps = self.recent_fs_events_per_sec();
+        let active_fg = ACTIVE_FOREGROUND_RUNS.load(Ordering::Acquire);
+        let env_paused =
+            std::env::var_os("TCTX_PAUSE_BACKGROUND").is_some_and(|value| value == "1");
+        let guard_opt = match self.state.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let mut guard = match guard_opt {
+            Some(g) => g,
+            None => {
+                // Non-blocking fast path when `state` is held by an active watcher reconcile or
+                // test setup: serve the latest cached snapshot with refreshed adaptive pressure
+                // telemetry instead of stalling status/UI polling for tens of seconds.
+                if let Some((captured, _key, mut snap)) = self
+                    .cached_status_snapshot
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    let indexed_approx = self.indexed_file_count();
+                    let p_snap = crate::pressure::current_snapshot(
+                        active_fg,
+                        self.policy_max_load_ratio_percent,
+                        indexed_approx,
+                        eps,
+                        env_paused || !self.policy_bg_enabled,
+                        self.policy_timeout_secs,
+                    );
+                    snap["state_busy"] = serde_json::json!(true);
+                    snap["snapshot_age_ms"] = serde_json::json!(
+                        u64::try_from(captured.elapsed().as_millis()).unwrap_or(u64::MAX)
+                    );
+                    snap["background_running"] =
+                        serde_json::json!(self.bg_running_atomic.load(Ordering::Acquire));
+                    snap["background_pending_queue"] =
+                        serde_json::json!(self.bg_pending_atomic.load(Ordering::Acquire));
+                    snap["background_in_flight"] =
+                        serde_json::json!(self.bg_in_flight_atomic.load(Ordering::Acquire));
+                    snap["adaptive"] = serde_json::json!({
+                        "adaptive_enabled": p_snap.adaptive_enabled,
+                        "pressure_level": p_snap.level.as_str(),
+                        "load_1m": p_snap.load_1m,
+                        "load_ratio_percent": p_snap.load_ratio_percent,
+                        "cpu_psi_avg10": p_snap.cpu_psi_avg10,
+                        "io_psi_avg10": p_snap.io_psi_avg10,
+                        "mem_available_percent": p_snap.mem_available_percent,
+                        "fg_cargo_jobs": p_snap.fg_cargo_jobs,
+                        "bg_cargo_jobs": p_snap.bg_cargo_jobs,
+                        "parallel_workers": p_snap.parallel_workers,
+                        "watcher_debounce_ms": p_snap.watcher_debounce_ms,
+                        "events_per_sec": eps,
+                        "safety_scan_interval_secs": p_snap.safety_scan_interval_secs,
+                        "resource_wait_cargo_secs": p_snap.resource_wait_cargo_secs,
+                        "background_allowed": p_snap.background_allowed,
+                    });
+                    return snap;
+                }
+                self.lock_state()
+            }
+        };
+        if self.fs_wake_pending.load(Ordering::Acquire) || self.fs_overflow.load(Ordering::Acquire) {
+            self.drain_fs_events_locked(&mut guard);
+        }
+        self.sync_atomic_counters_locked(&guard);
+        let status_key = StatusCacheKey {
+            generation: guard.generation,
+            wal_sequence: guard.cache.wal_sequence,
+            cache_latest_len: guard.cache.latest_by_file.len(),
+            total_cache_hits: guard.cache.total_cache_hits,
+            total_delta_runs: guard.cache.total_delta_runs,
+            total_background_runs: guard.cache.total_background_runs,
+            ruff_cache_len: guard.ruff_cache.len(),
+            bg_running: guard.background_running,
+            pending_len: guard.pending_queue.len(),
+            in_flight_len: guard.in_flight.len(),
+            env_paused,
+            watcher_overflow: self.fs_overflow.load(Ordering::Acquire),
+        };
+        if let Some((captured, cached_key, mut snap)) = self
+            .cached_status_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            && cached_key == status_key
+            && captured.elapsed() < Duration::from_secs(1)
+        {
+            let indexed_total_files = guard.graph.files.len();
+            let policy_max_load = guard.spec.policy.background_max_load_ratio_percent;
+            let policy_timeout_secs = guard.spec.policy.pytest_timeout_secs;
+            let bg_disabled = env_paused || !guard.spec.policy.background_enabled;
+            let watch_events_drained = guard.watch_events_drained;
+            let watcher_overflows_total = guard.watcher_overflows_total;
+            drop(guard);
+            let p_snap = crate::pressure::current_snapshot(
+                active_fg,
+                policy_max_load,
+                indexed_total_files,
+                eps,
+                bg_disabled,
+                policy_timeout_secs,
+            );
+            snap["state_busy"] = serde_json::json!(false);
+            snap["watch_events_drained"] = serde_json::json!(watch_events_drained);
+            snap["watcher_overflows_total"] = serde_json::json!(watcher_overflows_total);
+            snap["adaptive"] = serde_json::json!({
+                "adaptive_enabled": p_snap.adaptive_enabled,
+                "pressure_level": p_snap.level.as_str(),
+                "load_1m": p_snap.load_1m,
+                "load_ratio_percent": p_snap.load_ratio_percent,
+                "cpu_psi_avg10": p_snap.cpu_psi_avg10,
+                "io_psi_avg10": p_snap.io_psi_avg10,
+                "mem_available_percent": p_snap.mem_available_percent,
+                "fg_cargo_jobs": p_snap.fg_cargo_jobs,
+                "bg_cargo_jobs": p_snap.bg_cargo_jobs,
+                "parallel_workers": p_snap.parallel_workers,
+                "watcher_debounce_ms": p_snap.watcher_debounce_ms,
+                "events_per_sec": eps,
+                "safety_scan_interval_secs": p_snap.safety_scan_interval_secs,
+                "resource_wait_cargo_secs": p_snap.resource_wait_cargo_secs,
+                "background_allowed": p_snap.background_allowed,
+            });
+            return snap;
+        }
         let total_tests = guard.graph.dep_hash_for_test.len();
         let mut cached_passed = 0usize;
         let mut cached_failed = 0usize;
@@ -292,9 +408,34 @@ impl ManagedRoot {
             .filter(|k| k.ends_with(".py"))
             .count();
         let background_safe_only = guard.spec.policy.background_safe_only;
+        let bg_env_paused =
+            std::env::var_os("TCTX_PAUSE_BACKGROUND").is_some_and(|value| value == "1");
+        let background_paused = bg_env_paused || !guard.spec.policy.background_enabled;
+        let background_pause_reason: Option<&str> = if bg_env_paused {
+            Some("TCTX_PAUSE_BACKGROUND")
+        } else if !guard.spec.policy.background_enabled {
+            Some("policy_disabled")
+        } else {
+            None
+        };
+        let graph_incomplete = Self::is_graph_incomplete(&guard);
+        let discovery_budget_exceeded = guard.graph.discovery_budget_exceeded;
+        let py_env_uncacheable = guard.py_env_uncacheable;
+        let fe_env_uncacheable = guard.fe_env_uncacheable;
+        let required_watches_incomplete = guard.required_watches_incomplete;
+        let inventory_incomplete = guard.inventory_incomplete;
+        let unreadable_files_count = guard.unreadable_files.len();
+        let untrackable_test_files = guard.graph.untrackable_tests.len();
+        let cacheable_test_files = guard
+            .graph
+            .dep_hash_for_test
+            .keys()
+            .filter(|tf| Self::is_test_cacheable_in_graph(&guard, tf))
+            .count();
         let background_deferred = guard.background_runs_deferred_load;
         let generation = guard.generation;
         let watch_events_drained = guard.watch_events_drained;
+        let watcher_overflows_total = guard.watcher_overflows_total;
         let background_batches = guard.background_batches;
         let prediction_enqueues = guard.prediction_enqueues;
         let environment_check_age_ms =
@@ -329,6 +470,33 @@ impl ManagedRoot {
             })
             .map(|e| e.diagnostics.len())
             .sum();
+        let policy_max_load = guard.spec.policy.background_max_load_ratio_percent;
+        let policy_timeout_secs = guard.spec.policy.pytest_timeout_secs;
+        let pressure_snap = crate::pressure::current_snapshot(
+            active_fg,
+            policy_max_load,
+            indexed_total_files,
+            eps,
+            env_paused || !guard.spec.policy.background_enabled,
+            policy_timeout_secs,
+        );
+        let adaptive_json = serde_json::json!({
+            "adaptive_enabled": pressure_snap.adaptive_enabled,
+            "pressure_level": pressure_snap.level.as_str(),
+            "load_1m": pressure_snap.load_1m,
+            "load_ratio_percent": pressure_snap.load_ratio_percent,
+            "cpu_psi_avg10": pressure_snap.cpu_psi_avg10,
+            "io_psi_avg10": pressure_snap.io_psi_avg10,
+            "mem_available_percent": pressure_snap.mem_available_percent,
+            "fg_cargo_jobs": pressure_snap.fg_cargo_jobs,
+            "bg_cargo_jobs": pressure_snap.bg_cargo_jobs,
+            "parallel_workers": pressure_snap.parallel_workers,
+            "watcher_debounce_ms": pressure_snap.watcher_debounce_ms,
+            "events_per_sec": eps,
+            "safety_scan_interval_secs": pressure_snap.safety_scan_interval_secs,
+            "resource_wait_cargo_secs": pressure_snap.resource_wait_cargo_secs,
+            "background_allowed": pressure_snap.background_allowed,
+        });
         let payload = serde_json::json!({
             "root": root,
             "pytest_cmd": pytest_cmd,
@@ -361,6 +529,7 @@ impl ManagedRoot {
             "watcher_overflow_pending": watcher_overflow,
             "generation": generation,
             "watch_events_drained": watch_events_drained,
+            "watcher_overflows_total": watcher_overflows_total,
             "background_batches": background_batches,
             "prediction_enqueues": prediction_enqueues,
             "environment_check_age_ms": environment_check_age_ms,
@@ -381,12 +550,29 @@ impl ManagedRoot {
         };
         let mut payload = payload;
         payload["zygote"] = zygote;
+        payload["background_paused"] = serde_json::json!(background_paused);
+        payload["background_pause_reason"] = serde_json::json!(background_pause_reason);
+        payload["cacheable_test_files"] = serde_json::json!(cacheable_test_files);
+        payload["untrackable_test_files"] = serde_json::json!(untrackable_test_files);
+        payload["graph_incomplete"] = serde_json::json!(graph_incomplete);
+        payload["discovery_budget_exceeded"] = serde_json::json!(discovery_budget_exceeded);
+        payload["py_env_uncacheable"] = serde_json::json!(py_env_uncacheable);
+        payload["fe_env_uncacheable"] = serde_json::json!(fe_env_uncacheable);
+        payload["required_watches_incomplete"] = serde_json::json!(required_watches_incomplete);
+        payload["inventory_incomplete"] = serde_json::json!(inventory_incomplete);
+        payload["unreadable_files_count"] = serde_json::json!(unreadable_files_count);
+        payload["state_busy"] = serde_json::json!(false);
+        payload["adaptive"] = adaptive_json;
+        *self
+            .cached_status_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), status_key, payload.clone()));
         payload
     }
 
     pub fn graph_info(&self, file: &str) -> Result<FileGraphInfo> {
         let mut guard = self.lock_state();
-        guard.last_activity = Instant::now();
+        self.touch_activity_locked(&mut guard);
         self.drain_fs_events_locked(&mut guard);
         let norm_file = normalize_target_for_root(&guard.workspace.root, file);
         Self::ingest_explicit_paths_locked(&mut guard, std::slice::from_ref(&norm_file));
@@ -409,10 +595,9 @@ impl ManagedRoot {
 
     pub fn affected(&self, files: &[String], use_git_diff: bool) -> Result<serde_json::Value> {
         self.refresh_cache_from_disk_if_changed();
-        self.warm_environment_probes_if_stale(Duration::from_secs(60));
         let workspace_root = {
             let mut guard = self.lock_state();
-            guard.last_activity = Instant::now();
+            self.touch_activity_locked(&mut guard);
             self.drain_fs_events_locked(&mut guard);
             Self::ingest_explicit_paths_locked(&mut guard, files);
             self.maybe_foreground_safety_reconcile_locked(&mut guard);
@@ -430,6 +615,20 @@ impl ManagedRoot {
             Vec::new()
         };
 
+        if !changed_files.is_empty() {
+            let probe_scope = {
+                let guard = self.lock_state();
+                ProbeScope::for_request(
+                    &guard.spec.root,
+                    &guard.graph,
+                    &changed_files,
+                    None,
+                    None,
+                )
+            };
+            self.warm_environment_probes_scoped_if_stale(probe_scope, Duration::from_secs(60));
+        }
+
         let mut fast_lint_changed: Vec<String> = Vec::new();
         let mut rs_lint_changed: Vec<String> = Vec::new();
         let mut all_lint_changed: Vec<String> = Vec::new();
@@ -443,7 +642,27 @@ impl ManagedRoot {
             }
         }
         if !fast_lint_changed.is_empty() {
-            self.ensure_ruff_cached_unlocked(&fast_lint_changed);
+            const MAX_SYNC_AFFECTED_LINT_UNDER_PRESSURE: usize = 8;
+            let under_high_pressure = crate::pressure::adaptive_enabled()
+                && crate::pressure::current_pressure_level() >= crate::pressure::PressureLevel::High;
+            if under_high_pressure && fast_lint_changed.len() > MAX_SYNC_AFFECTED_LINT_UNDER_PRESSURE
+            {
+                let (sync_slice, deferred_slice) =
+                    fast_lint_changed.split_at(MAX_SYNC_AFFECTED_LINT_UNDER_PRESSURE);
+                let sync_vec = sync_slice.to_vec();
+                {
+                    let mut guard = self.lock_state();
+                    if guard.spec.policy.background_enabled {
+                        for f in deferred_slice {
+                            guard.pending_ruff_files.insert(f.clone());
+                        }
+                        self.condvar.notify_all();
+                    }
+                }
+                self.ensure_ruff_cached_unlocked(&sync_vec);
+            } else {
+                self.ensure_ruff_cached_unlocked(&fast_lint_changed);
+            }
         }
         let mut rust_lint_status: Option<&'static str> = None;
         if !rs_lint_changed.is_empty() {
@@ -547,7 +766,7 @@ impl ManagedRoot {
     pub fn check_ruff(&self, files: &[String], fix: bool) -> Result<serde_json::Value> {
         let (workspace_root, spec_snapshot, target_py_files, authorized_crates, all_rs_files) = {
             let mut guard = self.lock_state();
-            guard.last_activity = Instant::now();
+            self.touch_activity_locked(&mut guard);
             self.drain_fs_events_locked(&mut guard);
             Self::ingest_explicit_paths_locked(&mut guard, files);
             self.maybe_safety_reconcile_locked(&mut guard);
@@ -718,7 +937,7 @@ impl ManagedRoot {
 
     pub fn explain_failures(&self) -> Result<serde_json::Value> {
         let mut guard = self.lock_state();
-        guard.last_activity = Instant::now();
+        self.touch_activity_locked(&mut guard);
         self.drain_fs_events_locked(&mut guard);
         let raw_dirty = git_dirty_files(&guard.workspace.root).unwrap_or_default();
         let dirty = expand_dirty_paths_for_graph(&guard.graph, &raw_dirty);
@@ -780,7 +999,7 @@ impl ManagedRoot {
         active_pgids: Option<&Mutex<BTreeSet<i32>>>,
     ) {
         for _attempt in 0..3 {
-            let (spec, uncached, expected_shas, start_cfg_gen, start_crate_gens) = {
+            let (spec, uncached, expected_shas, start_cfg_gens, start_crate_gens) = {
                 let guard = self.lock_state();
                 let mut uncached = Vec::new();
                 let mut expected_shas = BTreeMap::new();
@@ -818,7 +1037,11 @@ impl ManagedRoot {
                     guard.spec.clone(),
                     uncached,
                     expected_shas,
-                    guard.ruff_config_generation,
+                    (
+                        guard.ruff_py_config_gen,
+                        guard.ruff_rs_config_gen,
+                        guard.ruff_fe_config_gen,
+                    ),
                     crate_gens,
                 )
             };
@@ -831,8 +1054,16 @@ impl ManagedRoot {
             // Drain watcher events before validating hashes/generations so edits made during
             // the lint subprocess are immediately reflected and retried.
             self.drain_fs_events_locked(&mut guard);
-            if guard.ruff_config_generation != start_cfg_gen {
-                // Lint config changed while subprocess was in flight; retry against new config.
+            let has_py = uncached.iter().any(|f| f.ends_with(".py"));
+            let has_rs = uncached.iter().any(|f| f.ends_with(".rs"));
+            let has_fe = uncached
+                .iter()
+                .any(|f| crate::ast_graph::is_frontend_source_path(f));
+            let cfg_changed = (has_py && guard.ruff_py_config_gen != start_cfg_gens.0)
+                || (has_rs && guard.ruff_rs_config_gen != start_cfg_gens.1)
+                || (has_fe && guard.ruff_fe_config_gen != start_cfg_gens.2);
+            if cfg_changed {
+                // Relevant ecosystem lint config changed while subprocess was in flight; retry.
                 continue;
             }
             let batch_size = expected_shas.len();

@@ -1,6 +1,10 @@
+//! Layer: L6 | Domain: auto_healed
 use crate::daemon::{self, Request};
 use crate::mcp::MAX_MESSAGE;
-use crate::runner::{clean_path_or_target, normalize_target_for_root, strip_line_or_fragment_suffix};
+use crate::runner::{
+    clean_path_or_target, normalize_target_for_root, rebase_target_from_subdir,
+    rebase_targets_from_subdir, strip_line_or_fragment_suffix,
+};
 use crate::{Result, invalid};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -24,22 +28,28 @@ fn read_next_line_poll_fd(
     use std::sync::atomic::Ordering;
     line_out.clear();
     let mut chunk = [0u8; 4096];
+    let mut scan_from = 0usize;
     loop {
         if *draining_oversized {
-            if let Some(nl) = pending.iter().position(|&b| b == b'\n') {
-                pending.drain(..nl + 1);
+            if let Some(rel_nl) = memchr::memchr(b'\n', pending) {
+                pending.drain(..rel_nl + 1);
                 *draining_oversized = false;
+                scan_from = 0;
             } else {
                 pending.clear();
+                scan_from = 0;
             }
         }
         if !*draining_oversized {
-            if let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+            let start = scan_from.min(pending.len());
+            if let Some(rel_nl) = memchr::memchr(b'\n', &pending[start..]) {
+                let nl = start + rel_nl;
                 let take = (nl + 1).min(MAX_MESSAGE + 1);
                 line_out.extend_from_slice(&pending[..take]);
                 pending.drain(..nl + 1);
                 return Ok(line_out.len());
             }
+            scan_from = pending.len();
             if pending.len() > MAX_MESSAGE {
                 // Report oversized line immediately so caller receives -32600 without deadlock;
                 // remaining bytes up to the next '\n' are discarded on the next call.
@@ -68,6 +78,9 @@ fn read_next_line_poll_fd(
             }
             return Err(err);
         }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Ok(0);
+        }
         let n = unsafe {
             libc::read(
                 fd,
@@ -94,6 +107,21 @@ fn read_next_line_poll_fd(
             return Ok(line_out.len());
         }
         pending.extend_from_slice(&chunk[..n as usize]);
+    }
+}
+
+fn drain_bufread_until_newline<R: BufRead>(input: &mut R) -> std::io::Result<()> {
+    loop {
+        let buf = input.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = memchr::memchr(b'\n', buf) {
+            input.consume(pos + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        input.consume(len);
     }
 }
 
@@ -247,21 +275,27 @@ fn serve_inner<R: BufRead>(
                     &output_broken,
                 )?
             } else {
-                (&mut input)
+                let n = (&mut input)
                     .take(MAX_MESSAGE as u64 + 1)
-                    .read_until(b'\n', &mut line)?
+                    .read_until(b'\n', &mut line)?;
+                if line.len() > MAX_MESSAGE && !line.ends_with(b"\n") {
+                    // Drain the remainder of the oversized line so it is never parsed as a second message.
+                    let _ = drain_bufread_until_newline(&mut input);
+                }
+                n
             };
             if read == 0 {
                 break;
             }
             if line.len() > MAX_MESSAGE {
-                let err = json!({
+                let serialized = json!({
                     "jsonrpc": "2.0",
                     "id": null,
                     "error": { "code": -32600, "message": "MCP message exceeds MAX_MESSAGE" }
-                });
+                })
+                .to_string();
                 let mut out = output.lock().unwrap_or_else(|p| p.into_inner());
-                writeln!(out, "{err}")?;
+                writeln!(out, "{serialized}")?;
                 out.flush()?;
                 continue;
             }
@@ -271,13 +305,14 @@ fn serve_inner<R: BufRead>(
             let parsed: Value = match serde_json::from_slice(&line) {
                 Ok(v) => v,
                 Err(e) => {
-                    let err = json!({
+                    let serialized = json!({
                         "jsonrpc": "2.0",
                         "id": null,
                         "error": { "code": -32700, "message": format!("parse error: {e}") }
-                    });
+                    })
+                    .to_string();
                     let mut out = output.lock().unwrap_or_else(|p| p.into_inner());
-                    writeln!(out, "{err}")?;
+                    writeln!(out, "{serialized}")?;
                     out.flush()?;
                     continue;
                 }
@@ -343,21 +378,17 @@ fn compact_mcp_payload(name: &str, mut val: Value) -> Value {
     };
     match name {
         "test_run" => {
-            // Preserve cached_files intact for small runs (<=10); only compact large passing lists
-            if let Some(arr) = obj.get("cached_files").and_then(Value::as_array)
+            // Preserve cached_files intact for small runs (<=10); retain non-passing in place on large runs.
+            let mut omitted_passing = 0usize;
+            if let Some(arr) = obj.get_mut("cached_files").and_then(Value::as_array_mut)
                 && arr.len() > 10
             {
                 let total_cached = arr.len();
-                let failed_only: Vec<Value> = arr
-                    .iter()
-                    .filter(|item| item.get("outcome").and_then(Value::as_str) != Some("passed"))
-                    .cloned()
-                    .collect();
-                let omitted = total_cached.saturating_sub(failed_only.len());
-                obj.insert("cached_files".into(), Value::Array(failed_only));
-                if omitted > 0 {
-                    obj.insert("cached_passing_files_omitted".into(), json!(omitted));
-                }
+                arr.retain(|item| item.get("outcome").and_then(Value::as_str) != Some("passed"));
+                omitted_passing = total_cached.saturating_sub(arr.len());
+            }
+            if omitted_passing > 0 {
+                obj.insert("cached_passing_files_omitted".into(), json!(omitted_passing));
             }
             if let Some(arr) = obj.get_mut("executed_files").and_then(Value::as_array_mut) {
                 for item in arr.iter_mut() {
@@ -409,10 +440,13 @@ fn compact_mcp_payload(name: &str, mut val: Value) -> Value {
         }
         "test_affected" => {
             let mut extra_paths: Vec<Value> = Vec::new();
+            const MAX_AFFECTED_EXTRA_PATHS: usize = 200;
             if let Some(arr) = obj.get_mut("affected_tests").and_then(Value::as_array_mut) {
                 if arr.len() > 20 {
                     for item in arr.drain(20..) {
-                        if let Some(tf) = item.get("test_file").and_then(Value::as_str) {
+                        if extra_paths.len() < MAX_AFFECTED_EXTRA_PATHS
+                            && let Some(tf) = item.get("test_file").and_then(Value::as_str)
+                        {
                             extra_paths.push(Value::String(tf.to_string()));
                         }
                     }
@@ -471,7 +505,7 @@ fn compact_mcp_payload(name: &str, mut val: Value) -> Value {
 
 fn extract_failed_file_identities(val: &Value) -> (Vec<Value>, u64) {
     let mut paths: Vec<Value> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut omitted = 0u64;
     if let Some(obj) = val.as_object() {
         for src_key in ["executed_files", "cached_files"] {
@@ -481,7 +515,7 @@ fn extract_failed_file_identities(val: &Value) -> (Vec<Value>, u64) {
                         item.get("outcome").and_then(Value::as_str),
                         Some("failed" | "error")
                     ) && let Some(tf) = item.get("test_file").and_then(Value::as_str)
-                        && seen.insert(tf.to_string())
+                        && seen.insert(tf)
                     {
                         if paths.len() < 15 && tf.len() <= 512 {
                             paths.push(Value::String(tf.to_string()));
@@ -533,7 +567,6 @@ fn serialize_mcp_result(name: &str, val: Value) -> String {
     // exact sentinel size, and strictly enforcing MCP_MAX_TEXT_BYTES.
     if let Value::Array(items) = &compacted {
         let total = items.len();
-        let mut compact_items: Vec<Value> = Vec::with_capacity(items.len());
         let worst_sentinel = json!({
             "_truncated": true,
             "fields_compacted": true,
@@ -543,7 +576,9 @@ fn serialize_mcp_result(name: &str, val: Value) -> String {
         })
         .to_string();
         let reserve_sentinel = worst_sentinel.len() + 2;
-        let mut approx_bytes = 2usize;
+        let mut out = String::with_capacity(MCP_MAX_TEXT_BYTES.min(8192));
+        out.push('[');
+        let mut kept_count = 0usize;
         let mut fields_compacted = false;
         for item in items {
             let entry = if let Some(obj) = item.as_object() {
@@ -565,27 +600,41 @@ fn serialize_mcp_result(name: &str, val: Value) -> String {
             } else {
                 item.clone()
             };
-            let entry_len = serde_json::to_string(&entry).map_or(64, |s| s.len() + 1);
-            if approx_bytes + entry_len + reserve_sentinel > MCP_MAX_TEXT_BYTES {
+            let Ok(entry_json) = serde_json::to_string(&entry) else {
+                continue;
+            };
+            let comma_len = usize::from(kept_count > 0);
+            if out.len() + comma_len + entry_json.len() + 1 + reserve_sentinel > MCP_MAX_TEXT_BYTES
+            {
                 break;
             }
-            approx_bytes += entry_len;
-            compact_items.push(entry);
+            if kept_count > 0 {
+                out.push(',');
+            }
+            out.push_str(&entry_json);
+            kept_count += 1;
         }
-        let omitted = total.saturating_sub(compact_items.len());
+        let omitted = total.saturating_sub(kept_count);
         if omitted > 0 || fields_compacted {
-            compact_items.push(json!({
+            let sentinel = json!({
                 "_truncated": true,
                 "fields_compacted": fields_compacted,
                 "total": total,
                 "omitted": omitted,
                 "hint": "Run `tctx workspaces` CLI for full globs/policy details.",
-            }));
+            })
+            .to_string();
+            let comma_len = usize::from(kept_count > 0);
+            if out.len() + comma_len + sentinel.len() < MCP_MAX_TEXT_BYTES {
+                if kept_count > 0 {
+                    out.push(',');
+                }
+                out.push_str(&sentinel);
+            }
         }
-        let encoded = serde_json::to_string(&Value::Array(compact_items))
-            .unwrap_or_else(|_| "[]".to_string());
-        if encoded.len() <= MCP_MAX_TEXT_BYTES {
-            return encoded;
+        out.push(']');
+        if out.len() <= MCP_MAX_TEXT_BYTES {
+            return out;
         }
         return json!([{"_truncated": true, "total": total, "omitted": total, "hint": "Run `tctx workspaces` CLI for full list."}]).to_string();
     }
@@ -860,6 +909,9 @@ fn truncate_utf8_str(s: &str, max_bytes: usize) -> String {
 }
 
 pub fn dispatch_with_root(request: Value, default_root: Option<&PathBuf>) -> Option<Value> {
+    if request["jsonrpc"] == "2.0" && request.get("id").is_some() && request.get("method").and_then(Value::as_str) == Some("tools/call") && request.get("params").and_then(|p| p.get("arguments")).is_some_and(|a| !a.is_object() && !a.is_null()) {
+        return Some(json!({ "jsonrpc": "2.0", "id": request.get("id").cloned().unwrap_or(Value::Null), "error": { "code": -32602, "message": "MCP tool arguments must be a JSON object" } }));
+    }
     if !request.is_object() || request["jsonrpc"] != "2.0" || !request["method"].is_string() {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -899,8 +951,31 @@ pub fn dispatch_with_root(request: Value, default_root: Option<&PathBuf>) -> Opt
                     "error": { "code": -32602, "message": "missing tool name" }
                 }));
             };
+            if !matches!(
+                name,
+                "test_run"
+                    | "test_affected"
+                    | "test_graph"
+                    | "test_status"
+                    | "test_sync"
+                    | "test_invalidate"
+                    | "test_workspaces"
+                    | "test_cancel"
+                    | "test_ruff"
+                    | "test_explain"
+                    | "test_cache_export"
+                    | "test_cache_import"
+                    | "test_trace"
+            ) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("unknown MCP tool: {name}") }
+                }));
+            }
             let mut arguments = params
                 .get("arguments")
+                .filter(|v| !v.is_null())
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             normalize_mcp_arguments(name, &mut arguments);
@@ -967,12 +1042,14 @@ pub fn dispatch_with_root(request: Value, default_root: Option<&PathBuf>) -> Opt
 }
 
 fn extract_string_list(val: &Value) -> Vec<String> {
+    const MAX_EXTRACTED_STRINGS: usize = 4096;
     match val {
         Value::Array(arr) => arr
             .iter()
             .filter_map(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .take(MAX_EXTRACTED_STRINGS)
             .map(ToOwned::to_owned)
             .collect(),
         Value::String(s) => {
@@ -984,6 +1061,7 @@ fn extract_string_list(val: &Value) -> Vec<String> {
                     .split(',')
                     .map(str::trim)
                     .filter(|p| !p.is_empty())
+                    .take(MAX_EXTRACTED_STRINGS)
                     .map(ToOwned::to_owned)
                     .collect()
             } else {
@@ -998,11 +1076,15 @@ fn take_alias_strings(
     obj: &mut serde_json::Map<String, Value>,
     aliases: &[&str],
 ) -> Vec<String> {
+    const MAX_ALIAS_STRINGS: usize = 2048;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for &alias in aliases {
         if let Some(val) = obj.remove(alias) {
             for item in extract_string_list(&val) {
+                if out.len() >= MAX_ALIAS_STRINGS {
+                    break;
+                }
                 if seen.insert(item.clone()) {
                     out.push(item);
                 }
@@ -1032,8 +1114,13 @@ pub fn normalize_mcp_arguments(name: &str, arguments: &mut Value) {
     let Some(obj) = arguments.as_object_mut() else {
         return;
     };
-    if !obj.contains_key("root")
-        && let Some(root_alias) = take_first_alias_value(
+    let has_non_empty_root = obj
+        .get("root")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_non_empty_root {
+        obj.remove("root");
+        if let Some(root_alias) = take_first_alias_value(
             obj,
             &[
                 "workspace",
@@ -1043,9 +1130,9 @@ pub fn normalize_mcp_arguments(name: &str, arguments: &mut Value) {
                 "project",
                 "repo",
             ],
-        )
-    {
-        obj.insert("root".into(), root_alias);
+        ) {
+            obj.insert("root".into(), root_alias);
+        }
     } else {
         for alias in [
             "workspace",
@@ -1107,6 +1194,13 @@ pub fn normalize_mcp_arguments(name: &str, arguments: &mut Value) {
                 && let Some(v) = fix_alias
             {
                 obj.insert("ruff_fix".into(), v);
+            }
+            let lang_alias =
+                take_first_alias_value(obj, &["language", "lang", "languageFilter", "ecosystem"]);
+            if !obj.contains_key("language_filter")
+                && let Some(v) = lang_alias
+            {
+                obj.insert("language_filter".into(), v);
             }
             let args_alias = take_alias_strings(obj, &["args", "extra_args", "extraArgs"]);
             if let Some(existing_args) = obj.get("pytest_args").map(extract_string_list)
@@ -1179,18 +1273,86 @@ pub fn normalize_mcp_arguments(name: &str, arguments: &mut Value) {
     }
 }
 
-fn maybe_populate_target_from_subpath_root(
+fn apply_subpath_root_to_arguments(
     name: &str,
     obj: &mut serde_json::Map<String, Value>,
     spec_root: &Path,
     raw_root: &str,
     candidate_path: &Path,
 ) {
-    let has_subtarget_syntax =
-        raw_root.contains("::") || raw_root.contains('#') || raw_root.contains(':');
-    let is_subfile = candidate_path != spec_root
-        && candidate_path.starts_with(spec_root)
-        && (candidate_path.is_file() || has_subtarget_syntax || name == "test_graph");
+    if candidate_path == spec_root || !candidate_path.starts_with(spec_root) {
+        return;
+    }
+    let cleaned_raw = clean_path_or_target(raw_root);
+    let has_subtarget_syntax = cleaned_raw.contains("::")
+        || cleaned_raw.contains('#')
+        || strip_line_or_fragment_suffix(&cleaned_raw) != cleaned_raw;
+
+    if candidate_path.is_dir() && !has_subtarget_syntax {
+        let Ok(sub_rel_path) = candidate_path.strip_prefix(spec_root) else {
+            return;
+        };
+        let sub_rel = sub_rel_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string();
+        if sub_rel.is_empty() {
+            return;
+        }
+        match name {
+            "test_run" => {
+                let existing = obj
+                    .get("targets")
+                    .map(extract_string_list)
+                    .unwrap_or_default();
+                if existing.is_empty() {
+                    obj.insert("targets".into(), json!([sub_rel]));
+                } else {
+                    let rebased = rebase_targets_from_subdir(spec_root, candidate_path, &existing);
+                    obj.insert("targets".into(), json!(rebased));
+                }
+            }
+            "test_affected" => {
+                let existing = obj
+                    .get("files")
+                    .map(extract_string_list)
+                    .unwrap_or_default();
+                if !existing.is_empty() {
+                    let rebased = rebase_targets_from_subdir(spec_root, candidate_path, &existing);
+                    obj.insert("files".into(), json!(rebased));
+                }
+            }
+            "test_invalidate" | "test_ruff" => {
+                let existing = obj
+                    .get("files")
+                    .map(extract_string_list)
+                    .unwrap_or_default();
+                if existing.is_empty() {
+                    obj.insert("files".into(), json!([sub_rel]));
+                } else {
+                    let rebased = rebase_targets_from_subdir(spec_root, candidate_path, &existing);
+                    obj.insert("files".into(), json!(rebased));
+                }
+            }
+            "test_graph" => {
+                if let Some(file) = obj
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                {
+                    let rebased = rebase_target_from_subdir(spec_root, candidate_path, &file);
+                    obj.insert("file".into(), Value::String(rebased));
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let is_subfile = candidate_path.is_file() || has_subtarget_syntax || name == "test_graph";
     if !is_subfile {
         return;
     }
@@ -1209,7 +1371,7 @@ fn maybe_populate_target_from_subpath_root(
                 obj.insert("targets".into(), json!([rel_target]));
             }
         }
-        "test_affected" | "test_invalidate" => {
+        "test_affected" | "test_invalidate" | "test_ruff" => {
             let empty = obj
                 .get("files")
                 .and_then(Value::as_array)
@@ -1270,14 +1432,72 @@ fn resolve_tool_root(
                 return Ok(Some(ci[0].root.clone()));
             }
         }
-        let path_buf = PathBuf::from(file_part);
-        let resolved_candidate = path_buf.canonicalize().unwrap_or_else(|_| path_buf.clone());
+        let norm_file_part = file_part.replace('\\', "/");
+        if !norm_file_part.starts_with('/')
+            && let Some((first_seg, rest)) = norm_file_part.split_once('/')
+            && !first_seg.is_empty()
+            && !rest.split('/').any(|seg| seg == "..")
+        {
+            let rest_trimmed = rest.trim_matches('/');
+            let by_name: Vec<_> = specs
+                .iter()
+                .filter(|s| s.root.file_name().and_then(|n| n.to_str()) == Some(first_seg))
+                .collect();
+            if by_name.len() == 1 {
+                let candidate = if rest_trimmed.is_empty() {
+                    by_name[0].root.clone()
+                } else {
+                    by_name[0].root.join(rest_trimmed)
+                };
+                if candidate.exists()
+                    && let Ok(resolved_candidate) = candidate.canonicalize()
+                    && resolved_candidate.starts_with(&by_name[0].root)
+                {
+                    let synthetic_raw = if let Some((_, node)) = cleaned.split_once("::") {
+                        format!("{}::{node}", resolved_candidate.display())
+                    } else {
+                        resolved_candidate.display().to_string()
+                    };
+                    apply_subpath_root_to_arguments(
+                        name,
+                        obj,
+                        &by_name[0].root,
+                        &synthetic_raw,
+                        &resolved_candidate,
+                    );
+                    return Ok(Some(by_name[0].root.clone()));
+                }
+            }
+        }
+        let raw_path_buf = PathBuf::from(file_part);
+        let path_buf = if raw_path_buf.is_relative()
+            && let Some(def) = default_root
+            && def.join(&raw_path_buf).exists()
+        {
+            def.join(&raw_path_buf)
+        } else {
+            raw_path_buf
+        };
+        let has_parent_dir_traversal = path_buf
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        let resolved_candidate = match path_buf.canonicalize() {
+            Ok(c) => c,
+            Err(_) if has_parent_dir_traversal => {
+                return Err(invalid(format!(
+                    "root path does not exist or cannot be resolved safely: {}",
+                    path_buf.display()
+                ))
+                .into());
+            }
+            Err(_) => path_buf.clone(),
+        };
         if let Some(spec) = specs
             .iter()
             .filter(|s| resolved_candidate.starts_with(&s.root))
             .max_by_key(|s| s.root.components().count())
         {
-            maybe_populate_target_from_subpath_root(
+            apply_subpath_root_to_arguments(
                 name,
                 obj,
                 &spec.root,
@@ -1285,6 +1505,17 @@ fn resolve_tool_root(
                 &resolved_candidate,
             );
             return Ok(Some(spec.root.clone()));
+        }
+        if let Ok(spec) = crate::registration::prepare_or_resolve_spec_canonical(&resolved_candidate)
+        {
+            apply_subpath_root_to_arguments(
+                name,
+                obj,
+                &spec.root,
+                raw_root,
+                &resolved_candidate,
+            );
+            return Ok(Some(spec.root));
         }
         return Ok(Some(resolved_candidate));
     }
@@ -1317,6 +1548,9 @@ fn resolve_tool_root(
             {
                 return Ok(Some(spec.root.clone()));
             }
+            if let Ok(spec) = crate::registration::prepare_or_resolve_spec_canonical(&resolved_p) {
+                return Ok(Some(spec.root));
+            }
         }
     }
 
@@ -1324,6 +1558,12 @@ fn resolve_tool_root(
     if let Some(canon) = &canon_default
         && let Ok(spec) = crate::registration::prepare_or_resolve_spec_canonical(canon)
     {
+        if canon != &spec.root
+            && let Some(obj) = arguments.as_object_mut()
+        {
+            let raw_default = canon.to_string_lossy().into_owned();
+            apply_subpath_root_to_arguments(name, obj, &spec.root, &raw_default, canon);
+        }
         return Ok(Some(spec.root));
     }
 
@@ -1409,5 +1649,150 @@ mod tests {
         normalize_mcp_arguments("test_affected", &mut affected_args);
         assert_eq!(affected_args["files"], json!(["src/a.py", "src/b.py"]));
         assert!(affected_args.get("targets").is_none());
+
+        let mut blank_root_args = json!({
+            "root": "   ",
+            "workspace": "/repo"
+        });
+        normalize_mcp_arguments("test_run", &mut blank_root_args);
+        assert_eq!(blank_root_args["root"], json!("/repo"));
+    }
+
+    #[test]
+    fn rebases_relative_targets_when_subdir_root_is_promoted_to_workspace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let crate_dir = ws.join("lib_rs/bori_dev_discuss");
+        let sibling_dir = ws.join("lib_rs/bori_cog_kernels");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::create_dir_all(sibling_dir.join("src")).unwrap();
+        std::fs::write(
+            crate_dir.join("src/owner_direct_discussion_answerer.rs"),
+            "#[test] fn t() {}\n",
+        )
+        .unwrap();
+        std::fs::write(sibling_dir.join("src/lib.rs"), "").unwrap();
+
+        let mut run_args = json!({
+            "targets": [
+                "src/owner_direct_discussion_answerer.rs",
+                "lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs",
+                "../bori_cog_kernels/src/lib.rs",
+                "."
+            ]
+        });
+        apply_subpath_root_to_arguments(
+            "test_run",
+            run_args.as_object_mut().unwrap(),
+            &ws,
+            &crate_dir.to_string_lossy(),
+            &crate_dir,
+        );
+        assert_eq!(
+            run_args["targets"],
+            json!([
+                "lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs",
+                "lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs",
+                "lib_rs/bori_cog_kernels/src/lib.rs",
+                "lib_rs/bori_dev_discuss"
+            ])
+        );
+
+        let mut empty_run = json!({});
+        apply_subpath_root_to_arguments(
+            "test_run",
+            empty_run.as_object_mut().unwrap(),
+            &ws,
+            &crate_dir.to_string_lossy(),
+            &crate_dir,
+        );
+        assert_eq!(empty_run["targets"], json!(["lib_rs/bori_dev_discuss"]));
+
+        let mut graph_args = json!({
+            "file": "src/owner_direct_discussion_answerer.rs"
+        });
+        apply_subpath_root_to_arguments(
+            "test_graph",
+            graph_args.as_object_mut().unwrap(),
+            &ws,
+            &crate_dir.to_string_lossy(),
+            &crate_dir,
+        );
+        assert_eq!(
+            graph_args["file"],
+            json!("lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs")
+        );
+
+        let mut affected_empty = json!({"git_diff": true});
+        apply_subpath_root_to_arguments(
+            "test_affected",
+            affected_empty.as_object_mut().unwrap(),
+            &ws,
+            &crate_dir.to_string_lossy(),
+            &crate_dir,
+        );
+        assert!(affected_empty.get("files").is_none());
+
+        let mut affected_explicit = json!({"files": ["src/owner_direct_discussion_answerer.rs"]});
+        apply_subpath_root_to_arguments(
+            "test_affected",
+            affected_explicit.as_object_mut().unwrap(),
+            &ws,
+            &crate_dir.to_string_lossy(),
+            &crate_dir,
+        );
+        assert_eq!(
+            affected_explicit["files"],
+            json!(["lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs"])
+        );
+    }
+
+    #[test]
+    fn cleans_vscode_remote_and_tilde_paths() {
+        assert_eq!(
+            clean_path_or_target("vscode-remote://wsl+Ubuntu-22.04/home/user/dev/repo"),
+            "/home/user/dev/repo"
+        );
+        if let Some(home) = std::env::var_os("HOME") {
+            let expected = format!("{}/dev/repo", home.to_string_lossy().trim_end_matches('/'));
+            assert_eq!(clean_path_or_target("~/dev/repo"), expected);
+        }
+    }
+
+    #[test]
+    fn bufread_oversized_line_drains_remainder_before_next_message() {
+        let mut raw = Vec::new();
+        raw.extend(std::iter::repeat_n(b'x', MAX_MESSAGE + 1024));
+        raw.push(b'\n');
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n");
+        let mut out = Vec::new();
+        serve(std::io::Cursor::new(raw), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "expected 1 oversize error + 1 ping reply: {lines:?}");
+        assert_eq!(lines[0]["error"]["code"], json!(-32600));
+        assert_eq!(lines[1]["id"], json!(42));
+        assert!(lines[1].get("result").is_some());
+
+        let unknown = dispatch_with_root(
+            json!({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"test_nonexistent","arguments":{}}}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(unknown["error"]["code"], json!(-32601));
+    }
+}
+
+#[cfg(test)]
+mod bori_nl_oracle_mod_8934bf8d {
+    #[allow(unused_imports)]
+    use super::*;
+
+    #[test]
+    fn bori_nl_oracle_case_8934bf8d() {
+        assert_eq!({ let r = crate::shared_mcp::dispatch_with_root(serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"test_workspaces","arguments":[1,2,3]}}), None).unwrap(); r["error"]["code"].to_string() }, "-32602");
     }
 }

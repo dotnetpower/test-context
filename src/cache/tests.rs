@@ -56,10 +56,11 @@ fn quarantines_flaky_same_hash_and_never_caches_all_skipped_file() {
     );
 }
 
+static TEST_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
 #[test]
 fn wal_recovers_valid_prefix_from_truncated_tail_and_compacts_atomically() {
-    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let _guard = TEST_ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|p| p.into_inner());
     let state = tempfile::tempdir().unwrap();
     std::fs::set_permissions(
         state.path(),
@@ -233,4 +234,98 @@ fn learns_bounded_invocation_patterns_and_ranks_affected_tests() {
             .count()
             <= 128
     );
+}
+
+#[test]
+fn gc_cache_dir_preserves_active_ast_snapshot_schema_files() {
+    let _guard = TEST_ENV_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let state = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        state.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let prev = std::env::var_os("TCTX_HOME");
+    unsafe {
+        std::env::set_var("TCTX_HOME", state.path());
+    }
+    let cache_dir = catalog::cache_dir().unwrap();
+    let hash = sha256_hex(root.path().as_os_str().as_encoded_bytes());
+    let active_ast = cache_dir.join(format!(
+        "{hash}.v{}.ast.bin",
+        crate::ast_graph::AST_SNAPSHOT_SCHEMA
+    ));
+    let stale_ast = cache_dir.join(format!("{hash}.v4.ast.bin"));
+    std::fs::write(&active_ast, b"active-snapshot").unwrap();
+    std::fs::write(&stale_ast, b"legacy-snapshot").unwrap();
+
+    let report = gc_cache_dir(&[root.path().to_path_buf()], Duration::ZERO, true).unwrap();
+    if let Some(p) = prev {
+        unsafe {
+            std::env::set_var("TCTX_HOME", p);
+        }
+    } else {
+        unsafe {
+            std::env::remove_var("TCTX_HOME");
+        }
+    }
+    assert!(
+        active_ast.exists(),
+        "active AST snapshot schema file must never be deleted as legacy"
+    );
+    assert!(
+        !stale_ast.exists(),
+        "stale v4 legacy AST snapshot should be reclaimed"
+    );
+    assert_eq!(report["removed_legacy_files"].as_u64(), Some(1));
+}
+
+#[test]
+fn import_bundle_rejects_oversized_and_enforces_bounds() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cache = RootCache::new(root.path().to_path_buf());
+    let policy = MemoryPolicy {
+        max_cached_results: 2,
+        ..MemoryPolicy::default()
+    };
+    let mut recs = Vec::new();
+    for i in 0..4 {
+        let mut r = record(TestOutcome::Passed);
+        r.test_file = format!("tests/test_{i}.py");
+        r.dep_hash = format!("h{i}");
+        r.updated_unix_ms = 1_000 + i;
+        recs.push(serde_json::to_value(r).unwrap());
+    }
+    let imported = cache.import_bundle(&serde_json::json!({ "records": recs }), &policy);
+    assert_eq!(imported, 4);
+    assert!(cache.history_by_key.len() <= 2);
+
+    // Round 4: record_invocation rejects oversized paths and uses collision-free length-prefixed hashing.
+    cache.record_invocation(&["a".repeat(3000)]);
+    assert!(cache.invocation_patterns.is_empty());
+    cache.record_invocation(&["tests/a.py".to_string(), "tests/b.py".to_string()]);
+    assert_eq!(cache.invocation_patterns.len(), 1);
+
+    // Round 7: import_bundle rejects NUL, parent traversal, absolute paths, and oversized dep_hash.
+    let mut bad_trav = record(TestOutcome::Passed);
+    bad_trav.test_file = "../escape.py".to_string();
+    let mut bad_nul = record(TestOutcome::Passed);
+    bad_nul.test_file = "tests/a\0b.py".to_string();
+    let mut bad_hash = record(TestOutcome::Passed);
+    bad_hash.dep_hash = "h".repeat(300);
+    let rejected = cache.import_bundle(
+        &serde_json::json!({
+            "records": [
+                serde_json::to_value(bad_trav).unwrap(),
+                serde_json::to_value(bad_nul).unwrap(),
+                serde_json::to_value(bad_hash).unwrap(),
+            ]
+        }),
+        &policy,
+    );
+    assert_eq!(rejected, 0);
 }

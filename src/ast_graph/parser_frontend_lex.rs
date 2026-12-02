@@ -26,7 +26,25 @@ pub(super) fn push_js_other(tokens: &mut Vec<JsToken>) {
     }
 }
 
-pub(super) fn tokenize_frontend(source: &str) -> Vec<JsToken> {
+const MAX_JS_LEX_DEPTH: usize = 32;
+const MAX_JS_STACK_DEPTH: usize = 1024;
+const MAX_JS_DECODED_LIT_BYTES: usize = 64 * 1024;
+
+pub(super) fn tokenize_frontend_checked(source: &str) -> (Vec<JsToken>, bool) {
+    let mut depth_exceeded = false;
+    let tokens = tokenize_frontend_depth(source, 0, &mut depth_exceeded);
+    (tokens, depth_exceeded)
+}
+
+fn tokenize_frontend_depth(
+    source: &str,
+    depth: usize,
+    depth_exceeded: &mut bool,
+) -> Vec<JsToken> {
+    if depth > MAX_JS_LEX_DEPTH {
+        *depth_exceeded = true;
+        return Vec::new();
+    }
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -35,7 +53,7 @@ pub(super) fn tokenize_frontend(source: &str) -> Vec<JsToken> {
     let mut last_allows_regex = true;
     let mut last_ident_is_ctrl = false;
     let mut last_was_dot = false;
-    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut paren_stack: Vec<bool> = Vec::with_capacity(16);
     while i < len {
         let b = bytes[i];
         match b {
@@ -118,7 +136,7 @@ pub(super) fn tokenize_frontend(source: &str) -> Vec<JsToken> {
                 last_was_dot = false;
             }
             b'`' => {
-                let (lit, next_i) = scan_js_template_string(source, i);
+                let (lit, next_i) = scan_js_template_string_depth(source, i, depth, depth_exceeded);
                 if !lit.is_empty() {
                     tokens.push(JsToken::StringLit(lit));
                 } else {
@@ -126,7 +144,14 @@ pub(super) fn tokenize_frontend(source: &str) -> Vec<JsToken> {
                     // so `import(\`./views/${'foo'}.js\`)` is NEVER mistaken for `import('foo')`!
                     push_js_other(&mut tokens);
                 }
-                append_js_template_expr_tokens(source, i, next_i, &mut tokens);
+                append_js_template_expr_tokens_depth(
+                    source,
+                    i,
+                    next_i,
+                    &mut tokens,
+                    depth,
+                    depth_exceeded,
+                );
                 i = next_i;
                 last_allows_regex = false;
                 last_ident_is_ctrl = false;
@@ -148,7 +173,9 @@ pub(super) fn tokenize_frontend(source: &str) -> Vec<JsToken> {
             }
             b'(' => {
                 tokens.push(JsToken::LParen);
-                paren_stack.push(last_ident_is_ctrl);
+                if paren_stack.len() < MAX_JS_STACK_DEPTH {
+                    paren_stack.push(last_ident_is_ctrl);
+                }
                 last_ident_is_ctrl = false;
                 last_was_dot = false;
                 i += 1;
@@ -271,7 +298,10 @@ pub(super) fn tokenize_frontend(source: &str) -> Vec<JsToken> {
 }
 
 pub(super) fn decode_js_string_escapes(raw: &str) -> String {
-    if !raw.as_bytes().contains(&b'\\') {
+    if raw.len() > MAX_JS_DECODED_LIT_BYTES {
+        return String::new();
+    }
+    if memchr::memchr(b'\\', raw.as_bytes()).is_none() {
         return raw.to_string();
     }
     let bytes = raw.as_bytes();
@@ -293,7 +323,7 @@ pub(super) fn decode_js_string_escapes(raw: &str) -> String {
                     }
                 }
                 b'u' if i + 2 < len && bytes[i + 2] == b'{' => {
-                    if let Some(close_rel) = bytes[i + 3..].iter().position(|&b| b == b'}') {
+                    if let Some(close_rel) = memchr::memchr(b'}', &bytes[i + 3..]) {
                         let hex_slice = &bytes[i + 3..i + 3 + close_rel];
                         if let Ok(hex) = std::str::from_utf8(hex_slice)
                             && let Ok(code) = u32::from_str_radix(hex, 16)
@@ -437,9 +467,19 @@ pub(super) fn scan_js_string(source: &str, quote_idx: usize, quote: u8) -> (Stri
 /// Advances from the start of a JS/TS `${...}` template expression to the byte index just past its
 /// matching `}`, properly skipping nested strings, nested `` `...` `` templates, comments, and
 /// token-aware regex literals (e.g. `typeof /}/`).
-pub(super) fn skip_js_template_expr(source: &str, expr_start: usize, limit: usize) -> usize {
+fn skip_js_template_expr_depth(
+    source: &str,
+    expr_start: usize,
+    limit: usize,
+    lex_depth: usize,
+    depth_exceeded: &mut bool,
+) -> usize {
     let bytes = source.as_bytes();
     let end = limit.min(bytes.len());
+    if lex_depth > MAX_JS_LEX_DEPTH {
+        *depth_exceeded = true;
+        return end;
+    }
     let mut q = expr_start;
     let mut depth = 1usize;
     let mut in_q: Option<u8> = None;
@@ -452,8 +492,8 @@ pub(super) fn skip_js_template_expr(source: &str, expr_start: usize, limit: usiz
     let mut last_was_ctrl_paren = false;
     let mut last_was_stmt_block = false;
     let mut last_sig_byte: u8 = b'{';
-    let mut paren_stack: Vec<bool> = Vec::new();
-    let mut brace_stack: Vec<bool> = Vec::new();
+    let mut paren_stack: Vec<bool> = Vec::with_capacity(16);
+    let mut brace_stack: Vec<bool> = Vec::with_capacity(16);
     while q < end && depth > 0 {
         if let Some(iq) = in_q {
             if bytes[q] == b'\\' && q + 1 < end {
@@ -473,7 +513,8 @@ pub(super) fn skip_js_template_expr(source: &str, expr_start: usize, limit: usiz
             continue;
         }
         if bytes[q] == b'`' {
-            let (_, next_q) = scan_js_template_string(source, q);
+            let (_, next_q) =
+                scan_js_template_string_depth(source, q, lex_depth + 1, depth_exceeded);
             q = next_q.min(end);
             last_allows_regex = false;
             last_ident_is_ctrl = false;
@@ -545,7 +586,9 @@ pub(super) fn skip_js_template_expr(source: &str, expr_start: usize, limit: usiz
             }
         }
         if bytes[q] == b'(' {
-            paren_stack.push(last_ident_is_ctrl || in_fn_decl_header);
+            if paren_stack.len() < 1024 {
+                paren_stack.push(last_ident_is_ctrl || in_fn_decl_header);
+            }
             last_ident_is_ctrl = false;
             last_ident_is_block_kw = false;
             last_ident_is_stmt_async = false;
@@ -575,7 +618,9 @@ pub(super) fn skip_js_template_expr(source: &str, expr_start: usize, limit: usiz
                 || last_ident_is_block_kw
                 || in_class_decl_header
                 || matches!(last_sig_byte, b';' | b'{' | b'}' | b'>');
-            brace_stack.push(is_stmt_block);
+            if brace_stack.len() < 1024 {
+                brace_stack.push(is_stmt_block);
+            }
             depth += 1;
             last_allows_regex = true;
             last_ident_is_ctrl = false;
@@ -691,12 +736,18 @@ pub(super) fn skip_js_template_expr(source: &str, expr_start: usize, limit: usiz
     q
 }
 
-pub(super) fn append_js_template_expr_tokens(
+fn append_js_template_expr_tokens_depth(
     source: &str,
     start_tick_idx: usize,
     end_idx: usize,
     out: &mut Vec<JsToken>,
+    depth: usize,
+    depth_exceeded: &mut bool,
 ) {
+    if depth >= MAX_JS_LEX_DEPTH {
+        *depth_exceeded = true;
+        return;
+    }
     let bytes = source.as_bytes();
     let body_start = start_tick_idx + 1;
     let body_end = end_idx.saturating_sub(1).min(bytes.len());
@@ -711,7 +762,8 @@ pub(super) fn append_js_template_expr_tokens(
         }
         if bytes[p] == b'$' && bytes[p + 1] == b'{' {
             let expr_start = p + 2;
-            let after_expr = skip_js_template_expr(source, expr_start, body_end);
+            let after_expr =
+                skip_js_template_expr_depth(source, expr_start, body_end, depth + 1, depth_exceeded);
             let expr_end = if after_expr > expr_start && bytes.get(after_expr - 1) == Some(&b'}') {
                 after_expr - 1
             } else {
@@ -720,7 +772,7 @@ pub(super) fn append_js_template_expr_tokens(
             if expr_end > expr_start {
                 let expr_slice = &source[expr_start..expr_end];
                 if !expr_slice.trim().is_empty() && expr_slice.len() < source.len() {
-                    out.extend(tokenize_frontend(expr_slice));
+                    out.extend(tokenize_frontend_depth(expr_slice, depth + 1, depth_exceeded));
                 }
             }
             p = after_expr;
@@ -730,9 +782,18 @@ pub(super) fn append_js_template_expr_tokens(
     }
 }
 
-pub(super) fn scan_js_template_string(source: &str, quote_idx: usize) -> (String, usize) {
+fn scan_js_template_string_depth(
+    source: &str,
+    quote_idx: usize,
+    depth: usize,
+    depth_exceeded: &mut bool,
+) -> (String, usize) {
     let bytes = source.as_bytes();
     let len = bytes.len();
+    if depth > MAX_JS_LEX_DEPTH {
+        *depth_exceeded = true;
+        return (String::new(), len);
+    }
     let start = quote_idx + 1;
     let mut i = start;
     let mut has_interpolation = false;
@@ -754,7 +815,7 @@ pub(super) fn scan_js_template_string(source: &str, quote_idx: usize) -> (String
             has_interpolation = true;
             // Skip the entire balanced `${...}` expression (including nested templates) so a
             // nested backtick inside `${`x` + import('./dep.js')}` never closes the outer template.
-            i = skip_js_template_expr(source, i + 2, len);
+            i = skip_js_template_expr_depth(source, i + 2, len, depth + 1, depth_exceeded);
             continue;
         }
         if bytes[i] == b'`' {
@@ -1217,8 +1278,8 @@ pub(super) fn parse_js_export_clause(
     mut i: usize,
 ) -> (Option<ImportSpec>, bool, Vec<String>, Vec<String>, usize) {
     let n = tokens.len();
-    let mut defined = Vec::new();
-    let mut reexport_links = Vec::new();
+    let mut defined = Vec::with_capacity(4);
+    let mut reexport_links = Vec::with_capacity(4);
     let mut top_type_only = false;
 
     if matches!(tokens.get(i), Some(JsToken::Ident(kw)) if kw == "type") {
@@ -1301,7 +1362,7 @@ pub(super) fn parse_js_export_clause(
     // `export { A, B as C, type D } from './sub'` or local `export { A, B }`
     if matches!(tokens.get(i), Some(JsToken::LBrace)) {
         i += 1;
-        let mut pairs: Vec<(String, String, bool)> = Vec::new();
+        let mut pairs: Vec<(String, String, bool)> = Vec::with_capacity(8);
         while i < n && !matches!(tokens[i], JsToken::RBrace) {
             let mut item_type = top_type_only;
             // Disambiguate contextual `export { type as foo }` from `export { type Foo }`,

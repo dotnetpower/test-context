@@ -726,8 +726,32 @@ pub fn parse_rustup_override_dirs(toml_text: &str) -> Vec<String> {
 }
 
 pub(super) fn read_normalized_cargo_toml(crate_root: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(crate_root.join("Cargo.toml")).ok()?;
-    Some(expand_cargo_toml_root_syntaxes(&raw))
+    type NormCacheKey = (PathBuf, Option<crate::ast_graph::FileStamp>);
+    type NormCacheMap = std::collections::HashMap<PathBuf, (NormCacheKey, String)>;
+    static NORM_TOML_CACHE: OnceLock<Mutex<NormCacheMap>> = OnceLock::new();
+    let toml_path = crate_root.join("Cargo.toml");
+    let stamp = file_stamp(&toml_path);
+    let key: NormCacheKey = (toml_path.clone(), stamp);
+    let cache = NORM_TOML_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if stamp.is_some()
+        && let Some((cached_key, cached_text)) = cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(crate_root)
+        && *cached_key == key
+    {
+        return Some(cached_text.clone());
+    }
+    let raw = std::fs::read_to_string(&toml_path).ok()?;
+    let expanded = expand_cargo_toml_root_syntaxes(&raw);
+    if stamp.is_some() {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(crate_root.to_path_buf(), (key, expanded.clone()));
+    }
+    Some(expanded)
 }
 
 pub(super) fn is_cargo_workspace_root(root: &Path) -> bool {
@@ -832,9 +856,50 @@ pub(super) fn rel_path_in_crate<'a>(crate_dir: &str, test_file: &'a str) -> &'a 
 }
 
 pub(super) fn parse_cargo_manifest_targets(workdir: &Path) -> CargoManifestTargets {
+    type CachedTargetsEntry = (
+        Option<crate::ast_graph::FileStamp>,
+        Vec<(PathBuf, bool)>,
+        CargoManifestTargets,
+    );
+    static MANIFEST_TARGETS_CACHE: OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, CachedTargetsEntry>>,
+    > = OnceLock::new();
+    let toml_path = workdir.join("Cargo.toml");
+    let stamp = file_stamp(&toml_path);
+    let cache = MANIFEST_TARGETS_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some((cached_stamp, probed, cached_val)) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(workdir)
+        && *cached_stamp == stamp
+        && probed.iter().all(|(p, expected)| p.is_file() == *expected)
+    {
+        return cached_val.clone();
+    }
+    let mut probed: Vec<(PathBuf, bool)> = Vec::new();
+    let parsed = parse_cargo_manifest_targets_uncached(workdir, &mut probed);
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    guard.insert(workdir.to_path_buf(), (stamp, probed, parsed.clone()));
+    parsed
+}
+
+fn probe_manifest_file(workdir: &Path, rel: &str, probed: &mut Vec<(PathBuf, bool)>) -> bool {
+    let path = workdir.join(rel);
+    let exists = path.is_file();
+    probed.push((path, exists));
+    exists
+}
+
+fn parse_cargo_manifest_targets_uncached(
+    workdir: &Path,
+    probed: &mut Vec<(PathBuf, bool)>,
+) -> CargoManifestTargets {
     let mut out = CargoManifestTargets::default();
     let Some(text) = read_normalized_cargo_toml(workdir) else {
-        if workdir.join("src/lib.rs").is_file() {
+        if probe_manifest_file(workdir, "src/lib.rs", probed) {
             out.lib_path = Some("src/lib.rs".to_string());
         }
         return out;
@@ -1048,12 +1113,12 @@ pub(super) fn parse_cargo_manifest_targets(workdir: &Path) -> CargoManifestTarge
             // even when `autobins = false`.
             let cand_rs = format!("src/bin/{bn}.rs");
             let cand_dir = format!("src/bin/{bn}/main.rs");
-            let inferred = if workdir.join(&cand_rs).is_file() {
+            let inferred = if probe_manifest_file(workdir, &cand_rs, probed) {
                 Some(cand_rs)
-            } else if workdir.join(&cand_dir).is_file() {
+            } else if probe_manifest_file(workdir, &cand_dir, probed) {
                 Some(cand_dir)
             } else if pkg_name.as_deref() == Some(bn.as_str())
-                && workdir.join("src/main.rs").is_file()
+                && probe_manifest_file(workdir, "src/main.rs", probed)
             {
                 Some("src/main.rs".to_string())
             } else {
@@ -1110,9 +1175,9 @@ pub(super) fn parse_cargo_manifest_targets(workdir: &Path) -> CargoManifestTarge
             // `tests/smoke.rs` or `tests/smoke/main.rs` even when `autotests = false`.
             let flat = format!("tests/{tn}.rs");
             let nested = format!("tests/{tn}/main.rs");
-            let inferred = if workdir.join(&flat).is_file() {
+            let inferred = if probe_manifest_file(workdir, &flat, probed) {
                 Some(flat)
-            } else if workdir.join(&nested).is_file() {
+            } else if probe_manifest_file(workdir, &nested, probed) {
                 Some(nested)
             } else {
                 None
@@ -1127,14 +1192,14 @@ pub(super) fn parse_cargo_manifest_targets(workdir: &Path) -> CargoManifestTarge
     }
 
     out.lib_path = if let Some(lp) = lib_explicit_path {
-        workdir.join(&lp).is_file().then_some(lp)
-    } else if workdir.join("src/lib.rs").is_file() {
+        probe_manifest_file(workdir, &lp, probed).then_some(lp)
+    } else if probe_manifest_file(workdir, "src/lib.rs", probed) {
         Some("src/lib.rs".to_string())
     } else {
         None
     };
 
-    out.main_bin = if workdir.join("src/main.rs").is_file() {
+    out.main_bin = if probe_manifest_file(workdir, "src/main.rs", probed) {
         if let Some((Some(name), _, _, _, _)) = bins.iter().find(|(_, p, _, _, _)| {
             p.as_deref()
                 .is_some_and(|path| path.trim_start_matches("./") == "src/main.rs")

@@ -1368,6 +1368,8 @@ pub(super) fn execute_cargo_test_batch(
         Vec::new();
     let mut sequential_files: Vec<String> = Vec::new();
 
+    let mut seen_outputs: std::collections::HashSet<String> =
+        all_outputs.iter().cloned().collect();
     for test_file in &individual_files {
         let Some(dep_hash) = dep_hashes.get(test_file) else {
             continue;
@@ -1376,7 +1378,7 @@ pub(super) fn execute_cargo_test_batch(
         let crate_dir = rust_crate_dir_on_disk(&spec.root, test_file);
         if let Some((combined_out, dur_ms, fail_code)) = precompiled_failed_crates.get(&crate_dir) {
             let snippet = truncate_str(combined_out, 8192);
-            if !all_outputs.contains(&snippet) && !snippet.trim().is_empty() {
+            if !snippet.trim().is_empty() && seen_outputs.insert(snippet.clone()) {
                 all_outputs.push(snippet.clone());
             }
             let stats = parse_cargo_test_output(combined_out, test_file, *dur_ms, false);
@@ -1481,10 +1483,7 @@ pub(super) fn execute_cargo_test_batch(
     }
 
     if !direct_parallel_tasks.is_empty() {
-        let workers = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
-            .clamp(1, 4)
+        let workers = crate::pressure::effective_parallel_workers(4)
             .min(direct_parallel_tasks.len());
         let chunk_size = direct_parallel_tasks.len().div_ceil(workers).max(1);
         let ignore_flag = mark_expr.is_some_and(|m| m == "ignore" || m == "ignored");
@@ -2050,7 +2049,14 @@ pub(super) fn execute_cargo_test_batch(
                             let short = name.rsplit("::").next().unwrap_or(name);
                             let mut hit_any = false;
                             for sel in &explicit_node_filters {
-                                if name == sel || short == sel || name.ends_with(&format!("::{sel}"))
+                                if name == sel
+                                    || short == sel
+                                    || (name.ends_with(sel.as_str())
+                                        && name
+                                            .len()
+                                            .checked_sub(sel.len() + 2)
+                                            .and_then(|idx| name.as_bytes().get(idx..idx + 2))
+                                            == Some(b"::"))
                                 {
                                     matched_selectors.insert(sel.as_str());
                                     hit_any = true;
@@ -2541,7 +2547,14 @@ pub(super) fn execute_cargo_test_batch(
                     let hits_req = if !explicit_node_filters.is_empty() {
                         let short = name.rsplit("::").next().unwrap_or(name);
                         explicit_node_filters.iter().any(|sel| {
-                            name == sel || short == sel || name.ends_with(&format!("::{sel}"))
+                            name == sel
+                                || short == sel
+                                || (name.ends_with(sel.as_str())
+                                    && name
+                                        .len()
+                                        .checked_sub(sel.len() + 2)
+                                        .and_then(|idx| name.as_bytes().get(idx..idx + 2))
+                                        == Some(b"::"))
                         })
                     } else if let Some(k) = k_trimmed {
                         if user_exact_flag {
@@ -2564,7 +2577,15 @@ pub(super) fn execute_cargo_test_batch(
                     let short = name.rsplit("::").next().unwrap_or(name);
                     let mut hit_any = false;
                     for sel in &explicit_node_filters {
-                        if name == sel || short == sel || name.ends_with(&format!("::{sel}")) {
+                        if name == sel
+                            || short == sel
+                            || (name.ends_with(sel.as_str())
+                                && name
+                                    .len()
+                                    .checked_sub(sel.len() + 2)
+                                    .and_then(|idx| name.as_bytes().get(idx..idx + 2))
+                                    == Some(b"::"))
+                        {
                             matched_selectors.insert(sel.as_str());
                             hit_any = true;
                         }

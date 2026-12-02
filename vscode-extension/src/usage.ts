@@ -45,6 +45,8 @@ export interface DaemonWorkspaceSnapshot {
   ruffCachedFiles: number;
   ruffDiagnosticsCount: number;
   backgroundRunning: boolean;
+  backgroundPaused: boolean;
+  backgroundPauseReason?: string;
   backgroundPendingQueue: number;
   backgroundInFlight: number;
   backgroundBatches: number;
@@ -58,7 +60,13 @@ export interface DaemonWorkspaceSnapshot {
   lastWatcherError?: string;
   cacheMemoryBytes: number;
   cacheHistoryRecords: number;
+  cacheLatestRecords: number;
   cacheWalBytes: number;
+  cacheableTestFiles?: number;
+  untrackableTestFiles: number;
+  graphIncomplete: boolean;
+  pyEnvUncacheable: boolean;
+  feEnvUncacheable: boolean;
   zygoteReady: boolean;
   zygotePid?: number;
   zygoteRuns: number;
@@ -74,6 +82,11 @@ export interface DaemonStatusSnapshot {
   uptimeSecs: number;
   registeredRoots: number;
   loadedRoots: string[];
+  mostRecentRoot?: string;
+  pressureLevel?: string;
+  fgCargoJobs?: number;
+  loadRatioPercent?: number;
+  watcherDebounceMs?: number;
   totalRequests: number;
   errorRequests: number;
   testRuns: number;
@@ -106,11 +119,11 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 function asNumber(value: unknown, fallback = 0): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
 function asOptionalNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 function asString(value: unknown): string | undefined {
@@ -138,7 +151,7 @@ function formatCompactDuration(seconds: number): string {
 }
 
 function formatSmartMs(ms: number | undefined): string {
-  if (ms === undefined || !Number.isFinite(ms)) {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) {
     return '-';
   }
   if (ms < 1) {
@@ -181,7 +194,7 @@ function escapeMdCell(raw: string): string {
     .replace(/\[/gu, '\\[')
     .replace(/\]/gu, '\\]')
     .replace(/`/gu, "'")
-    .replace(/\r?\n/gu, ' ');
+    .replace(/[\r\n]+/gu, ' ');
 }
 
 function shortRootLabel(rootPath: string): string {
@@ -197,6 +210,11 @@ export class UsageSummary {
     system_error: 0,
   };
   public readonly byOperation: Record<string, OperationMetrics> = {};
+  private operationCount = 0;
+  private revision = 0;
+  private cachedText: { revision: number; text: string } | undefined;
+  private cachedTooltip: { revision: number; text: string } | undefined;
+  private cachedMarkdownTooltip: { revision: number; text: string } | undefined;
   public last: (UsageEvent & { outcome: Outcome; at: number }) | undefined;
   public lastRoot: string | undefined;
   public totalSavedMs = 0;
@@ -206,16 +224,22 @@ export class UsageSummary {
   public timedCalls = 0;
   public daemonStatus: DaemonStatusSnapshot | undefined;
 
+  public get dataRevision(): number {
+    return this.revision;
+  }
+
   public get hasRenderableData(): boolean {
     return this.last !== undefined || this.daemonStatus !== undefined;
   }
 
   public clearLastRoot(): void {
     this.lastRoot = undefined;
+    this.revision += 1;
   }
 
   public clearDaemonStatus(): void {
     this.daemonStatus = undefined;
+    this.revision += 1;
   }
 
   public ingestDaemonStatus(
@@ -230,7 +254,9 @@ export class UsageSummary {
     }
     const metricsRec = asRecord(daemonRec.metrics);
     const loadedRoots = Array.isArray(daemonRec.loaded_roots)
-      ? daemonRec.loaded_roots.filter((item): item is string => typeof item === 'string')
+      ? daemonRec.loaded_roots
+          .filter((item): item is string => typeof item === 'string' && item.length > 0)
+          .slice(0, 256)
       : [];
 
     let workspace: DaemonWorkspaceSnapshot | undefined;
@@ -242,6 +268,8 @@ export class UsageSummary {
       const zygoteRec = asRecord(wsRec.zygote);
       const lastBgErr = asString(wsRec.last_background_error);
       const lastWatchErr = asString(wsRec.last_watcher_error);
+      const bgPauseReason = asString(wsRec.background_pause_reason);
+      const cacheableTests = asOptionalNumber(wsRec.cacheable_test_files);
       const zygotePid = asOptionalNumber(zygoteRec?.pid);
       const zygoteRss = asOptionalNumber(zygoteRec?.rss_bytes);
       const zygoteErr = asString(zygoteRec?.last_error);
@@ -262,6 +290,8 @@ export class UsageSummary {
         ruffCachedFiles: asNumber(wsRec.ruff_cached_files),
         ruffDiagnosticsCount: asNumber(wsRec.ruff_diagnostics_count),
         backgroundRunning: wsRec.background_running === true,
+        backgroundPaused: wsRec.background_paused === true,
+        ...(bgPauseReason !== undefined ? { backgroundPauseReason: bgPauseReason } : {}),
         backgroundPendingQueue: asNumber(wsRec.background_pending_queue),
         backgroundInFlight: asNumber(wsRec.background_in_flight),
         backgroundBatches: asNumber(wsRec.background_batches),
@@ -275,7 +305,13 @@ export class UsageSummary {
         ...(lastWatchErr !== undefined ? { lastWatcherError: lastWatchErr } : {}),
         cacheMemoryBytes: asNumber(storageRec?.estimated_memory_bytes),
         cacheHistoryRecords: asNumber(storageRec?.history_records),
+        cacheLatestRecords: asNumber(storageRec?.latest_records),
         cacheWalBytes: asNumber(storageRec?.wal_bytes),
+        ...(cacheableTests !== undefined ? { cacheableTestFiles: cacheableTests } : {}),
+        untrackableTestFiles: asNumber(wsRec.untrackable_test_files),
+        graphIncomplete: wsRec.graph_incomplete === true,
+        pyEnvUncacheable: wsRec.py_env_uncacheable === true,
+        feEnvUncacheable: wsRec.fe_env_uncacheable === true,
         zygoteReady: zygoteRec?.ready === true,
         ...(zygotePid !== undefined ? { zygotePid } : {}),
         zygoteRuns: asNumber(zygoteRec?.runs),
@@ -286,6 +322,12 @@ export class UsageSummary {
     }
 
     const daemonPid = asOptionalNumber(daemonRec.pid);
+    const mostRecentRoot = asString(daemonRec.most_recent_root);
+    const pressureRec = asRecord(daemonRec.pressure);
+    const pressureLevel = asString(pressureRec?.level);
+    const fgCargoJobs = asOptionalNumber(pressureRec?.fg_cargo_jobs);
+    const loadRatioPercent = asOptionalNumber(pressureRec?.load_ratio_percent);
+    const watcherDebounceMs = asOptionalNumber(pressureRec?.watcher_debounce_ms);
     const snapshot: DaemonStatusSnapshot = {
       ok: daemonRec.ok === true,
       version: asString(daemonRec.version) ?? '0.1.5',
@@ -293,6 +335,11 @@ export class UsageSummary {
       uptimeSecs: asNumber(daemonRec.uptime_secs),
       registeredRoots: asNumber(daemonRec.registered_roots),
       loadedRoots,
+      ...(mostRecentRoot !== undefined ? { mostRecentRoot } : {}),
+      ...(pressureLevel !== undefined ? { pressureLevel } : {}),
+      ...(fgCargoJobs !== undefined ? { fgCargoJobs } : {}),
+      ...(loadRatioPercent !== undefined ? { loadRatioPercent } : {}),
+      ...(watcherDebounceMs !== undefined ? { watcherDebounceMs } : {}),
       totalRequests: asNumber(metricsRec?.total_requests),
       errorRequests: asNumber(metricsRec?.error_requests),
       testRuns: asNumber(metricsRec?.test_runs),
@@ -307,6 +354,7 @@ export class UsageSummary {
     if (workspace?.root && !this.lastRoot) {
       this.lastRoot = workspace.root;
     }
+    this.revision += 1;
     return snapshot;
   }
 
@@ -326,7 +374,12 @@ export class UsageSummary {
       this.totalMsSum += event.durationMs;
       this.timedCalls += 1;
     }
-    const op = this.byOperation[event.operation] ?? {
+    const hasOwnOp = Object.prototype.hasOwnProperty.call(this.byOperation, event.operation);
+    const opKey = hasOwnOp || this.operationCount < 64 ? event.operation : 'other';
+    if (!Object.prototype.hasOwnProperty.call(this.byOperation, opKey)) {
+      this.operationCount += 1;
+    }
+    const op = this.byOperation[opKey] ?? {
       calls: 0,
       successes: 0,
       errors: 0,
@@ -355,11 +408,12 @@ export class UsageSummary {
     if (typeof event.executedFiles === 'number' && event.executedFiles > 0) {
       op.executedFiles += event.executedFiles;
     }
-    this.byOperation[event.operation] = op;
+    this.byOperation[opKey] = op;
     this.last = { ...event, outcome, at };
     if (event.root) {
       this.lastRoot = event.root;
     }
+    this.revision += 1;
   }
 
   private effectiveTotals(): {
@@ -372,14 +426,18 @@ export class UsageSummary {
     const ws = ds?.workspace;
     return {
       savedMs: Math.max(this.totalSavedMs, ds?.totalSavedMs ?? 0, ws?.totalSavedMs ?? 0),
-      cachedFiles: Math.max(this.totalCachedFiles, ds?.totalCachedFiles ?? 0),
+      cachedFiles: Math.max(this.totalCachedFiles, ds?.totalCachedFiles ?? 0, ws?.totalCacheHits ?? 0),
       executedFiles: Math.max(this.totalExecutedFiles, ds?.totalExecutedFiles ?? 0),
-      testRuns: Math.max(this.byOperation.test_run?.calls ?? 0, ds?.testRuns ?? 0),
+      testRuns: Math.max(this.byOperation.test_run?.calls ?? 0, ds?.testRuns ?? 0, ws?.totalDeltaRuns ?? 0),
     };
   }
 
   public text(): string {
+    if (this.cachedText && this.cachedText.revision === this.revision) {
+      return this.cachedText.text;
+    }
     const ds = this.daemonStatus;
+    let out: string;
     if (ds) {
       const ws = ds.workspace;
       const { savedMs } = this.effectiveTotals();
@@ -406,17 +464,23 @@ export class UsageSummary {
       } else {
         parts.push('Ready');
       }
-      return parts.join(' · ');
+      out = parts.join(' · ');
+    } else {
+      const counts = this.counts;
+      const base = `$(beaker) TCTX S:${counts.success} E:${counts.invalid_request + counts.system_error}`;
+      out =
+        this.totalSavedMs >= 100
+          ? `${base} · ~${formatCompactDuration(this.totalSavedMs / 1_000)}`
+          : base;
     }
-    const counts = this.counts;
-    const base = `$(beaker) TCTX S:${counts.success} E:${counts.invalid_request + counts.system_error}`;
-    if (this.totalSavedMs >= 100) {
-      return `${base} · ~${formatCompactDuration(this.totalSavedMs / 1_000)}`;
-    }
-    return base;
+    this.cachedText = { revision: this.revision, text: out };
+    return out;
   }
 
   public tooltip(): string {
+    if (this.cachedTooltip && this.cachedTooltip.revision === this.revision) {
+      return this.cachedTooltip.text;
+    }
     const c = this.counts;
     const ds = this.daemonStatus;
     const ws = ds?.workspace;
@@ -442,10 +506,15 @@ export class UsageSummary {
       this.lastRoot ? `Active root: ${this.lastRoot}` : '',
       'Click to inspect full Test Context status.',
     );
-    return lines.filter((line) => line.length > 0).join('\n');
+    const out = lines.filter((line) => line.length > 0).join('\n');
+    this.cachedTooltip = { revision: this.revision, text: out };
+    return out;
   }
 
   public markdownTooltip(): string {
+    if (this.cachedMarkdownTooltip && this.cachedMarkdownTooltip.revision === this.revision) {
+      return this.cachedMarkdownTooltip.text;
+    }
     const c = this.counts;
     const ds = this.daemonStatus;
     const ws = ds?.workspace;
@@ -500,8 +569,11 @@ export class UsageSummary {
       }
       const nonEmptyRows = langRows.filter(([, idxCnt, testCnt]) => idxCnt > 0 || testCnt > 0);
       if (nonEmptyRows.length > 0) {
+        const cacheBytes = ws.cacheMemoryBytes > 0 ? ws.cacheMemoryBytes : ws.cacheWalBytes;
+        const cacheEntries =
+          ws.cacheHistoryRecords > 0 ? ws.cacheHistoryRecords : ws.cacheLatestRecords;
         lines.push(
-          `**$(file-code) AST Graph & Cache** · \`${ws.indexedTotalFiles.toLocaleString('en-US')}\` files · \`${ws.watchedDirectories}\` watched dirs · \`${formatBytes(ws.cacheMemoryBytes)}\` cache (\`${ws.cacheHistoryRecords}\` entries)`,
+          `**$(file-code) AST Graph & Cache** · \`${ws.indexedTotalFiles.toLocaleString('en-US')}\` files · \`${ws.watchedDirectories}\` watched dirs · \`${formatBytes(cacheBytes)}\` cache (\`${cacheEntries}\` entries)`,
           '',
           '| Ecosystem | Indexed Files | Test Files |',
           '| :--- | ---: | ---: |',
@@ -512,32 +584,73 @@ export class UsageSummary {
         lines.push('');
       }
 
-      const bgState = ws.backgroundRunning
-        ? `$(sync~spin) Running (\`${ws.backgroundInFlight}\` active, \`${ws.backgroundPendingQueue}\` queued)`
-        : ws.backgroundPendingQueue > 0
-          ? `⏳ Queued (\`${ws.backgroundPendingQueue}\`)`
-          : '🟢 Idle';
-      const zygoteState = ws.zygoteCircuitOpen
-        ? '$(warning) Circuit open'
-        : ws.zygoteReady
-          ? `🟢 Ready (PID \`${ws.zygotePid ?? '-'}\`, \`${ws.zygoteRuns}\` runs${ws.zygoteRssBytes !== undefined ? `, \`${formatBytes(ws.zygoteRssBytes)}\`` : ''})`
-          : ws.zygoteLastError
-            ? `$(warning) ${escapeMdCell(ws.zygoteLastError.slice(0, 72))}`
-            : '⚪ Standby';
+      const bgState = ws.backgroundPaused
+        ? `⏸️ Paused${ws.backgroundPauseReason ? ` (\`${escapeMdCell(ws.backgroundPauseReason)}\`)` : ''}`
+        : ws.backgroundRunning
+          ? `$(sync~spin) Running (\`${ws.backgroundInFlight}\` active, \`${ws.backgroundPendingQueue}\` queued)`
+          : ws.backgroundPendingQueue > 0
+            ? `⏳ Queued (\`${ws.backgroundPendingQueue}\`)`
+            : '🟢 Idle';
+      const hasPython =
+        ws.indexedPythonFiles > 0 ||
+        ws.totalPythonTestFiles > 0 ||
+        ws.zygoteReady ||
+        ws.zygoteRuns > 0 ||
+        ws.zygoteCircuitOpen ||
+        Boolean(ws.zygoteLastError);
+      const zygoteSegment = hasPython
+        ? ` · Pytest Zygote: ${
+            ws.zygoteCircuitOpen
+              ? '$(warning) Circuit open'
+              : ws.zygoteReady
+                ? `🟢 Ready (PID \`${ws.zygotePid ?? '-'}\`, \`${ws.zygoteRuns}\` runs${ws.zygoteRssBytes !== undefined ? `, \`${formatBytes(ws.zygoteRssBytes)}\`` : ''})`
+                : ws.zygoteLastError
+                  ? `$(warning) ${escapeMdCell(ws.zygoteLastError.slice(0, 72))}`
+                  : '⚪ Standby'
+          }`
+        : '';
       lines.push(
-        `**$(server-process) Workers** · Background: ${bgState} (\`${ws.totalBackgroundRuns}\` bg runs, \`${ws.totalCacheHits}\` hits) · Pytest Zygote: ${zygoteState}`,
+        `**$(server-process) Workers** · Background: ${bgState} (\`${ws.totalBackgroundRuns}\` bg runs, \`${ws.totalCacheHits}\` hits)${zygoteSegment}`,
       );
-      if (ws.watcherOverflowPending || ws.lastWatcherError || ws.lastBackgroundError) {
-        const alerts: string[] = [];
-        if (ws.watcherOverflowPending) {
-          alerts.push('watcher overflow pending');
-        }
-        if (ws.lastWatcherError) {
-          alerts.push(`watcher: ${escapeMdCell(ws.lastWatcherError.slice(0, 80))}`);
-        }
-        if (ws.lastBackgroundError) {
-          alerts.push(`bg: ${escapeMdCell(ws.lastBackgroundError.slice(0, 80))}`);
-        }
+      if (ds?.pressureLevel) {
+        const loadSeg =
+          ds.loadRatioPercent !== undefined ? ` (\`${ds.loadRatioPercent.toFixed(1)}%\` load)` : '';
+        const jobsSeg =
+          ds.fgCargoJobs !== undefined ? ` · \`CARGO_BUILD_JOBS=${ds.fgCargoJobs}\`` : '';
+        const debSeg =
+          ds.watcherDebounceMs !== undefined ? ` · debounce \`${ds.watcherDebounceMs}ms\`` : '';
+        lines.push(
+          `**$(dashboard) Adaptive** · Pressure: \`${escapeMdCell(ds.pressureLevel)}\`${loadSeg}${jobsSeg}${debSeg}`,
+        );
+      }
+      const alerts: string[] = [];
+      if (ws.watcherOverflowPending) {
+        alerts.push('watcher overflow pending');
+      }
+      if (ws.lastWatcherError) {
+        alerts.push(`watcher: ${escapeMdCell(ws.lastWatcherError.slice(0, 80))}`);
+      }
+      if (ws.lastBackgroundError) {
+        alerts.push(`bg: ${escapeMdCell(ws.lastBackgroundError.slice(0, 80))}`);
+      }
+      if (ws.graphIncomplete) {
+        alerts.push('graph incomplete (cache disabled)');
+      }
+      if (ws.pyEnvUncacheable) {
+        alerts.push('python env uncacheable');
+      }
+      if (ws.feEnvUncacheable) {
+        alerts.push('frontend env uncacheable');
+      }
+      if (
+        !ws.graphIncomplete &&
+        ws.cacheableTestFiles !== undefined &&
+        ws.totalTestFiles > 0 &&
+        ws.cacheableTestFiles === 0
+      ) {
+        alerts.push('0 cacheable tests');
+      }
+      if (alerts.length > 0) {
         lines.push(`$(warning) _Alerts: ${alerts.join(' · ')}_`);
       }
       lines.push('');
@@ -586,7 +699,9 @@ export class UsageSummary {
       '',
       '[$(pulse) Show Status](command:testContextNative.showStatus) · [$(sync) Sync Graph](command:testContextNative.syncWorkspace) · [$(beaker) Self-Test](command:testContextNative.selfTest) · [$(graph) Session ROI](command:testContextNative.showSessionRoi)',
     );
-    return lines.join('\n');
+    const text = lines.join('\n');
+    this.cachedMarkdownTooltip = { revision: this.revision, text };
+    return text;
   }
 
   public sessionRoiReport(): string {

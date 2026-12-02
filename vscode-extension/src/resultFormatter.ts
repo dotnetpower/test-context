@@ -69,18 +69,12 @@ function capHeadTail(text: string, maxChars: number): string {
   return result.length <= maxChars ? result : safeSlicePrefix(result, maxChars);
 }
 
-function capList(items: string[], maxItems: number): string {
-  if (items.length <= maxItems) {
-    return items.join(', ');
-  }
-  return `${items.slice(0, maxItems).join(', ')} (+${items.length - maxItems} more)`;
-}
-
 function packCompleteList(
   label: string,
   entries: string[],
   maxItems: number,
   maxChars: number,
+  totalCount = entries.length,
 ): string {
   const prefix = `${label}=`;
   const reserveSuffix = 20;
@@ -98,7 +92,7 @@ function packCompleteList(
     kept.push(entry);
     used += sep + entry.length;
   }
-  const omitted = Math.max(0, entries.length - kept.length);
+  const omitted = Math.max(0, totalCount - kept.length);
   const suffix = omitted > 0 ? ` (+${omitted} omitted)` : '';
   const body = kept.join(', ');
   return `${prefix}${body.length > 0 && suffix.length > 0 ? `${body}${suffix}` : body || suffix.trim()}`;
@@ -132,31 +126,19 @@ export function formatToolResult(operation: string, value: JsonValue): string {
       // untested_modified_files / flaky_tests can never be dropped by long failed_nodeids or failures.
       const metaLines: string[] = [];
       if (failedNodeids.length > 0) {
-        // Scan all failed IDs (keeping up to MAX_FAILED_NODEIDS complete IDs within budget)
-        // so oversized early IDs never hide shorter later IDs, and keep the omission count outside the budget.
-        const idBudget = 1_100;
-        const keptIds: string[] = [];
-        let usedChars = 0;
-        for (const id of failedNodeids) {
-          if (keptIds.length >= MAX_FAILED_NODEIDS) {
-            break;
-          }
-          const sep = keptIds.length > 0 ? 2 : 0;
-          if (usedChars + sep + id.length > idBudget) {
-            continue;
-          }
-          keptIds.push(id);
-          usedChars += sep + id.length;
-        }
-        const omittedIds = Math.max(0, failedNodeids.length - keptIds.length);
-        const suffix = omittedIds > 0 ? `(+${omittedIds} omitted; inspect stdout or rerun target)` : '';
-        const listPart = keptIds.join(', ');
-        const combined = listPart.length > 0 && suffix.length > 0 ? `${listPart} ${suffix}` : listPart || suffix;
-        metaLines.push(`failed_nodeids=${combined}`);
+        metaLines.push(packCompleteList('failed_nodeids', failedNodeids, MAX_FAILED_NODEIDS, 1_160));
       }
       if (Array.isArray(result.suspected_culprit_files) && result.suspected_culprit_files.length > 0) {
-        const culprits = result.suspected_culprit_files.map((c) => stringValue(c, 'culprit file'));
-        metaLines.push(`suspected_culprit_files=${capOutput(capList(culprits, MAX_INLINE_LIST), 500)}`);
+        const totalCulprits = result.suspected_culprit_files.length;
+        const culprits = result.suspected_culprit_files
+          .slice(0, MAX_INLINE_LIST)
+          .map((c) => stringValue(c, 'culprit file'));
+        const omittedCulprits = totalCulprits - culprits.length;
+        const rawList =
+          omittedCulprits > 0
+            ? `${culprits.join(', ')} (+${omittedCulprits} more)`
+            : culprits.join(', ');
+        metaLines.push(`suspected_culprit_files=${capOutput(rawList, 500)}`);
       }
       if (Array.isArray(result.structured_failures) && result.structured_failures.length > 0) {
         for (const [idx, rawFail] of result.structured_failures.slice(0, 5).entries()) {
@@ -174,28 +156,48 @@ export function formatToolResult(operation: string, value: JsonValue): string {
         }
       }
       if (Array.isArray(result.untested_modified_files) && result.untested_modified_files.length > 0) {
-        const untested = result.untested_modified_files.map((u) => stringValue(u, 'untested file'));
-        metaLines.push(packCompleteList('untested_modified_files', untested, MAX_INLINE_LIST, 450));
+        const totalUntested = result.untested_modified_files.length;
+        const untested = result.untested_modified_files
+          .slice(0, MAX_INLINE_LIST * 2)
+          .map((u) => stringValue(u, 'untested file'));
+        metaLines.push(
+          packCompleteList('untested_modified_files', untested, MAX_INLINE_LIST, 450, totalUntested),
+        );
       }
       if (Array.isArray(result.flaky_tests) && result.flaky_tests.length > 0) {
-        const flaky = result.flaky_tests.map((f) => stringValue(f, 'flaky test'));
-        metaLines.push(packCompleteList('flaky_tests', flaky, MAX_INLINE_LIST, 450));
+        const totalFlaky = result.flaky_tests.length;
+        const flaky = result.flaky_tests
+          .slice(0, MAX_INLINE_LIST * 2)
+          .map((f) => stringValue(f, 'flaky test'));
+        metaLines.push(packCompleteList('flaky_tests', flaky, MAX_INLINE_LIST, 450, totalFlaky));
       }
       if (Array.isArray(result.missing_prerequisites) && result.missing_prerequisites.length > 0) {
-        const prereqs = result.missing_prerequisites.map((p) => stringValue(p, 'missing prerequisite'));
-        metaLines.push(`missing_prerequisites=${capOutput(capList(prereqs, 10), 400)}`);
+        const totalPrereqs = result.missing_prerequisites.length;
+        const prereqs = result.missing_prerequisites
+          .slice(0, 10)
+          .map((p) => stringValue(p, 'missing prerequisite'));
+        const omittedPrereqs = totalPrereqs - prereqs.length;
+        const rawList =
+          omittedPrereqs > 0
+            ? `${prereqs.join(', ')} (+${omittedPrereqs} more)`
+            : prereqs.join(', ');
+        metaLines.push(`missing_prerequisites=${capOutput(rawList, 400)}`);
       }
       if (Array.isArray(result.ruff_diagnostics) && result.ruff_diagnostics.length > 0) {
-        const diagLines = [`ruff_errors=${result.ruff_diagnostics.length}`];
+        const diagLines = [
+          `${lintErrorCountKey(result.ruff_diagnostics.slice(0, 64))}=${result.ruff_diagnostics.length}`,
+        ];
         for (const [idx, rawDiag] of result.ruff_diagnostics.slice(0, 5).entries()) {
-          const diag = recordValue(rawDiag, `ruff diagnostic ${idx}`);
+          const diag = recordValue(rawDiag, `lint diagnostic ${idx}`);
           const fixTag = diag.fixable === true ? ' [fixable]' : '';
           const rawF = stringValue(diag.file, 'file');
+          const code = stringValue(diag.code, 'code');
+          const tag = linterTagForDiagnostic(rawF, code);
           const fPath = rawF.length <= 70 ? rawF : `...${safeSliceSuffix(rawF, 67)}`;
           const rawMsg = stringValue(diag.message, 'message');
           const msg = rawMsg.length <= 80 ? rawMsg : `${safeSlicePrefix(rawMsg, 77)}...`;
           diagLines.push(
-            `ruff ${fPath}:${integerValue(diag.row, 'row')}:${integerValue(diag.column, 'column')} ${stringValue(diag.code, 'code')}${fixTag} ${msg}`,
+            `${tag} ${fPath}:${integerValue(diag.row, 'row')}:${integerValue(diag.column, 'column')} ${code}${fixTag} ${msg}`,
           );
         }
         if (result.ruff_diagnostics.length > 5) {
@@ -222,14 +224,18 @@ export function formatToolResult(operation: string, value: JsonValue): string {
         footerParts.push(packCompleteList('suggested_tests', suggested, MAX_INLINE_LIST, 750));
       }
       if (Array.isArray(result.ruff_diagnostics) && result.ruff_diagnostics.length > 0) {
-        const ruffFooterLines = [`ruff_errors=${result.ruff_diagnostics.length}`];
+        const ruffFooterLines = [
+          `${lintErrorCountKey(result.ruff_diagnostics)}=${result.ruff_diagnostics.length}`,
+        ];
         for (const [idx, rawDiag] of result.ruff_diagnostics.slice(0, 10).entries()) {
-          const diag = recordValue(rawDiag, `ruff diagnostic ${idx}`);
+          const diag = recordValue(rawDiag, `lint diagnostic ${idx}`);
           const fixTag = diag.fixable === true ? ' [fixable]' : '';
           const rawDiagFile = stringValue(diag.file, 'file');
+          const code = stringValue(diag.code, 'code');
+          const tag = linterTagForDiagnostic(rawDiagFile, code);
           const diagFile =
             rawDiagFile.length <= 80 ? rawDiagFile : `...${safeSliceSuffix(rawDiagFile, 77)}`;
-          const diagHeader = `ruff ${diagFile}:${integerValue(diag.row, 'row')}:${integerValue(diag.column, 'column')} ${stringValue(diag.code, 'code')}`;
+          const diagHeader = `${tag} ${diagFile}:${integerValue(diag.row, 'row')}:${integerValue(diag.column, 'column')} ${code}`;
           const msgBudget = Math.max(40, 220 - diagHeader.length - fixTag.length - 1);
           const rawMsg = stringValue(diag.message, 'message');
           const boundedMsg =
@@ -413,6 +419,7 @@ function formatGraph(value: JsonValue): string {
 }
 
 export function formatTraceLog(trace: ClientTrace): string {
+  const safeMs = (val: number): string => (Number.isFinite(val) && val >= 0 ? val.toFixed(3) : '0.000');
   const outcome =
     typeof trace.outcome === 'string'
       ? trace.outcome
@@ -423,11 +430,11 @@ export function formatTraceLog(trace: ClientTrace): string {
     '[trace]',
     `operation=${trace.operation}`,
     `outcome=${outcome}`,
-    `duration=${trace.total_ms.toFixed(3)}ms`,
-    `queue=${trace.queue_ms.toFixed(3)}ms`,
-    `prepare=${trace.prepare_ms.toFixed(3)}ms`,
-    `ipc=${trace.ipc_ms.toFixed(3)}ms`,
-    `serialize=${trace.serialize_ms.toFixed(3)}ms`,
+    `duration=${safeMs(trace.total_ms)}ms`,
+    `queue=${safeMs(trace.queue_ms)}ms`,
+    `prepare=${safeMs(trace.prepare_ms)}ms`,
+    `ipc=${safeMs(trace.ipc_ms)}ms`,
+    `serialize=${safeMs(trace.serialize_ms)}ms`,
     `root=${trace.root ?? '-'}`,
     `id=${trace.trace_id}`,
   ].join(' ');
@@ -528,7 +535,12 @@ function formatStatus(value: JsonValue): string {
         `cache history=${logScalar(cache.history_records)} latest=${logScalar(cache.latest_records)} memory=${logScalar(cache.estimated_memory_bytes)}B wal=${logScalar(cache.wal_bytes)}B patterns=${logScalar(cache.invocation_patterns)}`,
       );
     }
-    if (zygote) {
+    const hasPython =
+      (typeof workspace.indexed_python_files === 'number' && workspace.indexed_python_files > 0) ||
+      (typeof workspace.total_python_test_files === 'number' && workspace.total_python_test_files > 0) ||
+      zygote?.ready === true ||
+      (typeof zygote?.runs === 'number' && zygote.runs > 0);
+    if (zygote && hasPython) {
       lines.push(
         `zygote ready=${logScalar(zygote.ready, 'false')} pid=${logScalar(zygote.pid)} rss=${logScalar(zygote.rss_bytes)}B runs=${logScalar(zygote.runs, '0')} active_pgid=${logScalar(zygote.active_pgid, '0')}`,
       );
@@ -537,14 +549,53 @@ function formatStatus(value: JsonValue): string {
   return lines.join('\n');
 }
 
+const FRONTEND_LINT_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte)$/iu;
+
+function linterTagForDiagnostic(filePath: string, code: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.py')) {
+    return 'ruff';
+  }
+  if (lower.endsWith('.rs')) {
+    return 'clippy';
+  }
+  if (FRONTEND_LINT_EXT_RE.test(lower)) {
+    return code.startsWith('lint/') ? 'biome' : 'eslint';
+  }
+  return 'lint';
+}
+
+function lintErrorCountKey(diags: readonly JsonValue[]): string {
+  let singleTag: string | undefined;
+  for (const raw of diags) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return 'lint_errors';
+    }
+    const file = typeof raw.file === 'string' ? raw.file : '';
+    const code = typeof raw.code === 'string' ? raw.code : '';
+    const tag = linterTagForDiagnostic(file, code);
+    if (singleTag === undefined) {
+      singleTag = tag;
+    } else if (singleTag !== tag) {
+      return 'lint_errors';
+    }
+  }
+  return `${singleTag ?? 'lint'}_errors`;
+}
+
 function formatWorkspaces(value: JsonValue): string {
+  const MAX_WORKSPACES_RENDERED = 128;
   const workspaces = arrayValue(value, 'workspaces');
   const lines = [`workspaces count=${workspaces.length}`];
-  for (const [index, raw] of workspaces.entries()) {
-    const workspace = recordValue(raw, `workspace ${index}`);
+  const limit = Math.min(workspaces.length, MAX_WORKSPACES_RENDERED);
+  for (let index = 0; index < limit; index += 1) {
+    const workspace = recordValue(workspaces[index], `workspace ${index}`);
     lines.push(
       `workspace root=${logScalar(workspace.root)} scopes=${stringList(workspace.scopes)} pytest=${stringList(workspace.pytest_cmd)}`,
     );
+  }
+  if (workspaces.length > limit) {
+    lines.push(`... (+${workspaces.length - limit} more workspaces)`);
   }
   return lines.join('\n');
 }
@@ -553,7 +604,10 @@ function stringList(value: JsonValue | undefined): string {
   if (!Array.isArray(value)) {
     return '-';
   }
-  return value.map(String).join(',');
+  const MAX_ITEMS = 16;
+  const head = value.slice(0, MAX_ITEMS).map(String).join(',');
+  const suffix = value.length > MAX_ITEMS ? `,...(+${value.length - MAX_ITEMS})` : '';
+  return capOutput(`${head}${suffix}`, 200);
 }
 
 function logScalar(value: JsonValue | undefined, fallback = '-'): string {
@@ -575,7 +629,10 @@ function readableLines(
   const prefix = label ? `${label}: ` : '';
   if (value === null || typeof value !== 'object') {
     budget.remaining -= 1;
-    return [`${indent}${prefix}${String(value)}`];
+    const rawScalar = String(value);
+    const boundedScalar =
+      rawScalar.length > 512 ? `${safeSlicePrefix(rawScalar, 509)}...` : rawScalar;
+    return [`${indent}${prefix}${boundedScalar}`];
   }
   if (depth >= MAX_READABLE_DEPTH) {
     budget.remaining -= 1;
@@ -592,7 +649,12 @@ function readableLines(
       lines.push(`${indent}${label}:`);
       budget.remaining -= 1;
     }
-    for (const item of value.slice(0, maxArrayItems)) {
+    const limit = Math.min(value.length, maxArrayItems);
+    for (let idx = 0; idx < limit; idx += 1) {
+      const item = value[idx];
+      if (item === undefined) {
+        continue;
+      }
       if (budget.remaining <= 0) {
         lines.push(`${indent}- ... (output line limit reached)`);
         break;
@@ -602,7 +664,9 @@ function readableLines(
         budget.remaining -= 1;
         lines.push(...readableLines(item, depth + 1, undefined, budget));
       } else {
-        lines.push(`${indent}- ${String(item)}`);
+        const rawItem = String(item);
+        const boundedItem = rawItem.length > 512 ? `${safeSlicePrefix(rawItem, 509)}...` : rawItem;
+        lines.push(`${indent}- ${boundedItem}`);
         budget.remaining -= 1;
       }
     }
@@ -612,17 +676,35 @@ function readableLines(
     }
     return lines;
   }
+  const MAX_READABLE_KEYS = 64;
   const lines: string[] = [];
   if (label) {
     lines.push(`${indent}${label}:`);
     budget.remaining -= 1;
   }
-  for (const [key, item] of Object.entries(value)) {
+  let visitedKeys = 0;
+  let omittedKeys = 0;
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) {
+      continue;
+    }
     if (budget.remaining <= 0) {
       lines.push(`${indent}... (output line limit reached)`);
       break;
     }
-    lines.push(...readableLines(item, label ? depth + 1 : depth, key, budget));
+    if (visitedKeys >= MAX_READABLE_KEYS) {
+      omittedKeys += 1;
+      continue;
+    }
+    const item = value[key];
+    if (item !== undefined) {
+      visitedKeys += 1;
+      lines.push(...readableLines(item, label ? depth + 1 : depth, key, budget));
+    }
+  }
+  if (omittedKeys > 0 && budget.remaining > 0) {
+    lines.push(`${indent}... (+${omittedKeys} more keys)`);
+    budget.remaining -= 1;
   }
   return lines;
 }

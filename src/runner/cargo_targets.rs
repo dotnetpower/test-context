@@ -297,6 +297,71 @@ pub fn parse_cargo_pkg_spec(spec: &str) -> (&str, Option<&str>) {
 /// `name@version`, legacy `name:version`, or full pkgid) against workspace packages via
 /// `cargo metadata --no-deps --format-version 1`, returning `(workspace_root, matched_dirs)`
 /// relative to `workspace_root` (so sibling packages work even when invoked from inside a member
+fn cached_cargo_metadata_no_deps(root: &Path) -> Option<std::sync::Arc<serde_json::Value>> {
+    type NoDepsCacheEntry = (
+        Instant,
+        Vec<(PathBuf, Option<crate::ast_graph::FileStamp>)>,
+        std::sync::Arc<serde_json::Value>,
+    );
+    type NoDepsCacheMap = std::collections::HashMap<PathBuf, NoDepsCacheEntry>;
+    static NO_DEPS_CACHE: OnceLock<Mutex<NoDepsCacheMap>> = OnceLock::new();
+    let cache = NO_DEPS_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some((ts, stamps, cached)) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(root)
+        .cloned()
+        && ts.elapsed() < Duration::from_secs(30)
+        && stamps.iter().all(|(p, expected)| file_stamp(p) == *expected)
+    {
+        return Some(cached);
+    }
+    let cargo_cmd = crate::catalog::detect_cargo_cmd(root);
+    let (prog, base_args) = cargo_cmd.split_first()?;
+    let mut cmd = Command::new(prog);
+    cmd.current_dir(root);
+    cmd.args(base_args);
+    cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
+    let out = run_command_with_timeout_tracked(
+        &mut cmd,
+        Duration::from_secs(10),
+        8 * 1024 * 1024,
+        None,
+        None,
+    )
+    .ok()?;
+    if out.timed_out || out.cancelled || !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let mut tracked: BTreeSet<PathBuf> = BTreeSet::new();
+    tracked.insert(root.join("Cargo.toml"));
+    if let Some(ws) = val.get("workspace_root").and_then(serde_json::Value::as_str) {
+        tracked.insert(PathBuf::from(ws).join("Cargo.toml"));
+    }
+    if let Some(pkgs) = val.get("packages").and_then(serde_json::Value::as_array) {
+        for p in pkgs {
+            if let Some(mp) = p.get("manifest_path").and_then(serde_json::Value::as_str) {
+                tracked.insert(PathBuf::from(mp));
+            }
+        }
+    }
+    let stamps: Vec<(PathBuf, Option<crate::ast_graph::FileStamp>)> = tracked
+        .into_iter()
+        .map(|p| {
+            let st = file_stamp(&p);
+            (p, st)
+        })
+        .collect();
+    let arc = std::sync::Arc::new(val);
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    guard.insert(root.to_path_buf(), (Instant::now(), stamps, std::sync::Arc::clone(&arc)));
+    Some(arc)
+}
+
 /// directory!). Returns `Some((ws_root, empty))` when metadata ran authoritatively and matched
 /// nothing, or `None` when `cargo metadata` could not run.
 pub fn resolve_cargo_package_dirs_via_metadata(
@@ -317,24 +382,7 @@ pub fn resolve_cargo_package_dirs_via_metadata(
     } else {
         None
     };
-    let cargo_cmd = crate::catalog::detect_cargo_cmd(root);
-    let (prog, base_args) = cargo_cmd.split_first()?;
-    let mut cmd = Command::new(prog);
-    cmd.current_dir(root);
-    cmd.args(base_args);
-    cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
-    let out = run_command_with_timeout_tracked(
-        &mut cmd,
-        Duration::from_secs(10),
-        8 * 1024 * 1024,
-        None,
-        None,
-    )
-    .ok()?;
-    if out.timed_out || out.cancelled || !out.status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let val = cached_cargo_metadata_no_deps(root)?;
     let ws_root_str = val.get("workspace_root").and_then(serde_json::Value::as_str);
     let ws_root = ws_root_str
         .map(|s| PathBuf::from(s).canonicalize().unwrap_or_else(|_| PathBuf::from(s)))
@@ -496,24 +544,7 @@ pub(super) fn cargo_manifest_package_name_via_metadata(crate_root: &Path) -> Opt
         .join("Cargo.toml")
         .canonicalize()
         .unwrap_or_else(|_| crate_root.join("Cargo.toml"));
-    let cargo_cmd = crate::catalog::detect_cargo_cmd(crate_root);
-    let (prog, base_args) = cargo_cmd.split_first()?;
-    let mut cmd = Command::new(prog);
-    cmd.current_dir(crate_root);
-    cmd.args(base_args);
-    cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
-    let out = run_command_with_timeout_tracked(
-        &mut cmd,
-        Duration::from_secs(10),
-        8 * 1024 * 1024,
-        None,
-        None,
-    )
-    .ok()?;
-    if out.timed_out || out.cancelled || !out.status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let val = cached_cargo_metadata_no_deps(crate_root)?;
     for pkg in val.get("packages")?.as_array()? {
         let mp = pkg.get("manifest_path")?.as_str()?;
         let mp_canon = Path::new(mp)

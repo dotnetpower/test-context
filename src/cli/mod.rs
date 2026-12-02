@@ -14,3 +14,7 @@ pub(crate) use frontend_dropin::run_frontend_dropin;
 pub(crate) use pytest_dropin::run_pytest_dropin;
 #[cfg(test)]
 pub(crate) use cargo_dropin_args::parse_cargo_test_dropin_args;
+#[cfg(test)]
+pub(crate) use frontend_dropin::parse_frontend_dropin_args;
+#[cfg(test)]
+pub(crate) use pytest_dropin::parse_pytest_dropin_args;

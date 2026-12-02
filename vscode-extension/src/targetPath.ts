@@ -101,21 +101,32 @@ function decodeUriPathPreservingEncodedHash(
     return fullDecoded;
   };
   if (uriWithoutQueryAndFrag.includes('::')) {
+    const MAX_URI_SEPARATOR_PROBES = 16;
     const splitIndices: number[] = [];
     let pos = uriWithoutQueryAndFrag.indexOf('::');
-    while (pos >= 0) {
+    while (pos >= 0 && splitIndices.length < MAX_URI_SEPARATOR_PROBES) {
       splitIndices.push(pos);
       pos = uriWithoutQueryAndFrag.indexOf('::', pos + 2);
     }
+    const probeCache = new Map<string, boolean>();
+    const probeExists = (p: string): boolean => {
+      const hit = probeCache.get(p);
+      if (hit !== undefined) {
+        return hit;
+      }
+      const res = isExistingAbsolutePathForProbe(p, wslDistribution);
+      probeCache.set(p, res);
+      return res;
+    };
     const fullDecoded = decodeSafe(uriWithoutQueryAndFrag);
-    if (isExistingAbsolutePathForProbe(fullDecoded, wslDistribution)) {
+    if (probeExists(fullDecoded)) {
       return { filePart: fullDecoded, nodePart: undefined };
     }
     for (let i = splitIndices.length - 1; i >= 0; i -= 1) {
       const idx = splitIndices[i];
       if (idx !== undefined && idx > 0) {
         const candDecoded = decodeSafe(uriWithoutQueryAndFrag.slice(0, idx));
-        if (isExistingAbsolutePathForProbe(candDecoded, wslDistribution)) {
+        if (probeExists(candDecoded)) {
           return {
             filePart: candDecoded,
             nodePart: decodeSafe(uriWithoutQueryAndFrag.slice(idx + 2)).trim() || undefined,
@@ -319,10 +330,11 @@ export function stripLineAndNodeSuffix(rawPath: string, wslDistribution?: string
   if (cleaned.includes('::')) {
     // Check full path and right-to-left `::` prefixes for an existing literal file BEFORE
     // stripping a node selector so `foo::bar.py` / `\\wsl.localhost\Ubuntu\home\me\work::proj`
-    // are never truncated.
+    // are never truncated. Cap separator probes to bound untrusted input work.
+    const MAX_SUFFIX_SEPARATORS = 16;
     const splitIndices: number[] = [];
     let pos = cleaned.indexOf('::');
-    while (pos >= 0) {
+    while (pos >= 0 && splitIndices.length < MAX_SUFFIX_SEPARATORS) {
       splitIndices.push(pos);
       pos = cleaned.indexOf('::', pos + 2);
     }
@@ -620,6 +632,7 @@ function candidateRootsForRelativeTarget(
   // Build right-to-left `::` candidates (including the full path first) so relative literal
   // `::` filenames (`tests/foo::bar.py` or `tests/foo::bar.py::test_a`) match their owning root.
   const relCandidates: string[] = [];
+  const relCandidateSet = new Set<string>();
   const pushUnique = (cand: string): void => {
     const literal = normalizeRelSep(cand.trim());
     if (
@@ -627,19 +640,21 @@ function candidateRootsForRelativeTarget(
       literal &&
       !literal.startsWith('/') &&
       !isParentTraversal(literal) &&
-      !relCandidates.includes(literal)
+      !relCandidateSet.has(literal)
     ) {
+      relCandidateSet.add(literal);
       relCandidates.push(literal);
     }
     const stripped = normalizeRelSep(stripFragmentAndLineSuffix(cand.trim(), meta.isUri, undefined, wslDistribution));
-    if (stripped && !stripped.startsWith('/') && !isParentTraversal(stripped) && !relCandidates.includes(stripped)) {
+    if (stripped && !stripped.startsWith('/') && !isParentTraversal(stripped) && !relCandidateSet.has(stripped)) {
+      relCandidateSet.add(stripped);
       relCandidates.push(stripped);
     }
   };
   if (rawCleaned.includes('::') && !(meta.isUri && meta.uriFilePart !== undefined)) {
     const splitIndices: number[] = [];
     let pos = rawCleaned.indexOf('::');
-    while (pos >= 0) {
+    while (pos >= 0 && splitIndices.length < 64) {
       splitIndices.push(pos);
       pos = rawCleaned.indexOf('::', pos + 2);
     }

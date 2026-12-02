@@ -52,7 +52,9 @@ def _decode_js_escape(src: str, i: int) -> tuple[str, int]:
             close = src.find("}", i + 3)
             if close > i + 3:
                 try:
-                    return chr(int(src[i + 3 : close], 16)), close + 1
+                    cp = int(src[i + 3 : close], 16)
+                    if 0 <= cp <= 0x10FFFF:
+                        return chr(cp), close + 1
                 except ValueError:
                     pass
         elif i + 5 < n:
@@ -64,13 +66,29 @@ def _decode_js_escape(src: str, i: int) -> tuple[str, int]:
     return nxt, i + 2
 
 
+_REGEX_PREFIX_PUNCT = frozenset("([{,;:!=?&|^~+-*%<>") | frozenset({"=>"})
+_EXPR_BRACE_PREFIX_PUNCT = frozenset("([,=?:!&|^~+-*%<>")
+_REGEX_PREFIX_KW = frozenset({
+    "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await",
+    "else", "do",
+})
+_EXPR_BRACE_PREFIX_KW = frozenset({
+    "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await",
+})
+_STMT_COND_KW = frozenset({"if", "while", "for", "with"})
+_MAX_JS_TEMPLATE_DEPTH = 64
+_MAX_JS_TOKENS = 2_000_000
+
+
 def _tokenize_js_inner(
-    src: str, start: int = 0, stop_on_rbrace: bool = False
+    src: str, start: int = 0, stop_on_rbrace: bool = False, depth: int = 0
 ) -> tuple[list[tuple[str, str]], int]:
     """Lexically tokenize JS source, skipping comments/regexes while properly distinguishing
     division (`1 / require(...)`, `x++ / require(...)`) from regexes (including at start of
     input/`${...}` and after `if (...)`/`while (...)`/`for (...)`/`with (...)`), decoding JS
     string escapes, and recursively tokenizing `${...}` template interpolations."""
+    if depth > _MAX_JS_TEMPLATE_DEPTH:
+        raise ValueError(f"JS template literal nesting exceeds {_MAX_JS_TEMPLATE_DEPTH} levels")
     tokens: list[tuple[str, str]] = []
     i = start
     n = len(src)
@@ -82,17 +100,14 @@ def _tokenize_js_inner(
     prev_async_was_expr = False
     prev_tok_kind = "start"
     prev_tok_val = ""
-    regex_prefix_punct = set("([{,;:!=?&|^~+-*%<>") | {"=>"}
-    expr_brace_prefix_punct = set("([,=?:!&|^~+-*%<>")
-    regex_prefix_kw = {
-        "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await",
-        "else", "do",
-    }
-    expr_brace_prefix_kw = {
-        "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await",
-    }
-    stmt_cond_kw = {"if", "while", "for", "with"}
+    regex_prefix_punct = _REGEX_PREFIX_PUNCT
+    expr_brace_prefix_punct = _EXPR_BRACE_PREFIX_PUNCT
+    regex_prefix_kw = _REGEX_PREFIX_KW
+    expr_brace_prefix_kw = _EXPR_BRACE_PREFIX_KW
+    stmt_cond_kw = _STMT_COND_KW
     while i < n:
+        if len(tokens) > _MAX_JS_TOKENS:
+            raise ValueError(f"JS token count exceeds {_MAX_JS_TOKENS} limit")
         ch = src[i]
         if ch in " \t\r\n":
             i += 1
@@ -164,7 +179,7 @@ def _tokenize_js_inner(
                     continue
                 if sc == "$" and i + 1 < n and src[i + 1] == "{":
                     has_interp = True
-                    sub_tokens, i = _tokenize_js_inner(src, i + 2, stop_on_rbrace=True)
+                    sub_tokens, i = _tokenize_js_inner(src, i + 2, stop_on_rbrace=True, depth=depth + 1)
                     tpl_sub_tokens.extend(sub_tokens)
                     if const_ok:
                         ev = _eval_const_str_expr(sub_tokens, 0)
@@ -939,10 +954,14 @@ def _resolve_node_module(
 
 def verify(path: Path) -> dict:
     with zipfile.ZipFile(path) as archive:
-        names = set(archive.namelist())
+        raw_names = archive.namelist()
+        if len(raw_names) > 50_000:
+            raise ValueError(f"VSIX archive member count exceeds 50000 limit ({len(raw_names)})")
+        names = set(raw_names)
         for name in names:
-            parts = Path(name).parts
-            if name.startswith("/") or ".." in parts:
+            norm_name = name.replace("\\", "/")
+            parts = Path(norm_name).parts
+            if norm_name.startswith("/") or re.match(r"^[A-Za-z]:", norm_name) or ".." in parts:
                 raise ValueError(f"Unsafe package path: {name}")
             if any(part in {"node_modules", "test", "tests", ".git", "__pycache__"} for part in parts):
                 raise ValueError(f"Development-only package entry: {name}")
@@ -994,12 +1013,25 @@ def verify(path: Path) -> dict:
             raise ValueError(f"Missing manifest main entrypoint in VSIX: {raw_main}")
         visited_js: set[str] = set()
         js_queue: list[str] = [main_entry]
+        max_single_js_bytes = 16 * 1024 * 1024
+        max_total_js_bytes = 64 * 1024 * 1024
+        total_js_bytes = 0
         while js_queue:
             cur_js = js_queue.pop()
             if cur_js in visited_js:
                 continue
             if cur_js not in names:
                 raise ValueError(f"Missing runtime JS module required by extension: {cur_js}")
+            info = archive.getinfo(cur_js)
+            if info.file_size > max_single_js_bytes:
+                raise ValueError(
+                    f"VSIX JS module exceeds 16 MiB uncompressed limit: {cur_js} ({info.file_size} bytes)"
+                )
+            total_js_bytes += info.file_size
+            if total_js_bytes > max_total_js_bytes:
+                raise ValueError(
+                    f"VSIX total JS runtime size exceeds 64 MiB limit ({total_js_bytes} bytes)"
+                )
             visited_js.add(cur_js)
             src_text = archive.read(cur_js).decode("utf-8", errors="replace")
             cur_dir = Path(cur_js).parent

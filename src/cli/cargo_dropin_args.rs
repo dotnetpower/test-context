@@ -41,7 +41,7 @@ pub(crate) struct CargoDropinParsed {
     /// True when all selected targets were completely handled by `fallback_cargo_runs` so
     /// `run_cargo_test_dropin` skips `test_run` and never runs those tests twice.
     pub(super) skip_test_run: bool,
-    pub(super) unresolved_target_error: Option<String>,
+    pub(crate) unresolved_target_error: Option<String>,
     pub(crate) extra_args: Vec<String>,
 }
 
@@ -237,7 +237,7 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
                 parsed.extra_args.push("--".to_string());
             }
             "--test" => {
-                if i + 1 < norm_args.len() {
+                if i + 1 < norm_args.len() && !norm_args[i + 1].starts_with('-') {
                     selected_tests.push(norm_args[i + 1].clone());
                     i += 2;
                     continue;
@@ -248,7 +248,7 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
                 return parsed;
             }
             "--bin" => {
-                if i + 1 < norm_args.len() {
+                if i + 1 < norm_args.len() && !norm_args[i + 1].starts_with('-') {
                     selected_bins.push(norm_args[i + 1].clone());
                     i += 2;
                     continue;
@@ -259,7 +259,7 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
                 return parsed;
             }
             "-p" | "--package" => {
-                if i + 1 < norm_args.len() {
+                if i + 1 < norm_args.len() && !norm_args[i + 1].starts_with('-') {
                     let pkg = &norm_args[i + 1];
                     unresolved_pkg_specs.push(pkg.clone());
                     i += 2;
@@ -278,7 +278,7 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
                     return parsed;
                 }
                 saw_manifest_path = true;
-                if i + 1 < norm_args.len() {
+                if i + 1 < norm_args.len() && !norm_args[i + 1].starts_with('-') {
                     let mp = &norm_args[i + 1];
                     let mp_path = Path::new(mp);
                     let mp_abs = if mp_path.is_absolute() {
@@ -300,17 +300,15 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
                         ));
                         return parsed;
                     }
-                    let canon_parent = mp_abs
-                        .parent()
-                        .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+                    let canon_manifest = mp_abs.canonicalize().unwrap_or_else(|_| mp_abs.clone());
+                    let canon_parent = canon_manifest.parent().map(Path::to_path_buf);
                     let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
                     if let Some(cp) = canon_parent {
                         if let Ok(rel) = cp.strip_prefix(&canon_root) {
                             let s = rel.to_string_lossy().replace('\\', "/");
                             manifest_base_dir =
                                 Some(if s.is_empty() { ".".to_string() } else { s });
-                            internal_manifest_abs =
-                                Some(mp_abs.canonicalize().unwrap_or(mp_abs));
+                            internal_manifest_abs = Some(canon_manifest);
                             external_manifest_path = None;
                         } else {
                             // External `--manifest-path /other/repo/Cargo.toml`: preserve the
@@ -341,7 +339,7 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
                 selected_workspace = true;
             }
             "--exclude" => {
-                if i + 1 < norm_args.len() {
+                if i + 1 < norm_args.len() && !norm_args[i + 1].starts_with('-') {
                     excluded_pkg_specs.push(norm_args[i + 1].clone());
                     i += 2;
                     continue;
@@ -365,7 +363,7 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
                 return parsed;
             }
             "--example" => {
-                if i + 1 < norm_args.len() {
+                if i + 1 < norm_args.len() && !norm_args[i + 1].starts_with('-') {
                     selected_examples.push(norm_args[i + 1].clone());
                     i += 2;
                     continue;
@@ -376,7 +374,7 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
                 return parsed;
             }
             "--bench" => {
-                if i + 1 < norm_args.len() {
+                if i + 1 < norm_args.len() && !norm_args[i + 1].starts_with('-') {
                     selected_benches.push(norm_args[i + 1].clone());
                     i += 2;
                     continue;
@@ -958,6 +956,13 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
         false
     };
     let rustup_override_under_ws = || -> bool {
+        type CacheEntry = (
+            PathBuf,
+            Option<test_context::ast_graph::FileStamp>,
+            std::sync::Arc<Vec<PathBuf>>,
+        );
+        static CLI_RUSTUP_OVERRIDES: std::sync::OnceLock<std::sync::Mutex<Option<CacheEntry>>> =
+            std::sync::OnceLock::new();
         let rustup_settings = std::env::var_os("RUSTUP_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -970,21 +975,44 @@ pub(crate) fn parse_cargo_test_dropin_args(root: &Path, raw_args: &[String]) -> 
         let Some(settings_path) = rustup_settings else {
             return false;
         };
-        let Ok(txt) = std::fs::read_to_string(settings_path) else {
-            return false;
-        };
+        let stamp = test_context::ast_graph::file_stamp(&settings_path);
+        let cache = CLI_RUSTUP_OVERRIDES.get_or_init(|| std::sync::Mutex::new(None));
+        let overrides = {
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((ref p, s, ref dirs)) = *guard
+                && *p == settings_path
+                && s == stamp
+            {
+                Some(std::sync::Arc::clone(dirs))
+            } else {
+                None
+            }
+        }
+        .unwrap_or_else(|| {
+            let parsed: Vec<PathBuf> = std::fs::read_to_string(&settings_path)
+                .ok()
+                .map(|txt| {
+                    test_context::runner::parse_rustup_override_dirs(&txt)
+                        .into_iter()
+                        .map(|dir_str| {
+                            Path::new(&dir_str)
+                                .canonicalize()
+                                .unwrap_or_else(|_| PathBuf::from(&dir_str))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let arc = std::sync::Arc::new(parsed);
+            *cache.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some((settings_path, stamp, std::sync::Arc::clone(&arc)));
+            arc
+        });
         let active_canon = active_root
             .canonicalize()
             .unwrap_or_else(|_| active_root.clone());
-        for dir_str in test_context::runner::parse_rustup_override_dirs(&txt) {
-            let ov_path = Path::new(&dir_str)
-                .canonicalize()
-                .unwrap_or_else(|_| PathBuf::from(&dir_str));
-            if ov_path.starts_with(&active_canon) && ov_path != active_canon {
-                return true;
-            }
-        }
-        false
+        overrides
+            .iter()
+            .any(|ov_path| ov_path.starts_with(&active_canon) && *ov_path != active_canon)
     };
     let caller_has_local_cfg = has_local_cfg_under_ws(root);
     let any_rustup_override_in_ws = rustup_override_under_ws();

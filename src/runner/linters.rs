@@ -8,10 +8,15 @@ pub(super) fn resolve_module_attributed_dynamic_deps(graph: &DependencyGraph, re
     {
         return;
     }
-    let trans_deps: std::collections::HashSet<String> = graph
-        .transitive_deps_for(&record.test_file)
-        .into_iter()
-        .collect();
+    let trans_deps: std::collections::HashSet<&str> = graph
+        .transitive_dep_ids_for_test
+        .get(&record.test_file)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|&id| graph.file_index_to_path.get(id as usize).map(String::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut resolved = BTreeSet::new();
     for entry in std::mem::take(&mut record.dynamic_dependencies) {
         if let Some(rest) = entry.strip_prefix("__tctx_mod_dep__:") {
@@ -50,21 +55,13 @@ pub(super) fn classify_runtime_deps_stability(
                     .saturating_mul(1000)
                     .saturating_add(st.mtime_nsec / 1_000_000)
             });
-            // Also inspect inode `ctime` so writes with preserved or backdated `mtime`
-            // (e.g. `cp -p` / `utimensat` / archive unpack) are still detected as mid-run edits.
-            #[cfg(unix)]
-            let ctime_ms = {
-                use std::os::unix::fs::MetadataExt;
-                std::fs::metadata(guard.workspace.root.join(dep))
-                    .ok()
-                    .map(|m| {
-                        m.ctime()
-                            .saturating_mul(1000)
-                            .saturating_add(m.ctime_nsec() / 1_000_000)
-                    })
-            };
-            #[cfg(not(unix))]
-            let ctime_ms: Option<i64> = None;
+            // Reuse cached `FileStamp` inode `ctime` directly (no extra disk `stat` under `RootState` lock)
+            // so writes with preserved or backdated `mtime` are still detected as mid-run edits.
+            let ctime_ms = node.stamp.map(|st| {
+                st.ctime_sec
+                    .saturating_mul(1000)
+                    .saturating_add(st.ctime_nsec / 1_000_000)
+            });
             if mtime_ms.is_none_or(|m| m >= run_start_i64)
                 || ctime_ms.is_some_and(|c| c >= run_start_i64)
             {
@@ -226,10 +223,16 @@ pub(super) fn execute_ruff_check_tracked(
         if rs_files.is_empty() {
             return (BTreeMap::new(), BTreeSet::new());
         }
+        if !fix
+            && crate::pressure::adaptive_enabled()
+            && crate::pressure::current_pressure_level() == crate::pressure::PressureLevel::Critical
+        {
+            return (BTreeMap::new(), BTreeSet::new());
+        }
         execute_clippy_check(spec, &rs_files, fix, active_pgids)
     };
 
-    if active_langs > 1 {
+    if active_langs > 1 && crate::pressure::effective_parallel_workers(active_langs) > 1 {
         let ((py_res, py_ok), (fe_res, fe_ok), (rs_res, rs_ok)) = std::thread::scope(|scope| {
             let py_h = scope.spawn(run_py);
             let fe_h = scope.spawn(run_fe);
@@ -314,6 +317,7 @@ pub(super) fn execute_clippy_check(
         }
         let mut command = Command::new(program);
         command.current_dir(&workdir);
+        apply_cargo_exec_env(&mut command, "lint");
         command.args(base_args);
         command.arg("clippy");
         command.arg("--all-targets");
@@ -335,9 +339,22 @@ pub(super) fn execute_clippy_check(
             && !output.cancelled
         {
             let text = String::from_utf8_lossy(&output.stdout);
-            let saw_json_line = text
-                .lines()
-                .any(|l| l.trim().starts_with('{') && serde_json::from_str::<serde_json::Value>(l.trim()).is_ok());
+            let saw_json_line = text.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with('{')
+                    && serde_json::from_str::<serde_json::Value>(t)
+                        .ok()
+                        .and_then(|v| v.get("reason").and_then(serde_json::Value::as_str).map(str::to_string))
+                        .is_some_and(|r| {
+                            matches!(
+                                r.as_str(),
+                                "compiler-message"
+                                    | "compiler-artifact"
+                                    | "build-finished"
+                                    | "build-script-executed"
+                            )
+                        })
+            });
             if output.status.success() || saw_json_line {
                 for (file, diags) in parse_clippy_json_output_for_crate(
                     &output.stdout,
@@ -352,6 +369,52 @@ pub(super) fn execute_clippy_check(
         }
     }
     (by_file, checked)
+}
+
+fn resolve_linter_rel_file(
+    raw_file: &str,
+    root_prefix: &str,
+    known_set: &std::collections::HashSet<&str>,
+    known_rel_files: &[String],
+) -> String {
+    if let Some(stripped) = raw_file.strip_prefix(root_prefix) {
+        return stripped.to_string();
+    }
+    let clean = raw_file.trim_start_matches("./");
+    if known_set.contains(clean) {
+        return clean.to_string();
+    }
+    let mut best: Option<(usize, &str)> = None;
+    let mut ambiguous = false;
+    for k in known_rel_files {
+        let ks = k.as_str();
+        let score = if path_matches_suffix_on_boundary(raw_file, ks) {
+            Some(ks.len())
+        } else if !clean.is_empty() && path_matches_suffix_on_boundary(ks, clean) {
+            Some(clean.len())
+        } else {
+            None
+        };
+        if let Some(score) = score {
+            match best {
+                Some((best_len, _)) if score > best_len => {
+                    best = Some((score, ks));
+                    ambiguous = false;
+                }
+                Some((best_len, best_k)) if score == best_len && best_k != ks => {
+                    ambiguous = true;
+                }
+                None => best = Some((score, ks)),
+                _ => {}
+            }
+        }
+    }
+    if !ambiguous
+        && let Some((_, matched)) = best
+    {
+        return matched.to_string();
+    }
+    clean.to_string()
 }
 
 pub fn parse_clippy_json_output(
@@ -377,6 +440,8 @@ pub(super) fn parse_clippy_json_output_for_crate(
     } else {
         format!("{}/", crate_dir.trim_matches('/'))
     };
+    let known_set: std::collections::HashSet<&str> =
+        known_rel_files.iter().map(String::as_str).collect();
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -424,13 +489,11 @@ pub(super) fn parse_clippy_json_output_for_crate(
             && !workspace_root.join(&rel_file).is_file()
         {
             let cand = format!("{crate_prefix}{rel_file}");
-            if workspace_root.join(&cand).is_file()
-                || known_rel_files.iter().any(|k| k == &cand)
-            {
+            if workspace_root.join(&cand).is_file() || known_set.contains(cand.as_str()) {
                 rel_file = cand;
             }
         }
-        if !known_rel_files.is_empty() && !known_rel_files.iter().any(|k| k == &rel_file) {
+        if !known_set.is_empty() && !known_set.contains(rel_file.as_str()) {
             continue;
         }
         let row = primary_span
@@ -555,6 +618,9 @@ pub fn parse_biome_json_output(
     };
     let root_str = workspace_root.to_string_lossy().replace('\\', "/");
     let root_prefix = format!("{}/", root_str.trim_end_matches('/'));
+    let known_set: std::collections::HashSet<&str> =
+        known_rel_files.iter().map(String::as_str).collect();
+
     for d in diags {
         let raw_file = d
             .get("location")
@@ -563,16 +629,7 @@ pub fn parse_biome_json_output(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .replace('\\', "/");
-        let rel_file = if let Some(stripped) = raw_file.strip_prefix(&root_prefix) {
-            stripped.to_string()
-        } else {
-            let clean = raw_file.trim_start_matches("./");
-            known_rel_files
-                .iter()
-                .find(|k| raw_file.ends_with(k.as_str()) || k.ends_with(clean))
-                .cloned()
-                .unwrap_or_else(|| clean.to_string())
-        };
+        let rel_file = resolve_linter_rel_file(&raw_file, &root_prefix, &known_set, known_rel_files);
         let code = d
             .get("category")
             .and_then(serde_json::Value::as_str)
@@ -686,22 +743,15 @@ pub fn parse_eslint_json_output(
     let root_str = workspace_root.to_string_lossy().replace('\\', "/");
     let root_prefix = format!("{}/", root_str.trim_end_matches('/'));
 
+    let known_set: std::collections::HashSet<&str> =
+        known_rel_files.iter().map(String::as_str).collect();
     for item in items {
         let raw_file = item
             .get("filePath")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .replace('\\', "/");
-        let rel_file = if let Some(stripped) = raw_file.strip_prefix(&root_prefix) {
-            stripped.to_string()
-        } else {
-            let clean = raw_file.trim_start_matches("./");
-            known_rel_files
-                .iter()
-                .find(|k| raw_file.ends_with(k.as_str()) || k.ends_with(clean))
-                .cloned()
-                .unwrap_or_else(|| clean.to_string())
-        };
+        let rel_file = resolve_linter_rel_file(&raw_file, &root_prefix, &known_set, known_rel_files);
         let Some(messages) = item.get("messages").and_then(serde_json::Value::as_array) else {
             continue;
         };
@@ -751,22 +801,15 @@ pub fn parse_ruff_json_output(
     let root_str = workspace_root.to_string_lossy().replace('\\', "/");
     let root_prefix = format!("{}/", root_str.trim_end_matches('/'));
 
+    let known_set: std::collections::HashSet<&str> =
+        known_rel_files.iter().map(String::as_str).collect();
     for item in items {
         let raw_file = item
             .get("filename")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .replace('\\', "/");
-        let rel_file = if let Some(stripped) = raw_file.strip_prefix(&root_prefix) {
-            stripped.to_string()
-        } else {
-            let clean = raw_file.trim_start_matches("./");
-            known_rel_files
-                .iter()
-                .find(|k| raw_file.ends_with(k.as_str()) || k.ends_with(clean))
-                .cloned()
-                .unwrap_or_else(|| clean.to_string())
-        };
+        let rel_file = resolve_linter_rel_file(&raw_file, &root_prefix, &known_set, known_rel_files);
         let code = item
             .get("code")
             .and_then(serde_json::Value::as_str)

@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileStamp {
     pub mtime_sec: i64,
     pub mtime_nsec: i64,
@@ -155,8 +155,12 @@ pub struct DependencyGraph {
     /// Set to `true` when referenced fixture/config discovery hits `max_files` / `max_source_bytes`
     /// so callers fail closed (disable cache reuse) rather than caching against an incomplete graph.
     pub discovery_budget_exceeded: bool,
+    /// Source/config files whose own `data_refs` or custom Cargo build script could not be tracked
+    /// completely (e.g. symlink, excluded/gitignored fixture, escaping `..`, or unreadable target),
+    /// scoping cache fail-closed strictly to tests that depend on those files instead of globally.
+    pub untrackable_data_ref_files: BTreeSet<String>,
     /// Test files whose transitive dependencies contain a dynamic/untrackable construct
-    /// (e.g. computed `import(expr)` or `process.env[k]`), so cache reuse is disabled ONLY for
+    /// (e.g. computed `import(expr)` or untracked data_ref), so cache reuse is disabled ONLY for
     /// those affected tests rather than globally across unrelated workspace tests.
     pub untrackable_tests: BTreeSet<String>,
     /// Set to `true` when initial workspace inventory skipped more oversized eligible files than

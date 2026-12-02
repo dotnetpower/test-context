@@ -45,7 +45,8 @@ pub(super) struct FrontendModuleIndex {
     pub(super) ambiguous_cwd_aliases_by_dir: BTreeMap<String, Vec<String>>,
     pub(super) pkg_exports: BTreeMap<String, Vec<(String, String)>>,
     pub(super) pkg_mains: BTreeMap<String, Vec<String>>,
-    pub(super) reexports: BTreeMap<(String, String), BTreeSet<String>>,
+    pub(super) reexports:
+        std::collections::HashMap<String, std::collections::HashMap<String, BTreeSet<String>>>,
     pub(super) wildcard_reexports: BTreeMap<String, BTreeSet<String>>,
     /// Barrels that execute top-level side effects directly OR re-export a module with top-level
     /// side effects; importers must retain these barrels as direct dependencies.
@@ -94,6 +95,9 @@ impl FrontendModuleIndex {
                 }
             }
             for sym in &node.parsed.defined_symbols {
+                if !sym.starts_with("fe_") {
+                    continue;
+                }
                 if let Some(pkg_name) = sym.strip_prefix("fe_pkg:") {
                     pkg_to_dir.insert(pkg_name.to_string(), dir.clone());
                 } else if sym == "fe_has_paths" {
@@ -198,14 +202,17 @@ impl FrontendModuleIndex {
         // Resolve `extends` edges keyed strictly by exact config FILE path so sibling
         // `tsconfig.build.json` never merges into `tsconfig.json`!
         let mut extends_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut extends_seen: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
         for (cfg_path, ext_rel) in raw_extends {
             if let Some(target_cfg) =
                 resolve_tsconfig_extends_target(&cfg_path, &ext_rel, files, &pkg_to_dir)
+                && extends_seen
+                    .entry(cfg_path.clone())
+                    .or_default()
+                    .insert(target_cfg.clone())
             {
-                let list = extends_map.entry(cfg_path).or_default();
-                if !list.contains(&target_cfg) {
-                    list.push(target_cfg);
-                }
+                extends_map.entry(cfg_path).or_default().push(target_cfg);
             }
         }
 
@@ -213,26 +220,39 @@ impl FrontendModuleIndex {
         let mut aliases_by_dir: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
         let mut resolved_vite_aliases_by_dir: BTreeMap<String, Vec<(String, String, String)>> =
             BTreeMap::new();
+        let mut chain_cache: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        const MAX_EXTENDS_CHAIN_LEN: usize = 64;
 
         for (dir, gov_cfg_path) in &governing_ts_cfg_by_dir {
             // Walk exact config-file `extends` chain (child first, then bases in TS 5.0+ DFS
-            // order where later entries in `"extends": [A, B]` take precedence) with cycle guard.
-            let mut chain: Vec<String> = Vec::new();
-            let mut stack: Vec<String> = vec![gov_cfg_path.clone()];
-            let mut visited: BTreeSet<String> = BTreeSet::new();
-            while let Some(curr) = stack.pop() {
-                if !visited.insert(curr.clone()) {
-                    continue;
-                }
-                chain.push(curr.clone());
-                if let Some(bases) = extends_map.get(&curr) {
-                    for b in bases {
-                        if !visited.contains(b) {
-                            stack.push(b.clone());
+            // order where later entries in `"extends": [A, B]` take precedence) with cycle & depth guard.
+            let chain = chain_cache
+                .entry(gov_cfg_path.clone())
+                .or_insert_with(|| {
+                    let mut chain: Vec<String> = Vec::new();
+                    let mut stack: Vec<String> = vec![gov_cfg_path.clone()];
+                    let mut visited: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    while let Some(curr) = stack.pop() {
+                        if chain.len() >= MAX_EXTENDS_CHAIN_LEN {
+                            break;
                         }
+                        if !visited.insert(curr.clone()) {
+                            continue;
+                        }
+                        if let Some(bases) = extends_map.get(&curr) {
+                            for b in bases {
+                                if !visited.contains(b) && stack.len() < MAX_EXTENDS_CHAIN_LEN * 2 {
+                                    stack.push(b.clone());
+                                }
+                            }
+                        }
+                        chain.push(curr);
                     }
-                }
-            }
+                    chain
+                })
+                .clone();
 
             // Effective `baseUrl` for `gov_cfg_path`: nearest config in `chain` that declares
             // `baseUrl` (so a child's `baseUrl` overrides its base's `baseUrl`), plus all
@@ -343,7 +363,7 @@ impl FrontendModuleIndex {
             ambiguous_cwd_aliases_by_dir,
             pkg_exports,
             pkg_mains,
-            reexports: BTreeMap::new(),
+            reexports: std::collections::HashMap::new(),
             wildcard_reexports: BTreeMap::new(),
             side_effectful_barrels: BTreeSet::new(),
         };
@@ -353,53 +373,69 @@ impl FrontendModuleIndex {
             .iter()
             .filter(|(path, _)| is_frontend_barrel_file(path))
             .collect();
-        for _ in 0..2 {
-            let mut next_reexports = index.reexports.clone();
-            let mut next_wildcards = index.wildcard_reexports.clone();
-            for &(path, node) in &barrel_files {
-                for sym_def in &node.parsed.defined_symbols {
-                    if let Some(rest) = sym_def.strip_prefix("reexport:")
-                        && let Some((exported_sym, target_part)) = rest.split_once("->")
-                        && let Some((module_spec, orig_sym)) = target_part.rsplit_once(':')
-                    {
-                        let targets = index.resolve_raw_specifier(path, module_spec, files);
-                        for t in targets {
-                            if is_frontend_barrel_file(&t)
-                                && let Some(forwarded) =
-                                    index.reexports.get(&(t.clone(), orig_sym.to_string()))
-                            {
-                                next_reexports
-                                    .entry((path.clone(), exported_sym.to_string()))
-                                    .or_default()
-                                    .extend(forwarded.iter().cloned());
-                            } else {
-                                next_reexports
-                                    .entry((path.clone(), exported_sym.to_string()))
-                                    .or_default()
-                                    .insert(t);
+        if !barrel_files.is_empty() {
+            for pass in 0..2 {
+                let mut next_reexports = if pass == 0 {
+                    std::collections::HashMap::with_capacity(barrel_files.len())
+                } else {
+                    index.reexports.clone()
+                };
+                let mut next_wildcards = if pass == 0 {
+                    BTreeMap::new()
+                } else {
+                    index.wildcard_reexports.clone()
+                };
+                for &(path, node) in &barrel_files {
+                    for sym_def in &node.parsed.defined_symbols {
+                        if let Some(rest) = sym_def.strip_prefix("reexport:")
+                            && let Some((exported_sym, target_part)) = rest.split_once("->")
+                            && let Some((module_spec, orig_sym)) = target_part.rsplit_once(':')
+                        {
+                            let targets = index.resolve_raw_specifier(path, module_spec, files);
+                            for t in targets {
+                                if is_frontend_barrel_file(&t)
+                                    && let Some(forwarded) = index
+                                        .reexports
+                                        .get(t.as_str())
+                                        .and_then(|m| m.get(orig_sym))
+                                {
+                                    next_reexports
+                                        .entry(path.clone())
+                                        .or_default()
+                                        .entry(exported_sym.to_string())
+                                        .or_default()
+                                        .extend(forwarded.iter().cloned());
+                                } else {
+                                    next_reexports
+                                        .entry(path.clone())
+                                        .or_default()
+                                        .entry(exported_sym.to_string())
+                                        .or_default()
+                                        .insert(t);
+                                }
+                            }
+                        }
+                    }
+                    for spec in &node.parsed.imports {
+                        if spec.symbols.iter().any(|s| s == "*") {
+                            let targets = index.resolve_raw_specifier(path, &spec.module, files);
+                            for t in targets {
+                                if is_frontend_barrel_file(&t)
+                                    && let Some(forwarded) = index.wildcard_reexports.get(&t)
+                                {
+                                    next_wildcards
+                                        .entry(path.clone())
+                                        .or_default()
+                                        .extend(forwarded.iter().cloned());
+                                }
+                                next_wildcards.entry(path.clone()).or_default().insert(t);
                             }
                         }
                     }
                 }
-                for spec in &node.parsed.imports {
-                    if spec.symbols.iter().any(|s| s == "*") {
-                        let targets = index.resolve_raw_specifier(path, &spec.module, files);
-                        for t in targets {
-                            if is_frontend_barrel_file(&t)
-                                && let Some(forwarded) = index.wildcard_reexports.get(&t)
-                            {
-                                next_wildcards
-                                    .entry(path.clone())
-                                    .or_default()
-                                    .extend(forwarded.iter().cloned());
-                            }
-                            next_wildcards.entry(path.clone()).or_default().insert(t);
-                        }
-                    }
-                }
+                index.reexports = next_reexports;
+                index.wildcard_reexports = next_wildcards;
             }
-            index.reexports = next_reexports;
-            index.wildcard_reexports = next_wildcards;
         }
 
         // Propagate top-level module evaluation side effects across ALL static frontend and

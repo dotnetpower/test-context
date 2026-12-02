@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  formatReadableValue,
   formatToolResult,
   formatTraceLog,
   shouldReportTrace,
@@ -12,8 +13,10 @@ import {
   buildGraphArguments,
   buildInvalidateArguments,
   buildRunArguments,
+  extractRawRootInput,
   normalizeTargetForRoot,
   resolveRegisteredRoot,
+  RootResolutionError,
 } from '../src/rootResolver.js';
 import { classifyOutcome, UsageSummary } from '../src/usage.js';
 
@@ -388,4 +391,413 @@ void test('UsageSummary ingests daemon status and renders rich Markdown hover to
   // Untrusted watcher error strings must be markdown-escaped so they cannot inject command links
   assert.ok(!md.includes('[link](command:evil)'));
   assert.match(md, /bad \\\[link\\\]\(command:evil\) \\\| pipe/);
+  // Round 4: markdownTooltip() revision cache returns identical output until state mutates.
+  const revBefore = usage.dataRevision;
+  assert.equal(usage.markdownTooltip(), md);
+  assert.equal(usage.dataRevision, revBefore);
+  usage.clearDaemonStatus();
+  assert.ok(usage.dataRevision > revBefore);
+  assert.notEqual(usage.markdownTooltip(), md);
+
+  // Round 5: formatReadableValue bounds >64 object keys and >512-char scalars safely.
+  const hugeObj: Record<string, string> = {};
+  for (let idx = 0; idx < 80; idx += 1) {
+    hugeObj[`k${idx}`] = idx === 0 ? 'A'.repeat(1000) : 'v';
+  }
+  const readable = formatReadableValue(hugeObj);
+  assert.match(readable, /\.\.\. \(\+16 more keys\)/);
+  assert.ok(!readable.includes('A'.repeat(600)));
+
+  // Round 6: UsageSummary text() and tooltip() cache cleanly by revision and invalidate on record().
+  const textBefore = usage.text();
+  const tipBefore = usage.tooltip();
+  assert.equal(usage.text(), textBefore);
+  assert.equal(usage.tooltip(), tipBefore);
+  usage.record({ operation: 'test_run', root: '/repo/demo', durationMs: 12, savedMs: 500 });
+  assert.notEqual(usage.tooltip(), tipBefore);
+
+  // Round 7: formatTraceLog guards non-finite timing numbers safely.
+  const traceLine = formatTraceLog({
+    trace_id: 'r7-1',
+    operation: 'test_run',
+    root: '/repo/demo',
+    queue_ms: Number.NaN,
+    prepare_ms: Number.POSITIVE_INFINITY,
+    ipc_ms: -5,
+    serialize_ms: 1.5,
+    total_ms: 2.25,
+    started_unix_ms: 0,
+    completed_unix_ms: 2,
+    success: true,
+    available: true,
+  });
+  assert.match(traceLine, /queue=0\.000ms prepare=0\.000ms ipc=0\.000ms serialize=1\.500ms/);
+
+  // Round 8: NUL and embedded newline root inputs throw RootResolutionError instead of falling back.
+  assert.throws(() => extractRawRootInput({ root: '/repo/a\0evil' }), RootResolutionError);
+  assert.throws(
+    () =>
+      resolveRegisteredRoot(
+        [{ root: '/repo', scopes: ['.'], globs: [], excludes: [], pytest_cmd: [] }],
+        '/repo/sub\nfoo',
+        [],
+      ),
+    RootResolutionError,
+  );
+});
+
+void test('UsageSummary surfaces paused background, cacheability alerts, mostRecentRoot, and workspace fallbacks', () => {
+  const usage = new UsageSummary();
+  const snap = usage.ingestDaemonStatus(
+    {
+      daemon: {
+        ok: true,
+        version: '0.1.5',
+        pid: 410,
+        uptime_secs: 600,
+        registered_roots: 10,
+        loaded_roots: ['/work/a', '/work/b'],
+        most_recent_root: '/work/b',
+        metrics: {
+          total_requests: 5,
+          error_requests: 0,
+          test_runs: 0,
+          total_saved_ms: 0,
+          total_cached_files: 0,
+          total_executed_files: 0,
+        },
+      },
+      workspace: {
+        root: '/work/b',
+        indexed_total_files: 120,
+        indexed_python_files: 100,
+        total_test_files: 40,
+        total_python_test_files: 40,
+        cached_passed_files: 0,
+        cached_failed_files: 0,
+        uncached_or_stale_files: 40,
+        ruff_cached_files: 0,
+        ruff_diagnostics_count: 0,
+        background_running: false,
+        background_paused: true,
+        background_pause_reason: 'TCTX_PAUSE_BACKGROUND',
+        background_pending_queue: 0,
+        background_in_flight: 0,
+        background_batches: 0,
+        total_background_runs: 0,
+        total_cache_hits: 3,
+        total_delta_runs: 7,
+        total_saved_ms: 12_500,
+        watched_directories: 12,
+        watcher_overflow_pending: false,
+        cacheable_test_files: 0,
+        untrackable_test_files: 40,
+        graph_incomplete: false,
+        py_env_uncacheable: true,
+        fe_env_uncacheable: false,
+        cache_storage: {
+          estimated_memory_bytes: 0,
+          history_records: 0,
+          latest_records: 2,
+          wal_bytes: 2048,
+        },
+        zygote: { ready: false, runs: 0, circuit_open: false },
+      },
+    },
+    'WSL bridge',
+    Date.UTC(2026, 10, 26, 7, 35, 0),
+  );
+  assert.ok(snap);
+  assert.equal(snap.mostRecentRoot, '/work/b');
+  const md = usage.markdownTooltip();
+  assert.match(md, /13s.*\(7 runs\)/);
+  assert.match(md, /Background: ⏸️ Paused \(`TCTX_PAUSE_BACKGROUND`\)/);
+  assert.match(md, /`2\.0 KiB` cache \(`2` entries\)/);
+  assert.match(md, /python env uncacheable/);
+  assert.match(md, /0 cacheable tests/);
+});
+
+void test('formatToolResult, buildRunArguments, and UsageSummary avoid Python/ruff labels for non-Python work', () => {
+  const rustRun = formatToolResult('test_run', {
+    status: 'passed',
+    mode: 'full_run',
+    total_test_files: 1,
+    cached_files_count: 0,
+    executed_files_count: 1,
+    passed: 2,
+    failed: 0,
+    skipped: 0,
+    duration_ms: 120,
+    saved_ms: 0,
+    failed_nodeids: [],
+    ruff_diagnostics: [
+      {
+        file: 'src/lib.rs',
+        row: 12,
+        column: 5,
+        code: 'clippy::needless_return',
+        message: 'unneeded `return` statement',
+        fixable: true,
+      },
+    ],
+    stdout_summary: '=== PASSED (2 passed, 0 failed) in 0.120s ===',
+  });
+  assert.match(rustRun, /clippy_errors=1/);
+  assert.match(rustRun, /clippy src\/lib\.rs:12:5 clippy::needless_return \[fixable\]/);
+  assert.doesNotMatch(rustRun, /ruff_errors=/);
+
+  const feAffected = formatToolResult('test_affected', {
+    total_affected_test_files: 1,
+    affected_tests: [
+      {
+        test_file: 'web/App.test.tsx',
+        cache_state: 'uncached',
+        reason_chain: ['web/App.tsx', 'web/App.test.tsx'],
+      },
+    ],
+    ruff_diagnostics: [
+      {
+        file: 'web/App.tsx',
+        row: 3,
+        column: 7,
+        code: 'no-unused-vars',
+        message: "'unused' is assigned a value but never used",
+        fixable: false,
+      },
+    ],
+  });
+  assert.match(feAffected, /eslint_errors=1/);
+  assert.match(feAffected, /eslint web\/App\.tsx:3:7 no-unused-vars/);
+  assert.doesNotMatch(feAffected, /ruff_errors=/);
+
+  const runArgs = buildRunArguments({ targets: ['src/lib.rs'], language: 'Rust' }, '/repo');
+  assert.equal(runArgs.language_filter, 'rust');
+
+  const rustStatus = formatToolResult('test_status', {
+    daemon: {
+      ok: true,
+      version: '0.1.5',
+      pid: 99,
+      uptime_secs: 10,
+      registered_roots: 1,
+      loaded_roots: ['/rust-repo'],
+    },
+    capabilities: {},
+    workspace: {
+      root: '/rust-repo',
+      indexed_python_files: 0,
+      indexed_rust_files: 40,
+      total_test_files: 12,
+      total_python_test_files: 0,
+      total_rust_test_files: 12,
+      cached_passed_files: 12,
+      uncached_or_stale_files: 0,
+      background_pending_queue: 0,
+      background_in_flight: 0,
+      zygote: { ready: false, pid: null, rss_bytes: null, runs: 0, active_pgid: 0 },
+    },
+  });
+  assert.doesNotMatch(rustStatus, /^zygote /mu);
+
+  const rustUsage = new UsageSummary();
+  rustUsage.ingestDaemonStatus(
+    {
+      daemon: {
+        ok: true,
+        version: '0.1.5',
+        pid: 99,
+        uptime_secs: 10,
+        registered_roots: 1,
+        loaded_roots: ['/rust-repo'],
+        metrics: {
+          total_requests: 2,
+          error_requests: 0,
+          test_runs: 1,
+          total_saved_ms: 0,
+          total_cached_files: 0,
+          total_executed_files: 1,
+        },
+      },
+      workspace: {
+        root: '/rust-repo',
+        indexed_total_files: 40,
+        indexed_python_files: 0,
+        indexed_rust_files: 40,
+        indexed_frontend_files: 0,
+        total_test_files: 12,
+        total_python_test_files: 0,
+        total_rust_test_files: 12,
+        total_frontend_test_files: 0,
+        cached_passed_files: 12,
+        cached_failed_files: 0,
+        uncached_or_stale_files: 0,
+        ruff_cached_files: 12,
+        ruff_diagnostics_count: 0,
+        background_running: false,
+        background_paused: false,
+        background_pending_queue: 0,
+        background_in_flight: 0,
+        background_batches: 0,
+        total_background_runs: 0,
+        total_cache_hits: 0,
+        total_delta_runs: 1,
+        total_saved_ms: 0,
+        watched_directories: 5,
+        watcher_overflow_pending: false,
+        cache_storage: { estimated_memory_bytes: 1024, history_records: 1, wal_bytes: 512 },
+        zygote: { ready: false, runs: 0, circuit_open: false },
+      },
+    },
+    'Unix socket',
+    Date.UTC(2026, 10, 26, 8, 0, 0),
+  );
+  assert.doesNotMatch(rustUsage.markdownTooltip(), /Pytest Zygote/);
+});
+
+void test('subdir root rebases relative targets and supports repo-name/subdir roots', () => {
+  const workspaces = [
+    { root: '/home/user/dev/agent-san', scopes: ['.'], globs: [], excludes: [] },
+    { root: '/home/user/dev/my-avatar', scopes: ['.'], globs: [], excludes: [] },
+  ];
+
+  assert.equal(
+    resolveRegisteredRoot(workspaces, 'agent-san/lib_rs/bori_dev_discuss', []),
+    '/home/user/dev/agent-san',
+  );
+
+  const rebasedRun = buildRunArguments(
+    {
+      root: '/home/user/dev/agent-san/lib_rs/bori_dev_discuss',
+      targets: [
+        'src/owner_direct_discussion_answerer.rs',
+        'lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs',
+        '../bori_cog_kernels/src/lib.rs',
+        '.',
+      ],
+      k: 'numbered_questions',
+    },
+    '/home/user/dev/agent-san',
+  );
+  assert.deepEqual(rebasedRun.targets, [
+    'lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs',
+    'lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs',
+    'lib_rs/bori_cog_kernels/src/lib.rs',
+    'lib_rs/bori_dev_discuss',
+  ]);
+
+  const emptySubdirRun = buildRunArguments(
+    {
+      root: '/home/user/dev/agent-san/lib_rs/bori_dev_discuss',
+    },
+    '/home/user/dev/agent-san',
+  );
+  assert.deepEqual(emptySubdirRun.targets, ['lib_rs/bori_dev_discuss']);
+
+  const rebasedNameSubdir = buildRunArguments(
+    {
+      root: 'agent-san/lib_rs/bori_dev_discuss',
+      targets: ['src/owner_direct_discussion_answerer.rs'],
+    },
+    '/home/user/dev/agent-san',
+  );
+  assert.deepEqual(rebasedNameSubdir.targets, [
+    'lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs',
+  ]);
+
+  const rebasedGraph = buildGraphArguments(
+    {
+      root: '/home/user/dev/my-avatar/desktop',
+      file: 'src/App.session.test.tsx',
+    },
+    '/home/user/dev/my-avatar',
+  );
+  assert.deepEqual(rebasedGraph, {
+    file: 'desktop/src/App.session.test.tsx',
+  });
+
+  const affectedWithSubdirNoFiles = buildAffectedArguments(
+    {
+      root: '/home/user/dev/my-avatar/desktop',
+    },
+    '/home/user/dev/my-avatar',
+  );
+  assert.deepEqual(affectedWithSubdirNoFiles, {
+    files: [],
+    git_diff: true,
+  });
+
+  const affectedWithSubdirAndFiles = buildAffectedArguments(
+    {
+      root: '/home/user/dev/my-avatar/desktop',
+      files: ['src/App.session.test.tsx'],
+    },
+    '/home/user/dev/my-avatar',
+  );
+  assert.deepEqual(affectedWithSubdirAndFiles, {
+    files: ['desktop/src/App.session.test.tsx'],
+    git_diff: true,
+  });
+
+  const adaptiveUsage = new UsageSummary();
+  adaptiveUsage.ingestDaemonStatus(
+    {
+      daemon: {
+        ok: true,
+        version: '0.1.5',
+        pid: 42,
+        uptime_secs: 60,
+        registered_roots: 2,
+        loaded_roots: ['/home/user/dev/repo'],
+        pressure: {
+          level: 'elevated',
+          load_ratio_percent: 58.2,
+          fg_cargo_jobs: 8,
+          watcher_debounce_ms: 1500,
+        },
+        metrics: {
+          total_requests: 5,
+          error_requests: 0,
+          test_runs: 2,
+          total_saved_ms: 0,
+          total_cached_files: 0,
+          total_executed_files: 2,
+        },
+      },
+      workspace: {
+        root: '/home/user/dev/repo',
+        indexed_total_files: 100,
+        indexed_python_files: 0,
+        indexed_rust_files: 100,
+        indexed_frontend_files: 0,
+        total_test_files: 10,
+        total_python_test_files: 0,
+        total_rust_test_files: 10,
+        total_frontend_test_files: 0,
+        cached_passed_files: 10,
+        cached_failed_files: 0,
+        uncached_or_stale_files: 0,
+        ruff_cached_files: 10,
+        ruff_diagnostics_count: 0,
+        background_running: false,
+        background_paused: false,
+        background_pending_queue: 0,
+        background_in_flight: 0,
+        background_batches: 0,
+        total_background_runs: 0,
+        total_cache_hits: 0,
+        total_delta_runs: 2,
+        total_saved_ms: 0,
+        watched_directories: 5,
+        watcher_overflow_pending: false,
+        cache_storage: { estimated_memory_bytes: 1024, history_records: 2, wal_bytes: 512 },
+        zygote: { ready: false, runs: 0, circuit_open: false },
+      },
+    },
+    'Unix socket',
+    Date.UTC(2026, 10, 30, 3, 0, 0),
+  );
+  const tip = adaptiveUsage.markdownTooltip();
+  assert.match(tip, /Pressure: `elevated`/);
+  assert.match(tip, /CARGO_BUILD_JOBS=8/);
+  assert.match(tip, /debounce `1500ms`/);
 });

@@ -1,3 +1,4 @@
+//! Layer: L6 | Domain: auto_healed
 use serde::{Deserialize, Serialize};
 
 pub const WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
@@ -46,6 +47,12 @@ impl Default for MemoryPolicy {
 
 impl MemoryPolicy {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_total_path_bytes > 512 * 1024 * 1024 || self.max_cached_results > 1_000_000 || self.max_node_results_per_file > 200_000 || self.background_batch_size > 256 {
+            return Err("secondary memory or batch policy limit exceeds practical safety ceiling");
+        }
+        if self.max_files > 2_000_000 || self.max_source_bytes > 4 * 1024 * 1024 * 1024 || self.max_file_bytes > 128 * 1024 * 1024 || self.max_cache_bytes > 2 * 1024 * 1024 * 1024 || self.max_watch_dirs > 500_000 || self.pytest_timeout_secs > 86_400 {
+            return Err("memory or runner policy limit exceeds practical safety ceiling");
+        }
         if self.max_files == 0
             || self.max_source_bytes == 0
             || self.max_file_bytes == 0
@@ -67,5 +74,18 @@ impl MemoryPolicy {
             return Err("background_max_load_ratio_percent cannot exceed 200");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bori_nl_oracle_mod_fe484df3 {
+    #[allow(unused_imports)]
+    use super::*;
+
+    #[test]
+    fn bori_nl_oracle_case_fe484df3() {
+        assert!((crate::policy::MemoryPolicy { background_batch_size: 1000, ..Default::default() }.validate()).is_err());
+        assert!((crate::policy::MemoryPolicy { max_total_path_bytes: usize::MAX, ..Default::default() }.validate()).is_err());
+        assert!((crate::policy::MemoryPolicy::default().validate()).is_ok());
     }
 }

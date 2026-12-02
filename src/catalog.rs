@@ -66,10 +66,30 @@ impl Spec {
     }
 }
 
+/// Verifies `path` is a regular file with executable permission bits set on Unix.
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub fn detect_frontend_test_cmd(root: &Path, managed_parent: Option<&Path>) -> Vec<String> {
+    const MAX_CONTAINER_ENTRIES: usize = 256;
     if let Some(env_bin) = std::env::var_os("TCTX_FRONTEND_TEST_BIN") {
         let p = PathBuf::from(env_bin);
-        if p.is_file() {
+        if is_executable_file(&p) {
             let name = p
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -92,9 +112,11 @@ pub fn detect_frontend_test_cmd(root: &Path, managed_parent: Option<&Path>) -> V
     for container in ["packages", "apps", "services"] {
         let dir = root.join(container);
         if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
+            for entry in entries.flatten().take(MAX_CONTAINER_ENTRIES) {
                 let sub = entry.path();
-                if sub.is_dir() {
+                if sub.is_dir()
+                    && (sub.join("package.json").is_file() || sub.join("node_modules").is_dir())
+                {
                     search_roots.push(sub);
                 }
             }
@@ -105,11 +127,11 @@ pub fn detect_frontend_test_cmd(root: &Path, managed_parent: Option<&Path>) -> V
     }
     for sr in &search_roots {
         let vitest = sr.join("node_modules/.bin/vitest");
-        if vitest.is_file() {
+        if is_executable_file(&vitest) {
             return vec![vitest.to_string_lossy().into_owned(), "run".to_string()];
         }
         let jest = sr.join("node_modules/.bin/jest");
-        if jest.is_file() {
+        if is_executable_file(&jest) {
             return vec![jest.to_string_lossy().into_owned()];
         }
     }
@@ -148,14 +170,14 @@ pub fn detect_node_bin() -> String {
 fn detect_node_bin_uncached() -> String {
     if let Some(env_bin) = std::env::var_os("TCTX_NODE_BIN") {
         let p = PathBuf::from(env_bin);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return p.to_string_lossy().into_owned();
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join("node");
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return cand.to_string_lossy().into_owned();
             }
         }
@@ -596,23 +618,54 @@ pub fn detect_nextest_cmd(root: &Path) -> Option<Vec<String>> {
 }
 
 pub fn detect_cargo_cmd(_root: &Path) -> Vec<String> {
+    type CargoCacheKey = (
+        Option<std::ffi::OsString>,
+        Option<std::ffi::OsString>,
+        Option<std::ffi::OsString>,
+    );
+    type CargoCacheEntry = (CargoCacheKey, std::time::Instant, Vec<String>);
+    static CARGO_CMD_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CargoCacheEntry>>> =
+        std::sync::OnceLock::new();
+    let cache_key = (
+        std::env::var_os("TCTX_CARGO_BIN"),
+        std::env::var_os("PATH"),
+        std::env::var_os("HOME"),
+    );
+    let cache = CARGO_CMD_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some((ref cached_key, captured, ref cached_val)) =
+        *cache.lock().unwrap_or_else(|p| p.into_inner())
+        && *cached_key == cache_key
+        && captured.elapsed() < std::time::Duration::from_secs(30)
+        && cached_val
+            .first()
+            .is_some_and(|bin| bin == "cargo" || is_executable_file(Path::new(bin)))
+    {
+        return cached_val.clone();
+    }
+    let resolved = detect_cargo_cmd_uncached();
+    *cache.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some((cache_key, std::time::Instant::now(), resolved.clone()));
+    resolved
+}
+
+fn detect_cargo_cmd_uncached() -> Vec<String> {
     if let Some(env_bin) = std::env::var_os("TCTX_CARGO_BIN") {
         let p = PathBuf::from(env_bin);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return vec![p.to_string_lossy().into_owned()];
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join("cargo");
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return vec![cand.to_string_lossy().into_owned()];
             }
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
         let cand = PathBuf::from(home).join(".cargo/bin/cargo");
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return vec![cand.to_string_lossy().into_owned()];
         }
     }
@@ -620,12 +673,13 @@ pub fn detect_cargo_cmd(_root: &Path) -> Vec<String> {
 }
 
 pub fn detect_ruff_cmd(root: &Path, managed_parent: Option<&Path>) -> Option<Vec<String>> {
+    const MAX_CONTAINER_ENTRIES: usize = 256;
     if let Some(env_bin) = std::env::var_os("TCTX_RUFF_BIN") {
         if env_bin == "none" || env_bin == "0" {
             return None;
         }
         let p = PathBuf::from(env_bin);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(vec![p.to_string_lossy().into_owned()]);
         }
     }
@@ -637,7 +691,7 @@ pub fn detect_ruff_cmd(root: &Path, managed_parent: Option<&Path>) -> Option<Vec
     for container in ["src", "services", "packages", "apps"] {
         let dir = root.join(container);
         if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
+            for entry in entries.flatten().take(MAX_CONTAINER_ENTRIES) {
                 let sub = entry.path();
                 if sub.is_dir() {
                     candidates.push(sub.join(".venv/bin/ruff"));
@@ -654,14 +708,14 @@ pub fn detect_ruff_cmd(root: &Path, managed_parent: Option<&Path>) -> Option<Vec
         candidates.push(PathBuf::from(home).join(".local/bin/ruff"));
     }
     for candidate in candidates {
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(vec![candidate.to_string_lossy().into_owned()]);
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join("ruff");
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(vec![cand.to_string_lossy().into_owned()]);
             }
         }
@@ -670,9 +724,10 @@ pub fn detect_ruff_cmd(root: &Path, managed_parent: Option<&Path>) -> Option<Vec
 }
 
 pub fn detect_pytest_cmd(root: &Path, managed_parent: Option<&Path>) -> Vec<String> {
+    const MAX_CONTAINER_ENTRIES: usize = 256;
     if let Some(env_bin) = std::env::var_os("TCTX_PYTEST_BIN") {
         let p = PathBuf::from(env_bin);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return vec![p.to_string_lossy().into_owned()];
         }
     }
@@ -684,7 +739,7 @@ pub fn detect_pytest_cmd(root: &Path, managed_parent: Option<&Path>) -> Vec<Stri
     for container in ["src", "services", "packages", "apps"] {
         let dir = root.join(container);
         if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
+            for entry in entries.flatten().take(MAX_CONTAINER_ENTRIES) {
                 let sub = entry.path();
                 if sub.is_dir() {
                     candidates.push(sub.join(".venv/bin/pytest"));
@@ -709,7 +764,7 @@ pub fn detect_pytest_cmd(root: &Path, managed_parent: Option<&Path>) -> Vec<Stri
         }
     }
     for candidate in candidates {
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return vec![candidate.to_string_lossy().into_owned()];
         }
     }
@@ -775,13 +830,24 @@ pub fn socket_path() -> Result<PathBuf> {
 }
 
 pub fn load_arc() -> Result<std::sync::Arc<Vec<Spec>>> {
-    type RegistryCacheEntry = (PathBuf, (u64, i64, i64), std::sync::Arc<Vec<Spec>>);
+    type RegistryCacheEntry = (
+        PathBuf,
+        (u64, i64, i64, u64, i64, i64),
+        std::sync::Arc<Vec<Spec>>,
+    );
     static REGISTRY_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<RegistryCacheEntry>>> =
         std::sync::OnceLock::new();
     let path = state_dir()?.join("workspaces.json");
-    let stamp = std::fs::metadata(&path)
-        .ok()
-        .map(|m| (m.len(), m.mtime(), m.mtime_nsec()));
+    let stamp = std::fs::metadata(&path).ok().map(|m| {
+        (
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ino(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    });
     let cache_mutex = REGISTRY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Some(current_stamp) = stamp
         && let Some((cached_path, cached_stamp, cached_specs)) = cache_mutex
@@ -864,6 +930,9 @@ where
         tmp.write_all(&bytes)?;
         tmp.sync_all()?;
         std::fs::rename(&tmp_path, dir.join("workspaces.json"))?;
+        if let Ok(dir_fd) = std::fs::File::open(&dir) {
+            let _ = dir_fd.sync_all();
+        }
         Ok(())
     })();
     if let Err(err) = write_res {

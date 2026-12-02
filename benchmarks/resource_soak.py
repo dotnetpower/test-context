@@ -16,6 +16,10 @@ from benchmark import (
 )
 
 
+def process_fd_count(pid: int) -> int:
+    return len(list(Path(f"/proc/{pid}/fd").iterdir()))
+
+
 def process_metrics(pid: int) -> tuple[int, int, int]:
     status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
     values: dict[str, int] = {}
@@ -23,7 +27,7 @@ def process_metrics(pid: int) -> tuple[int, int, int]:
         key, separator, value = line.partition(":")
         if separator and key in {"VmRSS", "Threads"}:
             values[key] = int(value.strip().split()[0])
-    fd_count = len(list(Path(f"/proc/{pid}/fd").iterdir()))
+    fd_count = process_fd_count(pid)
     return values["VmRSS"], fd_count, values["Threads"]
 
 
@@ -112,7 +116,7 @@ def main() -> int:
                 if result["mode"] != "instant_cache_hit" or result["status"] != "passed":
                     raise RuntimeError(f"cache hit regression: {result}")
 
-            cancellation_fd_baseline = process_metrics(pid)[1]
+            cancellation_fd_baseline = process_fd_count(pid)
             for index in range(args.cancel_iterations):
                 outcome: list[BaseException | dict] = []
 
@@ -154,7 +158,7 @@ def main() -> int:
                     raise RuntimeError(
                         f"unexpected cancellation outcome at iteration {index}: {outcome}"
                     )
-            cancellation_fd_after = process_metrics(pid)[1]
+            cancellation_fd_after = process_fd_count(pid)
             if cancellation_fd_after > cancellation_fd_baseline + 4:
                 raise RuntimeError(
                     "Zygote cancellation leaked daemon FDs: "

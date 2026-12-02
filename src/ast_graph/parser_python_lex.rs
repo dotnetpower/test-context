@@ -41,11 +41,26 @@ pub(super) fn push_py_newline(tokens: &mut Vec<PyToken<'_>>) {
     }
 }
 
-pub(super) fn tokenize_python(source: &str) -> Vec<PyToken<'_>> {
-    tokenize_python_with_indents(source).0
+const MAX_PY_LEX_DEPTH: usize = 32;
+const MAX_PY_DECODED_LIT_BYTES: usize = 64 * 1024;
+
+pub(super) fn tokenize_python_with_indents_checked(
+    source: &str,
+) -> (Vec<PyToken<'_>>, Vec<usize>, bool) {
+    let mut depth_exceeded = false;
+    let (tokens, indents) = tokenize_python_with_indents_depth(source, 0, &mut depth_exceeded);
+    (tokens, indents, depth_exceeded)
 }
 
-pub(super) fn tokenize_python_with_indents(source: &str) -> (Vec<PyToken<'_>>, Vec<usize>) {
+fn tokenize_python_with_indents_depth<'a>(
+    source: &'a str,
+    depth: usize,
+    depth_exceeded: &mut bool,
+) -> (Vec<PyToken<'a>>, Vec<usize>) {
+    if depth > MAX_PY_LEX_DEPTH {
+        *depth_exceeded = true;
+        return (Vec::new(), Vec::new());
+    }
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -59,11 +74,11 @@ pub(super) fn tokenize_python_with_indents(source: &str) -> (Vec<PyToken<'_>>, V
         let b = bytes[i];
         if at_line_start {
             if b == b' ' {
-                line_indent += 1;
+                line_indent = line_indent.saturating_add(1).min(65_536);
                 i += 1;
                 continue;
             } else if b == b'\t' {
-                line_indent += 4;
+                line_indent = line_indent.saturating_add(4).min(65_536);
                 i += 1;
                 continue;
             } else if b == b'\r' {
@@ -90,7 +105,12 @@ pub(super) fn tokenize_python_with_indents(source: &str) -> (Vec<PyToken<'_>>, V
                     tokens.push(PyToken::EndTypeChecking);
                     tc_indent = None;
                 }
-                if tc_indent.is_none() && (b == b'i' || b == b't') {
+                if tc_indent.is_none()
+                    && b == b'i'
+                    && i + 2 < len
+                    && bytes[i + 1] == b'f'
+                    && bytes[i + 2].is_ascii_whitespace()
+                {
                     let line_end = memchr::memchr(b'\n', &bytes[i..])
                         .map(|off| i + off)
                         .unwrap_or(len);
@@ -188,7 +208,8 @@ pub(super) fn tokenize_python_with_indents(source: &str) -> (Vec<PyToken<'_>>, V
                 }
             }
             b'\'' | b'"' => {
-                let (lit, next_i) = scan_string_literal(source, i, false, false, false);
+                let (lit, next_i) =
+                    scan_string_literal_depth(source, i, false, false, false, depth, depth_exceeded);
                 tokens.push(PyToken::StringLit(lit));
                 i = next_i;
             }
@@ -210,12 +231,27 @@ pub(super) fn tokenize_python_with_indents(source: &str) -> (Vec<PyToken<'_>>, V
                     let is_fstring = word.bytes().any(|c| c == b'f' || c == b'F');
                     let is_raw = word.bytes().any(|c| c == b'r' || c == b'R');
                     let is_bytes = word.bytes().any(|c| c == b'b' || c == b'B');
-                    let (lit, next_i) = scan_string_literal(source, i, is_fstring, is_raw, is_bytes);
+                    let (lit, next_i) = scan_string_literal_depth(
+                        source,
+                        i,
+                        is_fstring,
+                        is_raw,
+                        is_bytes,
+                        depth,
+                        depth_exceeded,
+                    );
                     tokens.push(PyToken::StringLit(lit));
                     if is_fstring {
                         // Also tokenize `{...}` interpolation expressions inside f-strings so
                         // `os.environ[...]`, dynamic imports, and symbol references enter the graph.
-                        append_python_fstring_expr_tokens(source, i, next_i, &mut tokens);
+                        append_python_fstring_expr_tokens_depth(
+                            source,
+                            i,
+                            next_i,
+                            &mut tokens,
+                            depth,
+                            depth_exceeded,
+                        );
                     }
                     i = next_i;
                 } else {
@@ -266,12 +302,18 @@ pub(super) fn is_fstring_quote_at(bytes: &[u8], idx: usize) -> bool {
 /// each frame tracks `(paren_depth, in_format_spec, dict_brace_depth, expr_start)` so nested
 /// replacement fields inside format specifiers tokenize independently without treating format-spec
 /// `#` (e.g. `#0{WIDTH}x`) as a Python comment or losing quotes inside nested fields.
-pub(super) fn append_python_fstring_expr_tokens<'a>(
+fn append_python_fstring_expr_tokens_depth<'a>(
     source: &'a str,
     start_quote_idx: usize,
     end_idx: usize,
     out: &mut Vec<PyToken<'a>>,
+    depth: usize,
+    depth_exceeded: &mut bool,
 ) {
+    if depth >= MAX_PY_LEX_DEPTH {
+        *depth_exceeded = true;
+        return;
+    }
     let bytes = source.as_bytes();
     if start_quote_idx >= end_idx || end_idx > bytes.len() {
         return;
@@ -293,9 +335,9 @@ pub(super) fn append_python_fstring_expr_tokens<'a>(
     if body_start >= body_end {
         return;
     }
-    let mut emit_expr = |expr_slice: &'a str| {
+    let mut emit_expr = |expr_slice: &'a str, exceeded: &mut bool| {
         if !expr_slice.trim().is_empty() && expr_slice.len() < source.len() {
-            for tok in tokenize_python(expr_slice) {
+            for tok in tokenize_python_with_indents_depth(expr_slice, depth + 1, exceeded).0 {
                 if !matches!(tok, PyToken::Newline) {
                     out.push(tok);
                 }
@@ -347,7 +389,9 @@ pub(super) fn append_python_fstring_expr_tokens<'a>(
                     // Inside a format specifier, only `{` (nested replacement field) and `}`
                     // (closing this field) are structural; `#`, quotes, etc. are literal format text.
                     if bytes[q] == b'{' {
-                        fields.push((q + 1, None, 0, 0, false));
+                        if fields.len() < 64 {
+                            fields.push((q + 1, None, 0, 0, false));
+                        }
                         q += 1;
                         continue;
                     }
@@ -355,7 +399,7 @@ pub(super) fn append_python_fstring_expr_tokens<'a>(
                         if let Some((es, ee_opt, _, _, _)) = fields.pop() {
                             let ee = ee_opt.unwrap_or(q);
                             if ee > es {
-                                emit_expr(&source[es..ee]);
+                                emit_expr(&source[es..ee], depth_exceeded);
                             }
                         }
                         q += 1;
@@ -372,7 +416,15 @@ pub(super) fn append_python_fstring_expr_tokens<'a>(
                 }
                 if bytes[q] == b'"' || bytes[q] == b'\'' {
                     if is_fstring_quote_at(bytes, q) {
-                        let (_, next_q) = scan_string_literal(source, q, true, false, false);
+                        let (_, next_q) = scan_string_literal_depth(
+                            source,
+                            q,
+                            true,
+                            false,
+                            false,
+                            depth + 1,
+                            depth_exceeded,
+                        );
                         q = next_q.min(body_end);
                         continue;
                     }
@@ -400,7 +452,7 @@ pub(super) fn append_python_fstring_expr_tokens<'a>(
                         } else if let Some((es, ee_opt, _, _, _)) = fields.pop() {
                             let ee = ee_opt.unwrap_or(q);
                             if ee > es {
-                                emit_expr(&source[es..ee]);
+                                emit_expr(&source[es..ee], depth_exceeded);
                             }
                         }
                     }
@@ -415,7 +467,10 @@ pub(super) fn append_python_fstring_expr_tokens<'a>(
 }
 
 pub(super) fn decode_python_string_escapes(raw: &str) -> String {
-    if !raw.contains('\\') {
+    if raw.len() > MAX_PY_DECODED_LIT_BYTES {
+        return String::new();
+    }
+    if memchr::memchr(b'\\', raw.as_bytes()).is_none() {
         return raw.to_string();
     }
     let bytes = raw.as_bytes();
@@ -546,7 +601,10 @@ pub(super) fn decode_python_string_escapes(raw: &str) -> String {
 }
 
 pub(super) fn decode_python_bytes_literal(raw: &str) -> String {
-    if !raw.contains('\\') {
+    if raw.len() > MAX_PY_DECODED_LIT_BYTES {
+        return String::new();
+    }
+    if memchr::memchr(b'\\', raw.as_bytes()).is_none() {
         return raw.to_string();
     }
     let bytes = raw.as_bytes();
@@ -650,15 +708,21 @@ pub(super) fn decode_python_bytes_literal(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| "\0non_utf8_bytes".to_string())
 }
 
-pub(super) fn scan_string_literal(
+fn scan_string_literal_depth(
     source: &str,
     start_quote_idx: usize,
     is_fstring: bool,
     is_raw: bool,
     is_bytes: bool,
+    depth: usize,
+    depth_exceeded: &mut bool,
 ) -> (String, usize) {
     let bytes = source.as_bytes();
     let len = bytes.len();
+    if depth > MAX_PY_LEX_DEPTH {
+        *depth_exceeded = true;
+        return (String::new(), len);
+    }
     let quote = bytes[start_quote_idx];
     let is_triple = start_quote_idx + 2 < len
         && bytes[start_quote_idx + 1] == quote
@@ -697,7 +761,9 @@ pub(super) fn scan_string_literal(
             if top.2 {
                 // Inside format specifier: only `{` (nested replacement field) and `}` are structural
                 if bytes[i] == b'{' {
-                    fstring_fields.push((0, 0, false));
+                    if fstring_fields.len() < 64 {
+                        fstring_fields.push((0, 0, false));
+                    }
                     i += 1;
                     continue;
                 }
@@ -718,7 +784,15 @@ pub(super) fn scan_string_literal(
             if bytes[i] == b'"' || bytes[i] == b'\'' {
                 // Python 3.12+ allows nested f-strings reusing the outer quote delimiter
                 if is_fstring_quote_at(bytes, i) {
-                    let (_, next_i) = scan_string_literal(source, i, true, false, false);
+                    let (_, next_i) = scan_string_literal_depth(
+                        source,
+                        i,
+                        true,
+                        false,
+                        false,
+                        depth + 1,
+                        depth_exceeded,
+                    );
                     i = next_i.min(len);
                     continue;
                 }
@@ -855,9 +929,13 @@ pub(super) fn normalize_data_ref(lit: &str) -> Option<String> {
     // Allow relative parent traversals (`../fixtures/data.json`) and bounded interior spaces
     // (`fixtures/expected output.json`) because callers resolve them lexically against the
     // referencing file's directory via `normalize_lexical_rel`.
+    // Reject bare file-extension literals like `".json"`, `".svg"`, `".css"`, or `"dir/.sql"`
+    // that have no filename stem before the extension (otherwise they look like hidden dotfiles
+    // and trigger false excluded/ignored data_ref warnings).
+    let file_name = trimmed.rsplit('/').next().unwrap_or(&trimmed);
     if DATA_FILE_EXTENSIONS
         .iter()
-        .any(|ext| trimmed.ends_with(ext))
+        .any(|ext| trimmed.ends_with(ext) && file_name.len() > ext.len())
     {
         Some(trimmed)
     } else {

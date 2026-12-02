@@ -94,17 +94,33 @@ pub struct CachedTestRecord {
 
 impl CachedTestRecord {
     pub fn external_modules_fresh(&self) -> bool {
+        if self.external_module_stamps.is_empty() {
+            return true;
+        }
         self.external_module_stamps.iter().all(|(lex_path, entry)| {
-            let Ok(canon) = std::fs::canonicalize(Path::new(lex_path)) else {
-                return false;
-            };
-            if canon != Path::new(&entry.resolved_path) {
-                return false;
-            }
-            let live = if entry.is_dir {
-                dir_stamp_for_freshness(&canon)
+            let lex = Path::new(lex_path);
+            // Fast path: when lexical path matches recorded canonical path and is not a symlink
+            // (and has no `.`/`..` segments), verify stamp directly without full `canonicalize()`.
+            let resolved_match = if lex_path == &entry.resolved_path
+                && !lex_path.contains("/../")
+                && !lex_path.contains("/./")
+                && std::fs::symlink_metadata(lex)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() == entry.is_dir)
+            {
+                lex.to_path_buf()
             } else {
-                crate::ast_graph::file_stamp(&canon)
+                let Ok(canon) = std::fs::canonicalize(lex) else {
+                    return false;
+                };
+                if canon != Path::new(&entry.resolved_path) {
+                    return false;
+                }
+                canon
+            };
+            let live = if entry.is_dir {
+                dir_stamp_for_freshness(&resolved_match)
+            } else {
+                crate::ast_graph::file_stamp(&resolved_match)
             };
             live.as_ref() == Some(&entry.stamp)
         })
@@ -142,7 +158,7 @@ pub struct RootCache {
     #[serde(skip)]
     pub(super) pending_events: Vec<CacheWalEvent>,
     #[serde(default)]
-    pub(super) wal_sequence: u64,
+    pub(crate) wal_sequence: u64,
     /// Highest WAL sequence of a `Reset` (full invalidation) applied to this cache.
     #[serde(default)]
     pub(super) last_reset_seq: u64,

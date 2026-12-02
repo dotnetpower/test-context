@@ -81,10 +81,17 @@ fn worktrees(parent: &Path) -> Result<Vec<PathBuf>> {
         .args(["worktree", "list", "--porcelain"]);
     let bytes = capture_with_timeout(&mut command, Duration::from_secs(10))?;
     let output = std::str::from_utf8(&bytes)?;
+    const MAX_WORKTREES: usize = 2048;
+    let mut seen_raw: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut roots = Vec::new();
     for line in output.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            let path = PathBuf::from(path);
+        if roots.len() >= MAX_WORKTREES {
+            break;
+        }
+        if let Some(path_str) = line.strip_prefix("worktree ")
+            && seen_raw.insert(path_str)
+        {
+            let path = PathBuf::from(path_str);
             if path.is_absolute()
                 && let Ok(canon) = path.canonicalize()
             {
@@ -127,11 +134,15 @@ fn cached_worktrees(parent: &Path, force_refresh: bool) -> Result<Vec<PathBuf>> 
         if guard.len() > 128 {
             guard.retain(|_, g| std::sync::Arc::strong_count(g) > 1);
         }
-        std::sync::Arc::clone(
-            guard
-                .entry(parent.to_path_buf())
-                .or_insert_with(|| std::sync::Arc::new(Mutex::new(()))),
-        )
+        if let Some(existing) = guard.get(parent) {
+            std::sync::Arc::clone(existing)
+        } else if guard.len() >= 256 {
+            std::sync::Arc::new(Mutex::new(()))
+        } else {
+            let created = std::sync::Arc::new(Mutex::new(()));
+            guard.insert(parent.to_path_buf(), std::sync::Arc::clone(&created));
+            created
+        }
     };
     let _singleflight = gate.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((probe_started, finished, cached)) = cache
@@ -155,14 +166,39 @@ fn cached_worktrees(parent: &Path, force_refresh: bool) -> Result<Vec<PathBuf>> 
     let probe_started = Instant::now();
     let outcome: CachedOutcome = worktrees(parent).map_err(|e| e.to_string());
     let probe_finished = Instant::now();
-    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.len() > 128 {
-        guard.retain(|_, (_, ts, _)| ts.elapsed() < Duration::from_secs(30));
+    {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= 128 {
+            guard.retain(|_, (_, ts, _)| ts.elapsed() < Duration::from_secs(30));
+        }
+        // Enforce hard 256-entry cap even under bursty unique-parent workloads within 30s.
+        if guard.len() >= 256 {
+            let mut by_age: Vec<(PathBuf, Instant)> = guard
+                .iter()
+                .map(|(k, (_, ts, _))| (k.clone(), *ts))
+                .collect();
+            by_age.sort_unstable_by_key(|(_, ts)| *ts);
+            let drop_count = by_age.len() / 2;
+            for (k, _) in by_age.into_iter().take(drop_count) {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(
+            parent.to_path_buf(),
+            (probe_started, probe_finished, outcome.clone()),
+        );
     }
-    guard.insert(
-        parent.to_path_buf(),
-        (probe_started, probe_finished, outcome.clone()),
-    );
+    drop(_singleflight);
+    // Prune our idle per-parent gate once uncontended (only our local Arc + map Arc remain).
+    if let Some(gates) = WORKTREE_GATES.get() {
+        let mut guard = gates.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .get(parent)
+            .is_some_and(|g| std::sync::Arc::ptr_eq(g, &gate) && std::sync::Arc::strong_count(g) == 2)
+        {
+            guard.remove(parent);
+        }
+    }
     outcome.map_err(|msg| invalid(msg).into())
 }
 
@@ -171,7 +207,7 @@ fn find_matching_worktree<'a>(
     requested: &Path,
     force_refresh: bool,
 ) -> Option<(usize, &'a Spec, PathBuf)> {
-    if parents.len() > 1 {
+    if parents.len() > 2 {
         const MAX_WORKTREE_PROBE_WORKERS: usize = 4;
         let workers = parents.len().min(MAX_WORKTREE_PROBE_WORKERS);
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -216,12 +252,14 @@ fn find_matching_worktree<'a>(
             .into_inner()
             .unwrap_or_else(|p| p.into_inner())
             .map(|(idx, tree)| (idx, parents[idx], tree))
-    } else if let Some(&parent) = parents.first() {
-        cached_worktrees(&parent.root, force_refresh)
-            .ok()
-            .and_then(|trees| trees.into_iter().find(|t| requested.starts_with(t)))
-            .map(|tree| (0, parent, tree))
     } else {
+        for (idx, &parent) in parents.iter().enumerate() {
+            if let Ok(trees) = cached_worktrees(&parent.root, force_refresh)
+                && let Some(tree) = trees.into_iter().find(|t| requested.starts_with(t))
+            {
+                return Some((idx, parent, tree));
+            }
+        }
         None
     }
 }

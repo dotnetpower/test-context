@@ -32,6 +32,7 @@ impl DependencyGraph {
             barrel_to_importers: BTreeMap::new(),
             last_side_effectful_barrels: BTreeSet::new(),
             discovery_budget_exceeded: false,
+            untrackable_data_ref_files: BTreeSet::new(),
             untrackable_tests: BTreeSet::new(),
             skipped_oversized_inventory: false,
             unreadable_inventory_files: BTreeSet::new(),
@@ -66,19 +67,34 @@ impl DependencyGraph {
 
     pub(super) fn compute_tsconfig_extends_rev(&self) -> BTreeMap<String, BTreeSet<String>> {
         let mut pkg_to_dir: BTreeMap<String, String> = BTreeMap::new();
+        let mut has_extends = false;
         for (path, node) in &self.files {
-            if !node.is_config {
+            if !node.is_config && !path.ends_with(".json") && !path.ends_with(".jsonc") {
                 continue;
             }
-            let dir = Path::new(path)
-                .parent()
-                .map(normalize_rel_str)
-                .unwrap_or_default();
+            let dir = if node.is_config {
+                Some(
+                    Path::new(path)
+                        .parent()
+                        .map(normalize_rel_str)
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
             for sym in &node.parsed.defined_symbols {
-                if let Some(pkg_name) = sym.strip_prefix("fe_pkg:") {
-                    pkg_to_dir.insert(pkg_name.to_string(), dir.clone());
+                if let Some(ref d) = dir
+                    && let Some(pkg_name) = sym.strip_prefix("fe_pkg:")
+                {
+                    pkg_to_dir.insert(pkg_name.to_string(), d.clone());
+                }
+                if !has_extends && strip_fe_extends_symbol(sym).is_some() {
+                    has_extends = true;
                 }
             }
+        }
+        if !has_extends {
+            return BTreeMap::new();
         }
         let mut direct: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (path, node) in &self.files {
@@ -94,34 +110,30 @@ impl DependencyGraph {
                 }
             }
         }
-        // Transitive closure up to 16 hops: base -> all configs that transitively extend base.
-        let mut rev = direct.clone();
-        for _ in 0..16 {
-            let mut changed = false;
-            let snapshot = rev.clone();
-            for (base, children) in &snapshot {
-                let mut extra = Vec::new();
-                for child in children {
-                    if let Some(grand_children) = snapshot.get(child) {
-                        for gc in grand_children {
-                            if !children.contains(gc) {
-                                extra.push(gc.clone());
-                            }
-                        }
-                    }
+        // Transitive closure up to 64 hops via per-base BFS (no repeated full-map clones).
+        const MAX_TSCONFIG_CLOSURE_NODES: usize = 256;
+        let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (base, direct_children) in &direct {
+            let mut visited: BTreeSet<String> = BTreeSet::new();
+            let mut queue: VecDeque<String> = VecDeque::with_capacity(direct_children.len());
+            for child in direct_children {
+                if visited.insert(child.clone()) {
+                    queue.push_back(child.clone());
                 }
-                if !extra.is_empty() {
-                    let entry = rev.entry(base.clone()).or_default();
-                    for gc in extra {
-                        if entry.insert(gc) {
-                            changed = true;
+            }
+            while let Some(curr) = queue.pop_front() {
+                if visited.len() >= MAX_TSCONFIG_CLOSURE_NODES {
+                    break;
+                }
+                if let Some(next_children) = direct.get(&curr) {
+                    for gc in next_children {
+                        if visited.len() < MAX_TSCONFIG_CLOSURE_NODES && visited.insert(gc.clone()) {
+                            queue.push_back(gc.clone());
                         }
                     }
                 }
             }
-            if !changed {
-                break;
-            }
+            rev.insert(base.clone(), visited);
         }
         rev
     }
@@ -166,6 +178,8 @@ impl DependencyGraph {
         !self.required_watch_dirs.is_empty()
             || !self.referenced_data_dirs.is_empty()
             || !self.raw_embedded_files.is_empty()
+            || !self.runtime_deps_for_test.is_empty()
+            || !self.missing_data_ref_candidates.is_empty()
             || self
                 .testpaths
                 .iter()
@@ -627,6 +641,7 @@ impl DependencyGraph {
             hasher.update(b":");
             hasher.update(cfg_sha.as_bytes());
             hasher.update(b"\n");
+            let mut cfg_needs_dyn_env = self.files.get(cfg_path).is_some_and(node_has_dynamic_env);
             // Also hash transitive JS/TS helper modules imported by a config file (e.g.
             // `vite.config.ts` -> `./settings.ts` -> `./shared.ts`) by exact raw bytes so
             // editing an imported config helper always invalidates affected frontend tests.
@@ -658,6 +673,9 @@ impl DependencyGraph {
                 }
                 for dep_p in ordered_dep_paths {
                     if let Some(dep_node) = self.files.get(dep_p) {
+                        if node_has_dynamic_env(dep_node) {
+                            cfg_needs_dyn_env = true;
+                        }
                         hasher.update(b"cfg_dep:");
                         hasher.update(dep_p.as_bytes());
                         hasher.update(b":");
@@ -665,6 +683,11 @@ impl DependencyGraph {
                         hasher.update(b"\n");
                     }
                 }
+            }
+            if cfg_needs_dyn_env {
+                hasher.update(b"cfg_dyn_env_all:");
+                hasher.update(compute_full_process_env_digest().as_bytes());
+                hasher.update(b"\n");
             }
         }
         // Also hash arbitrarily named base configs extended by a frontend tsconfig (e.g. `configs/base.json`)
@@ -697,12 +720,16 @@ impl DependencyGraph {
     pub(super) fn compute_env_ref_digest(&self) -> String {
         let mut hasher = Sha256::new();
         let mut keys = BTreeSet::new();
+        let mut has_dynamic_env = false;
         for node in self.files.values() {
             for k in &node.parsed.env_vars_referenced {
                 keys.insert(k.as_str());
             }
+            if !has_dynamic_env && node_has_dynamic_env(node) {
+                has_dynamic_env = true;
+            }
         }
-        if keys.is_empty() {
+        if keys.is_empty() && !has_dynamic_env {
             return String::new();
         }
         for key in keys {
@@ -713,6 +740,11 @@ impl DependencyGraph {
             } else {
                 hasher.update(b"=U");
             }
+            hasher.update(b"\0");
+        }
+        if has_dynamic_env {
+            hasher.update(b"__tctx_full_env__=");
+            hasher.update(compute_full_process_env_digest().as_bytes());
             hasher.update(b"\0");
         }
         hex_encode(&hasher.finalize())
@@ -759,6 +791,11 @@ impl DependencyGraph {
     }
 
     pub(super) fn build_all_node_hash_bytes(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let full_env_digest = self
+            .files
+            .values()
+            .any(node_has_dynamic_env)
+            .then(compute_full_process_env_digest);
         self.file_index_to_path
             .iter()
             .map(|dep_path| {
@@ -766,8 +803,18 @@ impl DependencyGraph {
                     .get(dep_path)
                     .map(|dep_node| {
                         (
-                            build_node_hash_bytes(dep_path, dep_node, true),
-                            build_node_hash_bytes(dep_path, dep_node, false),
+                            build_node_hash_bytes_with_env(
+                                dep_path,
+                                dep_node,
+                                true,
+                                full_env_digest.as_deref(),
+                            ),
+                            build_node_hash_bytes_with_env(
+                                dep_path,
+                                dep_node,
+                                false,
+                                full_env_digest.as_deref(),
+                            ),
                         )
                     })
                     .unwrap_or_default()
@@ -999,14 +1046,15 @@ impl DependencyGraph {
                     .parsed
                     .defined_symbols
                     .iter()
-                    .any(|s| s == "fe_dynamic_import" || s == "fe_dynamic_env");
+                    .any(|s| s == "fe_dynamic_import")
+                    || self.untrackable_data_ref_files.contains(p.as_str());
                 if self_dynamic {
                     return true;
                 }
                 // Validate EVERY relative, root-relative, and configured-alias import (e.g.
                 // `#settings`, `@/config`) of the config file AND every transitive helper module
                 // in its dependency closure: if ANY fails to resolve to an indexed file OR any
-                // transitive helper is dynamic, fail closed for governed frontend tests.
+                // transitive helper is dynamic/untrackable, fail closed for governed frontend tests.
                 if is_unresolved_code_rel_import(p, n) {
                     return true;
                 }
@@ -1028,7 +1076,8 @@ impl DependencyGraph {
                                 .parsed
                                 .defined_symbols
                                 .iter()
-                                .any(|s| s == "fe_dynamic_import" || s == "fe_dynamic_env")
+                                .any(|s| s == "fe_dynamic_import")
+                                || self.untrackable_data_ref_files.contains(cp.as_str())
                                 || is_unresolved_code_rel_import(cp, cn))
                         {
                             return true;
@@ -1052,34 +1101,75 @@ impl DependencyGraph {
                 (p.clone(), dir)
             })
             .collect();
+        let untrackable_cargo_dirs: Vec<(String, String)> = self
+            .untrackable_data_ref_files
+            .iter()
+            .filter(|p| *p == "Cargo.toml" || p.ends_with("/Cargo.toml"))
+            .map(|p| {
+                let dir = Path::new(p)
+                    .parent()
+                    .map(normalize_rel_str)
+                    .unwrap_or_default();
+                let prefix = if dir.is_empty() {
+                    String::new()
+                } else {
+                    format!("{dir}/")
+                };
+                (dir, prefix)
+            })
+            .collect();
+        let dynamic_fe_config_dirs: Vec<(String, String)> = dynamic_fe_configs
+            .into_iter()
+            .map(|(_, cfg_dir)| {
+                let prefix = if cfg_dir.is_empty() {
+                    String::new()
+                } else {
+                    format!("{cfg_dir}/")
+                };
+                (cfg_dir, prefix)
+            })
+            .collect();
         for (test_path, reachable_ids) in &self.transitive_dep_ids_for_test {
+            // Note: `py_dynamic_import` is audited at runtime by Zygote's `sys.addaudithook`
+            // (and non-Zygote runs already have `dynamic_dependencies_complete == false`), while
+            // `py_dynamic_env` / `rust_dynamic_env` / `fe_dynamic_env` are tracked soundly by
+            // hashing the complete sorted process environment into `dep_hash`.
             let has_untrackable_dep = reachable_ids.iter().any(|&dep_id| {
                 self.file_index_to_path
                     .get(dep_id as usize)
                     .and_then(|p| self.files.get(p).map(|n| (p, n)))
                     .is_some_and(|(p, n)| {
-                        n.parsed.defined_symbols.iter().any(|s| {
-                            s == "fe_dynamic_import"
-                                || s == "fe_dynamic_env"
-                                || s == "py_dynamic_env"
-                                || s == "py_dynamic_import"
-                                || s == "rust_dynamic_io"
-                                || s == "rust_dynamic_env"
-                                || s == "rust_dynamic_include"
-                        }) || ((is_frontend_source_path(p) || is_stylesheet_path(p))
-                            && is_unresolved_code_rel_import(p, n))
+                        self.untrackable_data_ref_files.contains(p.as_str())
+                            || n.parsed.defined_symbols.iter().any(|s| {
+                                s == "fe_dynamic_import"
+                                    || s == "rust_dynamic_io"
+                                    || s == "rust_dynamic_include"
+                            })
+                            || ((is_frontend_source_path(p) || is_stylesheet_path(p))
+                                && is_unresolved_code_rel_import(p, n))
                     })
             });
-            let has_untrackable_cfg = !dynamic_fe_configs.is_empty()
+            let has_untrackable_cargo = !untrackable_cargo_dirs.is_empty()
+                && test_path.ends_with(".rs")
+                && untrackable_cargo_dirs.iter().any(|(cdir, cprefix)| {
+                    cdir.is_empty()
+                        || test_path.starts_with(cprefix.as_str())
+                        || reachable_ids.iter().any(|&dep_id| {
+                            self.file_index_to_path
+                                .get(dep_id as usize)
+                                .is_some_and(|p| p.starts_with(cprefix.as_str()))
+                        })
+                });
+            let has_untrackable_cfg = !dynamic_fe_config_dirs.is_empty()
                 && is_frontend_source_path(test_path)
-                && dynamic_fe_configs.iter().any(|(_, cfg_dir)| {
+                && dynamic_fe_config_dirs.iter().any(|(cfg_dir, cfg_prefix)| {
                     cfg_dir.is_empty()
-                        || test_path.starts_with(&format!("{cfg_dir}/"))
+                        || test_path.starts_with(cfg_prefix.as_str())
                         || matches!(cfg_dir.as_str(), "config" | "configs" | ".config")
                         || cfg_dir.ends_with("/config")
                         || cfg_dir.ends_with("/configs")
                 });
-            if has_untrackable_dep || has_untrackable_cfg {
+            if has_untrackable_dep || has_untrackable_cargo || has_untrackable_cfg {
                 self.untrackable_tests.insert(test_path.clone());
             }
         }
@@ -1089,8 +1179,13 @@ impl DependencyGraph {
         self.refresh_untrackable_tests();
         let base_hasher = self.build_base_hasher();
         let non_py_base_hasher = self.build_non_python_base_hasher();
+        let full_env_digest = self
+            .files
+            .values()
+            .any(node_has_dynamic_env)
+            .then(compute_full_process_env_digest);
         let mut digest_cache: std::collections::HashMap<(u32, bool), Vec<u8>> =
-            std::collections::HashMap::new();
+            std::collections::HashMap::with_capacity(self.files.len());
         for (test_path, reachable_ids) in &self.transitive_dep_ids_for_test {
             let self_id = self.path_to_id.get(test_path).copied();
             let mut hasher = self.base_hasher_for_test(
@@ -1107,9 +1202,14 @@ impl DependencyGraph {
                     self.file_index_to_path
                         .get(dep_id as usize)
                         .and_then(|dep_path| {
-                            self.files
-                                .get(dep_path)
-                                .map(|dep_node| build_node_hash_bytes(dep_path, dep_node, is_self))
+                            self.files.get(dep_path).map(|dep_node| {
+                                build_node_hash_bytes_with_env(
+                                    dep_path,
+                                    dep_node,
+                                    is_self,
+                                    full_env_digest.as_deref(),
+                                )
+                            })
                         })
                         .unwrap_or_default()
                 });

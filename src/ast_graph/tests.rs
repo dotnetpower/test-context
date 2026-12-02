@@ -1573,3 +1573,236 @@ fn pure_rust_dep_hash_tracks_cargo_lock_and_ignores_python_env_or_plain_pyprojec
         py_after_pyproject
     );
 }
+
+#[test]
+fn bare_extension_literals_and_scoped_bad_data_refs_do_not_poison_unrelated_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "ignored_out/\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("ignored_out")).unwrap();
+    std::fs::write(dir.path().join("ignored_out/state.json"), "{}\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+    // File with bare extension literals (e.g. `".json"`, `".svg"`, `".css"`) must NOT be treated
+    // as hidden dotfile data_refs.
+    std::fs::write(
+        dir.path().join("scripts/exts.py"),
+        "EXTS = ('.json', '.svg', '.css', '.html', '.sql', '.txt')\n",
+    )
+    .unwrap();
+    // Python file with a default path string pointing to a gitignored path must rely on Zygote
+    // runtime auditing rather than statically poisoning unrelated Python tests.
+    std::fs::write(
+        dir.path().join("scripts/py_default_path.py"),
+        "DEFAULT_STATE = 'ignored_out/state.json'\n",
+    )
+    .unwrap();
+    // Frontend file referencing a gitignored fixture must scope untrackability strictly to tests
+    // that depend on it, without setting global `discovery_budget_exceeded`.
+    std::fs::create_dir_all(dir.path().join("web")).unwrap();
+    std::fs::write(
+        dir.path().join("web/bad_ref.ts"),
+        "import fs from 'node:fs';\nexport const d = fs.readFileSync('ignored_out/state.json', 'utf8');\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("web/bad.test.ts"),
+        "import { d } from './bad_ref';\ntest('bad', () => { expect(d).toBeTruthy(); });\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("web/clean.test.ts"),
+        "test('clean', () => { expect(1).toBe(1); });\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tests/test_clean.py"),
+        "from scripts import exts, py_default_path\ndef test_clean():\n    assert '.json' in exts.EXTS and py_default_path.DEFAULT_STATE\n",
+    )
+    .unwrap();
+
+    let ws = Workspace::new(dir.path(), vec![], vec![]).unwrap();
+    let graph = DependencyGraph::build(&ws, &MemoryPolicy::default()).unwrap();
+
+    assert!(
+        !graph.discovery_budget_exceeded,
+        "per-file bad data_refs and bare extension literals must not set global discovery_budget_exceeded"
+    );
+    assert!(
+        !graph.untrackable_data_ref_files.contains("scripts/exts.py"),
+        "bare extension literals must not mark scripts/exts.py untrackable: {:?}",
+        graph.untrackable_data_ref_files
+    );
+    assert!(
+        graph.untrackable_data_ref_files.contains("web/bad_ref.ts"),
+        "gitignored fixture ref in frontend source should mark web/bad_ref.ts untrackable"
+    );
+    assert!(
+        !graph.untrackable_tests.contains("tests/test_clean.py"),
+        "Python tests with bare extensions or default gitignored path strings must stay statically cacheable"
+    );
+    assert!(
+        !graph.untrackable_tests.contains("web/clean.test.ts"),
+        "unrelated frontend test must remain cacheable"
+    );
+    assert!(
+        graph.untrackable_tests.contains("web/bad.test.ts"),
+        "frontend test depending on web/bad_ref.ts must remain fail-closed untrackable"
+    );
+}
+
+#[test]
+fn dynamic_env_and_python_dynamic_import_remain_cacheable_with_full_env_hashing() {
+    let mut graph = DependencyGraph::new();
+    graph.insert_file_bytes(
+        "helper.py",
+        b"import os, importlib\ndef load(k, m):\n    return os.environ.get(k), importlib.import_module(m)\n",
+    );
+    graph.insert_file_bytes(
+        "tests/test_dyn.py",
+        b"import helper\ndef test_dyn():\n    assert helper.load('X', 'json')\n",
+    );
+    graph.recompute_edges();
+    assert!(
+        !graph.untrackable_tests.contains("tests/test_dyn.py"),
+        "py_dynamic_env + py_dynamic_import should rely on full-env hashing + Zygote audit"
+    );
+    let before = graph.dep_hash_for_test["tests/test_dyn.py"].clone();
+    // Mutating any env var must rotate dep_hash via refresh_referenced_env_hashes().
+    let key = "TCTX_TEST_DYN_ENV_ROTATION_KEY";
+    unsafe {
+        std::env::set_var(key, "v1");
+    }
+    graph.refresh_referenced_env_hashes();
+    let after_v1 = graph.dep_hash_for_test["tests/test_dyn.py"].clone();
+    unsafe {
+        std::env::set_var(key, "v2");
+    }
+    graph.refresh_referenced_env_hashes();
+    let after_v2 = graph.dep_hash_for_test["tests/test_dyn.py"].clone();
+    unsafe {
+        std::env::remove_var(key);
+    }
+    assert_ne!(before, after_v1);
+    assert_ne!(after_v1, after_v2);
+}
+
+#[test]
+fn ast_snapshot_hashes_lossless_os_bytes_and_rejects_duplicate_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let p1 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/tctx_snap_\xfe"));
+    let p2 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/tctx_snap_\xff"));
+    assert_ne!(ast_snapshot_path(p1).unwrap(), ast_snapshot_path(p2).unwrap());
+
+    let graph = DependencyGraph::new();
+    let scc = compute_scc_reachability_bitsets(&graph.forward_adj);
+    assert!(scc.is_some());
+
+    // Round 2: CSS case-insensitive at-rules & deep nesting guard, plus impossible Python relative import levels.
+    let css = parse_css_source("@-WEBKIT-KEYFRAMES spin { from { opacity: 0; } }");
+    assert!(css.defined_symbols.iter().any(|s| s == "css_has_global"));
+    let deep_css = format!("{} .x {{ color: red; }} {}", "{ ".repeat(600), " }".repeat(600));
+    let deep_parsed = parse_css_source(&deep_css);
+    assert!(deep_parsed.defined_symbols.iter().any(|s| s == "css_has_global"));
+
+    let mut py_graph = DependencyGraph::new();
+    py_graph.insert_file_bytes("pkg/a.py", b"from ......nonexistent import x\n");
+    py_graph.recompute_edges();
+    assert!(py_graph.forward_adj.iter().all(Vec::is_empty));
+
+    // Round 3: Unicode scalar edit_distance, raw-string 255-hash cap, provider prefix check.
+    assert_eq!(edit_distance("테스트_a.py", "테스트_b.py"), 1);
+    assert!(manifests::is_provider_applicable("pkg/conftest.py", "pkg/test_x.py"));
+    assert!(!manifests::is_provider_applicable("pkg/conftest.py", "pkg2/test_x.py"));
+    let huge_hashes = "#".repeat(300);
+    let raw_src = format!("r{huge_hashes}\"x\"{huge_hashes}");
+    assert!(parser_rust::try_scan_rust_raw_or_byte_string(&raw_src, 0).is_none());
+
+    // Round 4: deep package exports guard + huge Rust `use` token bound.
+    let mut nested = serde_json::json!("./dist/index.js");
+    for _ in 0..48 {
+        nested = serde_json::json!({ "import": nested });
+    }
+    let out = manifests::extract_package_export_targets(&nested);
+    assert!(out.is_empty(), "depth > 32 export nesting must be safely bounded");
+
+    let mut huge_use = String::from("use crate::{");
+    for i in 0..20_000 {
+        huge_use.push_str(&format!("sym_{i},"));
+    }
+    huge_use.push_str("};");
+    let mut rust_graph = DependencyGraph::new();
+    rust_graph.insert_file_bytes("src/huge_use.rs", huge_use.as_bytes());
+    rust_graph.recompute_edges();
+
+    // Round 5: PyAliasSet preserves user aliases with zero default heap BTree allocs,
+    // and stack hex encoder matches sha256_hex bit-for-bit.
+    let parsed_py = parse_python_source("import os as myos\nVAL = myos.getenv('R5_SECRET')\n");
+    assert!(parsed_py.env_vars_referenced.iter().any(|s| s == "R5_SECRET"));
+    let stack_hex = semantic_hash::sha256_hex_stack(b"round5-check");
+    assert_eq!(std::str::from_utf8(&stack_hex).unwrap(), sha256_hex(b"round5-check"));
+
+    // Round 6: nested HashMap ModuleIndex reexports preserve 2-hop barrel tree-shaking.
+    let mut pkg_graph = DependencyGraph::new();
+    pkg_graph.insert_file_bytes("pkg/sub/__init__.py", b"from .impl_mod import helper\n");
+    pkg_graph.insert_file_bytes("pkg/sub/impl_mod.py", b"def helper():\n    return 1\n");
+    pkg_graph.insert_file_bytes("pkg/__init__.py", b"from .sub import helper\n");
+    pkg_graph.insert_file_bytes("tests/test_reexp.py", b"from pkg import helper\ndef test_h():\n    assert helper() == 1\n");
+    pkg_graph.recompute_edges();
+    let aff: Vec<String> = pkg_graph
+        .affected_tests(&["pkg/sub/impl_mod.py".to_string()])
+        .into_iter()
+        .map(|a| a.test_file)
+        .collect();
+    assert_eq!(aff, vec!["tests/test_reexp.py".to_string()]);
+
+    // Round 7: 500-deep nested JS template literals & Python f-strings never stack-overflow AND
+    // fail closed for caching (`fe_dynamic_import` / `py_dynamic_import`); Protobuf multi-space
+    // `import   weak` resolves cleanly; nested HashMap frontend barrel reexports work.
+    let deep_js = format!("const x = {}1{};\n", "`${".repeat(500), "}`".repeat(500));
+    let parsed_deep_js = parse_frontend_source(&deep_js);
+    assert!(parsed_deep_js.defined_symbols.iter().any(|s| s == "fe_dynamic_import"));
+    let deep_py = format!("x = {}1{}\n", "f\"{".repeat(500), "}\"".repeat(500));
+    let parsed_deep_py = parse_python_source(&deep_py);
+    assert!(parsed_deep_py.defined_symbols.iter().any(|s| s == "py_dynamic_import"));
+    let proto_parsed = parse_polyglot_source("api.proto", "import   weak\t\"common.proto\";\n");
+    assert_eq!(proto_parsed.imports[0].module, "common.proto");
+
+    let mut fe_graph = DependencyGraph::new();
+    fe_graph.insert_file_bytes("src/ui/btn.ts", b"export const Btn = 1;\n");
+    fe_graph.insert_file_bytes("src/ui/index.ts", b"export { Btn } from './btn';\n");
+    fe_graph.insert_file_bytes("src/index.ts", b"export { Btn } from './ui';\n");
+    fe_graph.insert_file_bytes("src/app.test.ts", b"import { Btn } from './index';\ntest('b', () => { expect(Btn).toBe(1); });\n");
+    fe_graph.recompute_edges();
+    let fe_aff: Vec<String> = fe_graph
+        .affected_tests(&["src/ui/btn.ts".to_string()])
+        .into_iter()
+        .map(|a| a.test_file)
+        .collect();
+    assert_eq!(fe_aff, vec!["src/app.test.ts".to_string()]);
+
+    // Round 8: 2-hop Rust `pub use` barrel re-export resolves transitively to inner leaf module
+    // while tree-shaking unrelated siblings re-exported by the intermediate `mod.rs` barrel.
+    let mut rs2_graph = DependencyGraph::new();
+    rs2_graph.insert_file_bytes("Cargo.toml", b"[package]\nname = \"r8_demo\"\nversion = \"0.1.0\"\n");
+    rs2_graph.insert_file_bytes("src/sub/inner.rs", b"pub fn leaf() -> i32 { 42 }\n");
+    rs2_graph.insert_file_bytes("src/sub/unrelated.rs", b"pub fn other() -> i32 { 0 }\n");
+    rs2_graph.insert_file_bytes(
+        "src/sub/mod.rs",
+        b"pub mod inner;\npub mod unrelated;\npub use inner::leaf;\npub use unrelated::other;\n",
+    );
+    rs2_graph.insert_file_bytes("src/lib.rs", b"pub mod sub;\npub use sub::leaf;\n");
+    rs2_graph.insert_file_bytes("tests/test_r8.rs", b"use r8_demo::leaf;\n#[test]\nfn test_leaf() { assert_eq!(leaf(), 42); }\n");
+    rs2_graph.recompute_edges();
+    let rs2_aff: Vec<String> = rs2_graph
+        .affected_tests(&["src/sub/inner.rs".to_string()])
+        .into_iter()
+        .map(|a| a.test_file)
+        .collect();
+    assert_eq!(rs2_aff, vec!["tests/test_r8.rs".to_string()]);
+    assert!(
+        rs2_graph
+            .affected_tests(&["src/sub/unrelated.rs".to_string()])
+            .is_empty(),
+        "2-hop Rust barrel tree-shaking must isolate unrelated sibling modules"
+    );
+}

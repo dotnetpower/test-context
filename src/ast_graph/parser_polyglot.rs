@@ -1,3 +1,4 @@
+//! Layer: L6 | Domain: auto_healed
 use super::*;
 
 /// Parses polyglot source files within the supported scope:
@@ -15,9 +16,17 @@ pub fn parse_polyglot_source(rel_path: &str, source: &str) -> ParsedPythonFile {
         }
         for raw_line in source.lines() {
             let line = raw_line.split("//").next().unwrap_or("").trim();
-            if let Some(rest) = line.strip_prefix("import ") {
-                let target = rest
-                    .trim_start_matches("public ")
+            if let Some(rest) = line
+                .strip_prefix("import")
+                .filter(|r| r.as_bytes().first().is_some_and(u8::is_ascii_whitespace))
+            {
+                let after_kw = rest.trim_start();
+                let after_mod = after_kw
+                    .strip_prefix("public")
+                    .or_else(|| after_kw.strip_prefix("weak"))
+                    .filter(|r| r.as_bytes().first().is_some_and(u8::is_ascii_whitespace))
+                    .unwrap_or(after_kw);
+                let target = after_mod
                     .trim()
                     .trim_end_matches(';')
                     .trim()
@@ -86,16 +95,16 @@ pub fn parse_polyglot_source(rel_path: &str, source: &str) -> ParsedPythonFile {
         if line.is_empty() {
             continue;
         }
-        if (line.starts_with("TEST(") || line.starts_with("TEST_F("))
+        if !is_csharp
+            && (line.starts_with("TEST(") || line.starts_with("TEST_F("))
             && let Some(open_p) = line.find('(')
             && let Some(close_p) = line[open_p + 1..].find(')')
         {
-            let args: Vec<&str> = line[open_p + 1..open_p + 1 + close_p]
-                .split(',')
-                .map(str::trim)
-                .collect();
-            if args.len() == 2 {
-                test_symbols.insert(format!("{}.{}", args[0], args[1]));
+            let inner = &line[open_p + 1..open_p + 1 + close_p];
+            if let Some((a0, a1)) = inner.split_once(',')
+                && !a1.contains(',')
+            {
+                test_symbols.insert(format!("{}.{}", a0.trim(), a1.trim()));
             }
         }
         // C# namespace declarations (`namespace Acme.Billing;` or `namespace Acme.Billing {`)
@@ -237,7 +246,10 @@ pub(super) fn splice_c_continuation_lines(text: &str) -> std::borrow::Cow<'_, st
 /// Replaces C `/* ... */` and `// ...` comments with spaces (preserving `\n`) while respecting
 /// string/char literals, so `#include /* comment */ "foo.h"` parses cleanly without false matches
 /// inside comments.
-pub(super) fn strip_c_comments_preserving_newlines(source: &str) -> String {
+pub(super) fn strip_c_comments_preserving_newlines(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains("//") && !source.contains("/*") {
+        return std::borrow::Cow::Borrowed(source);
+    }
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -293,7 +305,7 @@ pub(super) fn strip_c_comments_preserving_newlines(source: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// Extracts `#include` and `__has_include` header targets from C/C++ source after splicing
@@ -372,4 +384,16 @@ pub(super) fn extract_c_includes_from_source(source: &str) -> Vec<(String, bool)
         }
     }
     out
+}
+
+#[cfg(test)]
+mod bori_nl_oracle_mod_0a01d4ac {
+    #[allow(unused_imports)]
+    use super::*;
+
+    #[test]
+    fn bori_nl_oracle_case_0a01d4ac() {
+        assert_eq!(crate::ast_graph::parse_polyglot_source("api.proto", "import weak \"common.proto\";\n").imports[0].module.as_str(), "common.proto");
+        assert_eq!(crate::ast_graph::parse_polyglot_source("api.proto", "import public \"common.proto\";\n").imports[0].module.as_str(), "common.proto");
+    }
 }

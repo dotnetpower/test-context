@@ -104,17 +104,19 @@ impl DependencyGraph {
                                     break;
                                 }
                                 let rel_str = normalize_rel_str(rel_path);
-                                let stamp_opt = stamps_ref
-                                    .get(rel_path)
-                                    .copied()
-                                    .or_else(|| file_stamp(&workspace.root.join(rel_path)));
-                                let Some(stamp) = stamp_opt else {
-                                    if std::fs::symlink_metadata(workspace.root.join(rel_path))
-                                        .is_ok()
-                                    {
-                                        failed_rels.push(rel_str);
+                                let stamp_opt = stamps_ref.get(rel_path).copied();
+                                let stamp = if let Some(s) = stamp_opt {
+                                    s
+                                } else {
+                                    let full = workspace.root.join(rel_path);
+                                    if let Some(s) = file_stamp(&full) {
+                                        s
+                                    } else {
+                                        if std::fs::symlink_metadata(&full).is_ok() {
+                                            failed_rels.push(rel_str);
+                                        }
+                                        continue;
                                     }
-                                    continue;
                                 };
                                 let expected_len = usize::try_from(stamp.size).unwrap_or(usize::MAX);
                                 if expected_len > max_file_bytes {
@@ -163,9 +165,14 @@ impl DependencyGraph {
                     })
                     .collect();
                 for handle in handles {
-                    let (chunk, failed_rels) = handle
-                        .join()
-                        .map_err(|_| invalid("AST build worker thread panicked"))?;
+                    let (chunk, failed_rels) = handle.join().map_err(|payload| {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown panic payload");
+                        invalid(format!("AST build worker thread panicked: {detail}"))
+                    })?;
                     for failed in failed_rels {
                         graph.unreadable_inventory_files.insert(failed);
                     }
@@ -407,6 +414,11 @@ impl DependencyGraph {
         let non_py_base_hasher = self.build_non_python_base_hasher();
 
         let affected = self.affected_test_names(changed_files);
+        let full_env_digest = self
+            .files
+            .values()
+            .any(node_has_dynamic_env)
+            .then(compute_full_process_env_digest);
 
         let mut digest_cache: std::collections::HashMap<(u32, bool), Vec<u8>> =
             std::collections::HashMap::new();
@@ -429,9 +441,14 @@ impl DependencyGraph {
                     self.file_index_to_path
                         .get(dep_id as usize)
                         .and_then(|dep_path| {
-                            self.files
-                                .get(dep_path)
-                                .map(|dep_node| build_node_hash_bytes(dep_path, dep_node, is_self))
+                            self.files.get(dep_path).map(|dep_node| {
+                                build_node_hash_bytes_with_env(
+                                    dep_path,
+                                    dep_node,
+                                    is_self,
+                                    full_env_digest.as_deref(),
+                                )
+                            })
                         })
                         .unwrap_or_default()
                 });
@@ -448,10 +465,18 @@ impl DependencyGraph {
             return;
         }
         self.last_env_ref_digest = digest;
+        let any_cfg_dyn_env = self
+            .files
+            .values()
+            .any(|node| node.is_config && node_has_dynamic_env(node));
+        if any_cfg_dyn_env {
+            self.recompute_all_test_hashes();
+            return;
+        }
         let env_files: Vec<String> = self
             .files
             .iter()
-            .filter(|(_, node)| !node.parsed.env_vars_referenced.is_empty())
+            .filter(|(_, node)| !node.parsed.env_vars_referenced.is_empty() || node_has_dynamic_env(node))
             .map(|(path, _)| path.clone())
             .collect();
         if !env_files.is_empty() {
@@ -722,9 +747,10 @@ impl DependencyGraph {
                     })
                     .collect();
                 for handle in handles {
-                    let chunk = handle
-                        .join()
-                        .expect("AST edge resolution worker panicked");
+                    let Ok(chunk) = handle.join() else {
+                        self.discovery_budget_exceeded = true;
+                        continue;
+                    };
                     for (src_id, row) in chunk {
                         for &dst_id in &row {
                             rev_adj[dst_id as usize].push(src_id);
@@ -777,27 +803,31 @@ impl DependencyGraph {
             .map(|n| n.path.clone())
             .collect();
 
-        self.tsconfig_extends_rev = self.compute_tsconfig_extends_rev();
-        self.rebuild_barrel_import_maps(&frontend_index);
-        self.last_side_effectful_barrels = frontend_index.side_effectful_barrels.clone();
+        if has_fe {
+            self.tsconfig_extends_rev = self.compute_tsconfig_extends_rev();
+            self.rebuild_barrel_import_maps(&frontend_index);
+            self.last_side_effectful_barrels = frontend_index.side_effectful_barrels.clone();
+        } else {
+            self.tsconfig_extends_rev.clear();
+            self.barrel_imports_by_importer.clear();
+            self.barrel_to_importers.clear();
+            self.last_side_effectful_barrels.clear();
+        }
         let base_hasher = self.build_base_hasher();
         let non_py_base_hasher = self.build_non_python_base_hasher();
         self.last_env_ref_digest = self.compute_env_ref_digest();
         let node_digests = self.build_all_node_hash_bytes();
 
-        // For graphs up to 4K files with >= 32 test files (<= 2 MiB temporary bitsets),
+        // For graphs up to 4K files with >= 32 test files (bounded by MAX_SCC_BITSET_BYTES),
         // compute SCC-condensed DAG bitset reachability once instead of O(T * (V + E)) BFS + sorts.
         let scc_reach = if num_files > 0 && num_files <= 4_096 && test_files.len() >= 32 {
-            Some(compute_scc_reachability_bitsets(&self.forward_adj))
+            compute_scc_reachability_bitsets(&self.forward_adj)
         } else {
             None
         };
 
         if test_files.len() >= 64 {
-            let workers = std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(4)
-                .clamp(2, 8);
+            let workers = crate::pressure::effective_parallel_workers(8).clamp(2, 8);
             let chunk_size = test_files.len().div_ceil(workers).max(1);
             let this_ref: &Self = self;
             let cf_ref = &conftests;
@@ -926,10 +956,12 @@ impl DependencyGraph {
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().expect("AST test hash worker panicked"))
+                    .filter_map(|h| h.join().ok())
                     .collect()
             });
+            let mut produced_tests = 0usize;
             for chunk in chunk_outcomes {
+                produced_tests = produced_tests.saturating_add(chunk.len());
                 for (test_path, ancestor_conftests, reachable_ids, dep_hash) in chunk {
                     self.conftest_for_test
                         .insert(test_path.clone(), ancestor_conftests);
@@ -938,8 +970,11 @@ impl DependencyGraph {
                     self.dep_hash_for_test.insert(test_path, dep_hash);
                 }
             }
+            if produced_tests < test_files.len() {
+                self.discovery_budget_exceeded = true;
+            }
         } else {
-            let mut visited_stamp = if scc_reach.is_none() {
+            let mut visited_stamp = if scc_reach.is_none() && !test_files.is_empty() {
                 vec![0u32; num_files]
             } else {
                 Vec::new()
@@ -1242,7 +1277,13 @@ impl DependencyGraph {
         let conftests = self.conftest_paths.clone();
         let base_hasher = self.build_base_hasher();
         let non_py_base_hasher = self.build_non_python_base_hasher();
-        let mut digest_cache: BTreeMap<(u32, bool), Vec<u8>> = BTreeMap::new();
+        let mut digest_cache: std::collections::HashMap<(u32, bool), Vec<u8>> =
+            std::collections::HashMap::new();
+        let full_env_digest = self
+            .files
+            .values()
+            .any(node_has_dynamic_env)
+            .then(compute_full_process_env_digest);
         let mut visited_stamp = vec![0u32; self.file_index_to_path.len()];
         let mut epoch = 0u32;
         let mut queue = VecDeque::new();
@@ -1290,7 +1331,14 @@ impl DependencyGraph {
                     let path = &self.file_index_to_path[id as usize];
                     self.files
                         .get(path)
-                        .map(|node| build_node_hash_bytes(path, node, is_self))
+                        .map(|node| {
+                            build_node_hash_bytes_with_env(
+                                path,
+                                node,
+                                is_self,
+                                full_env_digest.as_deref(),
+                            )
+                        })
                         .unwrap_or_default()
                 });
                 hasher.update(bytes);

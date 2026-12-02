@@ -1,4 +1,35 @@
+//! Layer: L6 | Domain: auto_healed
 use super::*;
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|win| win.eq_ignore_ascii_case(nb))
+}
+
+fn is_known_source_frame_ext(path: &str) -> bool {
+    path.ends_with(".py")
+        || path.ends_with(".rs")
+        || path.ends_with(".go")
+        || path.ends_with(".ts")
+        || path.ends_with(".tsx")
+        || path.ends_with(".js")
+        || path.ends_with(".jsx")
+        || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
+        || path.ends_with(".vue")
+        || path.ends_with(".svelte")
+        || path.ends_with(".cs")
+        || path.ends_with(".c")
+        || path.ends_with(".cpp")
+}
 
 /// Extracts structured failure locations (`file:line`, `assertion`, and noise-folded stack frames) from test output.
 pub fn extract_structured_failures(
@@ -12,7 +43,7 @@ pub fn extract_structured_failures(
     let mut detected_line = 1usize;
     let mut detected_msg = String::new();
 
-    for raw_line in output.lines() {
+    for raw_line in output.lines().take(4096) {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("E   ") && detected_msg.is_empty() {
             detected_msg = trimmed.trim_start_matches("E   ").trim().to_string();
@@ -24,12 +55,7 @@ pub fn extract_structured_failures(
             detected_msg = trimmed.to_string();
         }
         if let Some((left, right)) = trimmed.split_once(':')
-            && (left.ends_with(".py")
-                || left.ends_with(".rs")
-                || left.ends_with(".ts")
-                || left.ends_with(".tsx")
-                || left.ends_with(".js")
-                || left.ends_with(".go"))
+            && is_known_source_frame_ext(left)
             && !left.contains("node_modules")
             && !left.contains("site-packages")
         {
@@ -46,7 +72,10 @@ pub fn extract_structured_failures(
     }
     if detected_msg.is_empty() {
         detected_msg = "Test assertion failed".to_string();
+    } else if detected_msg.len() > 512 {
+        detected_msg = truncate_str(&detected_msg, 512);
     }
+    const MAX_STRUCTURED_FAILURES_PER_FILE: usize = 64;
     if failed_nodeids.is_empty() {
         failures.push(StructuredFailure {
             test_file: test_file.to_string(),
@@ -57,7 +86,7 @@ pub fn extract_structured_failures(
             user_frames,
         });
     } else {
-        for nid in failed_nodeids {
+        for nid in failed_nodeids.iter().take(MAX_STRUCTURED_FAILURES_PER_FILE) {
             failures.push(StructuredFailure {
                 test_file: test_file.to_string(),
                 nodeid: nid.clone(),
@@ -75,7 +104,10 @@ pub fn extract_structured_failures(
 /// and keeps only workspace-local user frames.
 pub fn fold_stack_trace_noise(output: &str) -> Vec<String> {
     let mut frames = Vec::new();
-    for line in output.lines() {
+    for line in output.lines().take(4096) {
+        if !line.contains(':') {
+            continue;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.contains("node_modules/")
@@ -87,14 +119,29 @@ pub fn fold_stack_trace_noise(output: &str) -> Vec<String> {
         {
             continue;
         }
-        if (trimmed.contains(".py:")
+        if trimmed.contains(".py:")
             || trimmed.contains(".rs:")
+            || trimmed.contains(".go:")
             || trimmed.contains(".ts:")
             || trimmed.contains(".tsx:")
-            || trimmed.contains(".go:"))
-            && frames.len() < 8
+            || trimmed.contains(".js:")
+            || trimmed.contains(".jsx:")
+            || trimmed.contains(".mjs:")
+            || trimmed.contains(".cjs:")
+            || trimmed.contains(".vue:")
+            || trimmed.contains(".svelte:")
+            || trimmed.contains(".cs:")
+            || trimmed.contains(".c:")
+            || trimmed.contains(".cpp:")
         {
-            frames.push(trimmed.to_string());
+            frames.push(if trimmed.len() > 256 {
+                truncate_str(trimmed, 256)
+            } else {
+                trimmed.to_string()
+            });
+            if frames.len() >= 8 {
+                break;
+            }
         }
     }
     frames
@@ -102,19 +149,26 @@ pub fn fold_stack_trace_noise(output: &str) -> Vec<String> {
 
 pub fn extract_missing_prerequisites(output: &str) -> Vec<String> {
     let mut prereqs = BTreeSet::new();
-    for line in output.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("skip")
-            && (lower.contains("env")
-                || lower.contains("url")
-                || lower.contains("database")
-                || lower.contains("redis")
-                || lower.contains("docker")
-                || lower.contains("token")
-                || lower.contains("key")
-                || lower.contains("requires"))
+    for line in output.lines().take(4096) {
+        if contains_ascii_ci(line, "skip")
+            && (contains_ascii_ci(line, "env")
+                || contains_ascii_ci(line, "url")
+                || contains_ascii_ci(line, "database")
+                || contains_ascii_ci(line, "redis")
+                || contains_ascii_ci(line, "docker")
+                || contains_ascii_ci(line, "token")
+                || contains_ascii_ci(line, "key")
+                || contains_ascii_ci(line, "requires"))
         {
-            prereqs.insert(line.trim().to_string());
+            let trimmed = line.trim();
+            prereqs.insert(if trimmed.len() > 256 {
+                truncate_str(trimmed, 256)
+            } else {
+                trimmed.to_string()
+            });
+            if prereqs.len() >= 16 {
+                break;
+            }
         }
     }
     prereqs.into_iter().take(8).collect()
@@ -122,6 +176,9 @@ pub fn extract_missing_prerequisites(output: &str) -> Vec<String> {
 
 pub fn clean_path_or_target(raw: &str) -> String {
     let mut s = raw.trim();
+    if s.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        return String::new();
+    }
     while s.len() >= 2
         && ((s.starts_with('`') && s.ends_with('`'))
             || (s.starts_with('"') && s.ends_with('"'))
@@ -138,9 +195,25 @@ pub fn clean_path_or_target(raw: &str) -> String {
             s = s[1..s.len() - 1].trim();
         }
     }
+    if let Some(rest) = s.strip_prefix("vscode-remote://")
+        && let Some((authority, path_rest)) = rest.split_once('/')
+    {
+        let prefix_ci = |hay: &str, pfx: &str| {
+            hay.len() >= pfx.len() && hay.is_char_boundary(pfx.len()) && hay[..pfx.len()].eq_ignore_ascii_case(pfx)
+        };
+        if prefix_ci(authority, "wsl+")
+            || prefix_ci(authority, "wsl%2b")
+            || prefix_ci(authority, "ssh-remote+")
+            || prefix_ci(authority, "dev-container+")
+        {
+            return format!("/{path_rest}");
+        }
+    }
     if let Some(rest) = s.strip_prefix("file://") {
-        let lower = rest.to_ascii_lowercase();
-        if (lower.starts_with("wsl.localhost/") || lower.starts_with("wsl$/"))
+        let prefix_ci = |hay: &str, pfx: &str| {
+            hay.len() >= pfx.len() && hay.is_char_boundary(pfx.len()) && hay[..pfx.len()].eq_ignore_ascii_case(pfx)
+        };
+        if (prefix_ci(rest, "wsl.localhost/") || prefix_ci(rest, "wsl$/"))
             && let Some((_, after_host)) = rest.split_once('/')
             && let Some((_, distro_rel)) = after_host.split_once('/')
         {
@@ -156,6 +229,20 @@ pub fn clean_path_or_target(raw: &str) -> String {
         && let Some((_, distro_rel)) = after_host.split_once('/')
     {
         return format!("/{distro_rel}");
+    }
+    if (s == "~" || s.starts_with("~/"))
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let home_str = home.to_string_lossy();
+        let home_trimmed = home_str.trim_end_matches('/');
+        if !home_trimmed.is_empty() {
+            if s == "~" {
+                return home_trimmed.to_string();
+            }
+            if let Some(rest) = s.strip_prefix("~/") {
+                return format!("{home_trimmed}/{rest}");
+            }
+        }
     }
     s.to_string()
 }
@@ -308,6 +395,127 @@ pub fn normalize_targets_for_root(root: &Path, raw_targets: &[String]) -> Vec<St
         .collect()
 }
 
+/// Rebases a target/file path when the caller specified a subdirectory `requested_dir`
+/// strictly inside the registered `workspace_root`.
+pub fn rebase_target_from_subdir(
+    workspace_root: &Path,
+    requested_dir: &Path,
+    raw: &str,
+) -> String {
+    if requested_dir == workspace_root || !requested_dir.starts_with(workspace_root) {
+        return raw.to_string();
+    }
+    let Ok(sub_rel_path) = requested_dir.strip_prefix(workspace_root) else {
+        return raw.to_string();
+    };
+    let sub_rel = sub_rel_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    if sub_rel.is_empty() {
+        return raw.to_string();
+    }
+
+    let cleaned = clean_path_or_target(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return raw.to_string();
+    }
+
+    let (raw_file_part, node_part) = if trimmed.contains("::") {
+        let (f_sub, n_sub) = split_target_file_and_node_on_disk(requested_dir, trimmed);
+        let f_sub_clean = strip_line_or_fragment_suffix(f_sub)
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if !f_sub_clean.is_empty() && requested_dir.join(&f_sub_clean).exists() {
+            (f_sub, n_sub)
+        } else {
+            split_target_file_and_node_on_disk(workspace_root, trimmed)
+        }
+    } else {
+        (trimmed, None)
+    };
+
+    let file_part = strip_line_or_fragment_suffix(raw_file_part);
+    let norm_slashes = file_part.replace('\\', "/");
+    let looks_windows_abs = norm_slashes.len() >= 2
+        && norm_slashes.as_bytes()[0].is_ascii_alphabetic()
+        && norm_slashes.as_bytes()[1] == b':';
+    if norm_slashes.starts_with('/') || looks_windows_abs {
+        return raw.to_string();
+    }
+
+    let format_with_node = |rel: String| -> String {
+        match node_part {
+            Some(node) if !node.is_empty() => format!("{rel}::{node}"),
+            _ => rel,
+        }
+    };
+
+    let trimmed_rel = norm_slashes.trim_start_matches("./").trim_end_matches('/');
+    if trimmed_rel.is_empty() || trimmed_rel == "." {
+        return format_with_node(sub_rel);
+    }
+
+    let has_dotdot = trimmed_rel.split('/').any(|seg| seg == "..");
+    if has_dotdot {
+        let joined = PathBuf::from(&sub_rel).join(trimmed_rel);
+        if let Some(norm_joined) = crate::ast_graph::normalize_lexical_rel(&joined) {
+            return format_with_node(norm_joined);
+        }
+        return raw.to_string();
+    }
+
+    // 1. Prefer target relative to the explicitly requested subdirectory if it exists there.
+    if requested_dir.join(trimmed_rel).exists() {
+        return format_with_node(format!("{sub_rel}/{trimmed_rel}"));
+    }
+
+    // 2. Avoid double-prefixing targets that are already workspace-root-relative.
+    if trimmed_rel == sub_rel || trimmed_rel.starts_with(&format!("{sub_rel}/")) {
+        return raw.to_string();
+    }
+
+    // 3. Preserve valid workspace-root-relative paths (e.g. sibling crate or root test dir).
+    if workspace_root.join(trimmed_rel).exists() {
+        return raw.to_string();
+    }
+
+    // 4. Preserve `<workspace_basename>/<rel>` paths that exist directly under `workspace_root`.
+    if let Some(root_name) = workspace_root.file_name().and_then(|n| n.to_str())
+        && !root_name.is_empty()
+        && let Some(stripped_base) = trimmed_rel.strip_prefix(&format!("{root_name}/"))
+        && !stripped_base.is_empty()
+        && workspace_root.join(stripped_base).exists()
+    {
+        return raw.to_string();
+    }
+
+    // 5. Non-existent relative path: rebase path-like targets (contains `/` or file extension)
+    // under `sub_rel`, while leaving bare single tokens (e.g. Cargo package names) untouched.
+    if trimmed_rel.contains('/') || trimmed_rel.contains('.') {
+        return format_with_node(format!("{sub_rel}/{trimmed_rel}"));
+    }
+
+    raw.to_string()
+}
+
+pub fn rebase_targets_from_subdir(
+    workspace_root: &Path,
+    requested_dir: &Path,
+    raw_targets: &[String],
+) -> Vec<String> {
+    if requested_dir == workspace_root || !requested_dir.starts_with(workspace_root) {
+        return raw_targets.to_vec();
+    }
+    raw_targets
+        .iter()
+        .map(|raw| rebase_target_from_subdir(workspace_root, requested_dir, raw))
+        .collect()
+}
+
 pub fn compact_passed_delta_stdout(raw: &str) -> String {
     let mut kept = Vec::new();
     for line in raw.lines() {
@@ -385,59 +593,58 @@ pub(super) fn format_xml_attr(value: &str) -> String {
 
 /// Formats a `TestRunResponse` as a standard JUnit XML report (`--report-format=junit`).
 pub fn format_junit_xml_report(resp: &TestRunResponse) -> String {
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-    xml.push_str(&format!(
-        "<testsuites tests=\"{}\" failures=\"{}\" skipped=\"{}\" errors=\"{}\" time=\"{:.3}\">\n",
+    use std::fmt::Write as _;
+
+    let total_files = resp.cached_files.len() + resp.executed_files.len();
+    let mut xml = String::with_capacity(256 + total_files * 192);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    let _ = writeln!(
+        xml,
+        "<testsuites tests=\"{}\" failures=\"{}\" skipped=\"{}\" errors=\"{}\" time=\"{:.3}\">",
         resp.passed + resp.failed + resp.skipped + resp.errors,
         resp.failed,
         resp.skipped,
         resp.errors,
         resp.duration_ms as f64 / 1000.0
-    ));
+    );
     for f in resp.cached_files.iter().chain(resp.executed_files.iter()) {
         let escaped_file = format_xml_attr(&f.test_file);
-        xml.push_str(&format!(
-            "  <testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" skipped=\"{}\" errors=\"{}\" time=\"{:.3}\">\n",
+        let secs = f.duration_ms as f64 / 1000.0;
+        let _ = writeln!(
+            xml,
+            "  <testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" skipped=\"{}\" errors=\"{}\" time=\"{:.3}\">",
             escaped_file,
             f.passed + f.failed + f.skipped + f.errors,
             f.failed,
             f.skipped,
             f.errors,
-            f.duration_ms as f64 / 1000.0
-        ));
+            secs
+        );
         if f.failed_nodeids.is_empty() {
             match f.outcome {
                 TestOutcome::Skipped => {
-                    xml.push_str(&format!(
-                        "    <testcase classname=\"{}\" name=\"{}\" time=\"{:.3}\">\n      <skipped />\n    </testcase>\n",
-                        escaped_file,
-                        escaped_file,
-                        f.duration_ms as f64 / 1000.0
-                    ));
+                    let _ = writeln!(
+                        xml,
+                        "    <testcase classname=\"{escaped_file}\" name=\"{escaped_file}\" time=\"{secs:.3}\">\n      <skipped />\n    </testcase>"
+                    );
                 }
                 TestOutcome::Error => {
-                    xml.push_str(&format!(
-                        "    <testcase classname=\"{}\" name=\"{}\" time=\"{:.3}\">\n      <error message=\"test error\" />\n    </testcase>\n",
-                        escaped_file,
-                        escaped_file,
-                        f.duration_ms as f64 / 1000.0
-                    ));
+                    let _ = writeln!(
+                        xml,
+                        "    <testcase classname=\"{escaped_file}\" name=\"{escaped_file}\" time=\"{secs:.3}\">\n      <error message=\"test error\" />\n    </testcase>"
+                    );
                 }
                 TestOutcome::Failed => {
-                    xml.push_str(&format!(
-                        "    <testcase classname=\"{}\" name=\"{}\" time=\"{:.3}\">\n      <failure message=\"test failed\" />\n    </testcase>\n",
-                        escaped_file,
-                        escaped_file,
-                        f.duration_ms as f64 / 1000.0
-                    ));
+                    let _ = writeln!(
+                        xml,
+                        "    <testcase classname=\"{escaped_file}\" name=\"{escaped_file}\" time=\"{secs:.3}\">\n      <failure message=\"test failed\" />\n    </testcase>"
+                    );
                 }
                 TestOutcome::Passed => {
-                    xml.push_str(&format!(
-                        "    <testcase classname=\"{}\" name=\"{}\" time=\"{:.3}\" />\n",
-                        escaped_file,
-                        escaped_file,
-                        f.duration_ms as f64 / 1000.0
-                    ));
+                    let _ = writeln!(
+                        xml,
+                        "    <testcase classname=\"{escaped_file}\" name=\"{escaped_file}\" time=\"{secs:.3}\" />"
+                    );
                 }
             }
         } else {
@@ -448,13 +655,10 @@ pub fn format_junit_xml_report(resp: &TestRunResponse) -> String {
                 } else {
                     "<failure message=\"test failed\" />"
                 };
-                xml.push_str(&format!(
-                    "    <testcase classname=\"{}\" name=\"{}\" time=\"{:.3}\">\n      {}\n    </testcase>\n",
-                    escaped_file,
-                    escaped_nid,
-                    f.duration_ms as f64 / 1000.0,
-                    tag
-                ));
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"{escaped_file}\" name=\"{escaped_nid}\" time=\"{secs:.3}\">\n      {tag}\n    </testcase>"
+                );
             }
         }
         xml.push_str("  </testsuite>\n");
@@ -709,7 +913,7 @@ pub(super) fn parse_junit_xml_per_file(
         let Some(tag_end) = find_xml_tag_end(xml, start) else {
             break;
         };
-        let self_closing = xml[..tag_end].ends_with('/');
+        let self_closing = xml[start..tag_end].trim_end().ends_with('/');
         let header = &xml[start..=tag_end];
 
         let file_attr = extract_xml_attr(header, "file");
@@ -717,6 +921,8 @@ pub(super) fn parse_junit_xml_per_file(
         let name_attr = extract_xml_attr(header, "name").unwrap_or_default();
         let time_secs: f64 = extract_xml_attr(header, "time")
             .and_then(|t| t.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.min(86_400.0))
             .unwrap_or(0.0);
 
         let body = if self_closing {
@@ -817,11 +1023,42 @@ pub(super) fn unescape_xml_entities(raw: &str) -> String {
     if !raw.contains('&') {
         return raw.to_string();
     }
-    raw.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = bytes[i + 1..].iter().take(12).position(|&b| b == b';')
+        {
+            let entity = &raw[i + 1..i + 1 + rel_semi];
+            let decoded_char = match entity {
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                i += rel_semi + 2;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub(super) fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
@@ -914,3 +1151,16 @@ pub(super) fn match_testcase_to_file(
 }
 
 
+
+#[cfg(test)]
+mod bori_nl_oracle_mod_a66e48b6 {
+    #[allow(unused_imports)]
+    use super::*;
+
+    #[test]
+    fn bori_nl_oracle_case_a66e48b6() {
+        assert_eq!(crate::runner::clean_path_or_target("tests/a.py\0evil"), "");
+        assert_eq!(crate::runner::clean_path_or_target("tests/a.py\nevil"), "");
+        assert_eq!(crate::runner::clean_path_or_target("`tests/a.py`"), "tests/a.py");
+    }
+}

@@ -8,14 +8,17 @@ pub(super) fn ancestor_conftests_for(test_path: &str, conftests: &BTreeSet<Strin
                 continue;
             }
             let scope = conftest_scope_dir(cf);
-            if scope.is_empty() || test_path.starts_with(&format!("{scope}/")) {
+            if scope.is_empty()
+                || (test_path.starts_with(scope.as_str())
+                    && test_path.as_bytes().get(scope.len()) == Some(&b'/'))
+            {
                 result.push(cf.clone());
             }
         }
         return result;
     }
     if test_path.ends_with(".rs") {
-        let mut prefix = String::new();
+        let mut prefix = String::with_capacity(test_path.len() + 16);
         let parent = Path::new(test_path)
             .parent()
             .unwrap_or_else(|| Path::new(""));
@@ -27,13 +30,13 @@ pub(super) fn ancestor_conftests_for(test_path: &str, conftests: &BTreeSet<Strin
                     prefix.push('/');
                 }
                 prefix.push_str(seg);
-                for cand in [
-                    format!("{prefix}/common/mod.rs"),
-                    format!("{prefix}/common.rs"),
-                ] {
-                    if conftests.contains(&cand) && cand != test_path {
-                        result.push(cand);
+                let base_len = prefix.len();
+                for suffix in ["/common/mod.rs", "/common.rs"] {
+                    prefix.push_str(suffix);
+                    if conftests.contains(prefix.as_str()) && prefix != test_path {
+                        result.push(prefix.clone());
                     }
+                    prefix.truncate(base_len);
                 }
             }
         }
@@ -42,7 +45,7 @@ pub(super) fn ancestor_conftests_for(test_path: &str, conftests: &BTreeSet<Strin
     if conftests.contains("conftest.py") {
         result.push("conftest.py".to_string());
     }
-    let mut prefix = String::new();
+    let mut prefix = String::with_capacity(test_path.len() + 16);
     let parent = Path::new(test_path)
         .parent()
         .unwrap_or_else(|| Path::new(""));
@@ -54,10 +57,12 @@ pub(super) fn ancestor_conftests_for(test_path: &str, conftests: &BTreeSet<Strin
                 prefix.push('/');
             }
             prefix.push_str(seg);
-            let candidate = format!("{prefix}/conftest.py");
-            if conftests.contains(&candidate) {
-                result.push(candidate);
+            let base_len = prefix.len();
+            prefix.push_str("/conftest.py");
+            if conftests.contains(prefix.as_str()) {
+                result.push(prefix.clone());
             }
+            prefix.truncate(base_len);
         }
     }
     result
@@ -83,25 +88,43 @@ pub(super) fn is_provider_applicable(provider_path: &str, consumer_path: &str) -
         .parent()
         .map(normalize_rel_str)
         .unwrap_or_default();
-    parent.is_empty() || consumer_path.starts_with(&format!("{parent}/"))
+    parent.is_empty()
+        || (consumer_path.starts_with(parent.as_str())
+            && consumer_path.as_bytes().get(parent.len()) == Some(&b'/'))
 }
 
 pub(super) fn extract_package_export_targets(val: &serde_json::Value) -> Vec<String> {
+    const MAX_EXPORT_DEPTH: usize = 32;
+    const MAX_EXPORT_TARGETS: usize = 512;
     let mut out = Vec::new();
-    pub(super) fn visit(val: &serde_json::Value, out: &mut Vec<String>) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    fn visit(
+        val: &serde_json::Value,
+        depth: usize,
+        out: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if depth > MAX_EXPORT_DEPTH || out.len() >= MAX_EXPORT_TARGETS {
+            return;
+        }
         match val {
             serde_json::Value::String(s) => {
                 // Preserve leading `./` so subpath imports (`"#util": "./utils"` vs `"#util": "@org/util"`)
                 // never confuse a local relative target with a bare workspace package specifier.
                 let clean = s.trim();
-                if !clean.is_empty() && !clean.ends_with(".d.ts") && !out.iter().any(|e| e == clean)
+                if !clean.is_empty()
+                    && !clean.ends_with(".d.ts")
+                    && seen.insert(clean.to_string())
                 {
                     out.push(clean.to_string());
                 }
             }
             serde_json::Value::Array(arr) => {
                 for item in arr {
-                    visit(item, out);
+                    if out.len() >= MAX_EXPORT_TARGETS {
+                        break;
+                    }
+                    visit(item, depth + 1, out, seen);
                 }
             }
             serde_json::Value::Object(map) => {
@@ -109,13 +132,16 @@ pub(super) fn extract_package_export_targets(val: &serde_json::Value) -> Vec<Str
                     if k == "types" {
                         continue;
                     }
-                    visit(sub, out);
+                    if out.len() >= MAX_EXPORT_TARGETS {
+                        break;
+                    }
+                    visit(sub, depth + 1, out, seen);
                 }
             }
             _ => {}
         }
     }
-    visit(val, &mut out);
+    visit(val, 0, &mut out, &mut seen);
     out
 }
 
@@ -1022,7 +1048,12 @@ pub(super) fn parse_manifest_metadata(text: &str, file_name: &str) -> ParsedPyth
         for setup_prop in ["setupFiles", "setupFilesAfterEnv"] {
             if let Some(setup_rhs) = extract_prop_rhs(&cleaned_cfg, setup_prop) {
                 let trimmed_s = setup_rhs.trim();
-                let add_setup_entry = |raw_expr: &str, parsed: &mut ParsedPythonFile| {
+                let mut seen_setup_mods: std::collections::HashSet<String> = parsed
+                    .imports
+                    .iter()
+                    .map(|imp| imp.module.clone())
+                    .collect();
+                let mut add_setup_entry = |raw_expr: &str, parsed: &mut ParsedPythonFile| {
                     let norm_expr = raw_expr.trim().replace("<rootDir>/", "./");
                     if let Some(p) = extract_vite_static_path_expr(&norm_expr) {
                         let rel_mod = if p.starts_with("./") || p.starts_with("../") {
@@ -1030,13 +1061,12 @@ pub(super) fn parse_manifest_metadata(text: &str, file_name: &str) -> ParsedPyth
                         } else {
                             format!("./{p}")
                         };
-                        let imp = ImportSpec {
-                            level: 0,
-                            module: rel_mod,
-                            symbols: Vec::new(),
-                        };
-                        if !parsed.imports.contains(&imp) {
-                            parsed.imports.push(imp);
+                        if seen_setup_mods.insert(rel_mod.clone()) {
+                            parsed.imports.push(ImportSpec {
+                                level: 0,
+                                module: rel_mod,
+                                symbols: Vec::new(),
+                            });
                         }
                     } else if !norm_expr.is_empty() {
                         parsed.defined_symbols.push("fe_dynamic_import".to_string());

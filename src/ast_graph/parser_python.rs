@@ -1,5 +1,41 @@
 use super::*;
 
+struct PyAliasSet<'a, T: Copy + PartialEq> {
+    defaults: &'a [T],
+    extra: Vec<T>,
+}
+
+impl<'a, T: Copy + PartialEq> PyAliasSet<'a, T> {
+    const fn from_static(defaults: &'a [T]) -> Self {
+        Self {
+            defaults,
+            extra: Vec::new(),
+        }
+    }
+
+    const fn new() -> Self {
+        Self {
+            defaults: &[],
+            extra: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, value: T) -> bool {
+        self.defaults.contains(&value) || self.extra.contains(&value)
+    }
+
+    #[inline]
+    fn insert(&mut self, value: T) -> bool {
+        if self.contains(value) {
+            false
+        } else {
+            self.extra.push(value);
+            true
+        }
+    }
+}
+
 /// Parses a Python source file to extract imports, test symbols, pytest fixtures, defined symbols, and data file references.
 pub fn parse_python_source(source: &str) -> ParsedPythonFile {
     let default_patterns = ["test_*".to_string()];
@@ -10,7 +46,7 @@ pub fn parse_python_source_with_patterns(
     source: &str,
     test_function_patterns: &[String],
 ) -> ParsedPythonFile {
-    let (tokens, token_indents) = tokenize_python_with_indents(source);
+    let (tokens, token_indents, lex_depth_exceeded) = tokenize_python_with_indents_checked(source);
     let mut imports = BTreeSet::new();
     let mut type_checking_imports = BTreeSet::new();
     let mut env_vars = BTreeSet::new();
@@ -21,6 +57,10 @@ pub fn parse_python_source_with_patterns(
     let mut data_refs = BTreeSet::new();
     let mut markers = BTreeSet::new();
     let mut module_markers = BTreeSet::new();
+    if lex_depth_exceeded {
+        // Fail closed for caching whenever nested f-string depth exceeded our lexer recursion cap.
+        defined_symbols.insert("py_dynamic_import".to_string());
+    }
 
     let mut has_top_level_non_import = false;
     {
@@ -53,8 +93,15 @@ pub fn parse_python_source_with_patterns(
                             // such as `__all__ = register()`!).
                             let mut rhs = k + 2;
                             let mut bdepth = 0usize;
+                            let mut scanned = 0usize;
+                            const MAX_PURE_ALL_RHS_TOKENS: usize = 8192;
                             let mut pure_rhs = rhs < tokens.len();
                             while rhs < tokens.len() {
+                                scanned += 1;
+                                if scanned > MAX_PURE_ALL_RHS_TOKENS {
+                                    pure_rhs = false;
+                                    break;
+                                }
                                 match &tokens[rhs] {
                                     PyToken::Newline if bdepth == 0 => break,
                                     PyToken::LBracket | PyToken::LParen => {
@@ -108,26 +155,26 @@ pub fn parse_python_source_with_patterns(
     // Track local aliases for `os.getenv`/`os.getenvb`, `os.environ`/`os.environb`, dynamic
     // import helpers, AND `pathlib.Path`/`open` constructors (including parenthesized RHS like
     // `read_env = (os.getenv)` and type-annotated assignments `p: Path = Path(...)`).
-    let mut os_mod_names: BTreeSet<&str> = BTreeSet::from(["os"]);
-    let mut importlib_mod_names: BTreeSet<&str> = BTreeSet::from(["importlib"]);
-    let mut getenv_names: BTreeSet<&str> = BTreeSet::from(["getenv", "getenvb"]);
-    let mut environ_names: BTreeSet<&str> = BTreeSet::from(["environ", "environb"]);
-    let mut import_fn_names: BTreeSet<&str> =
-        BTreeSet::from(["import_module", "importorskip", "__import__"]);
-    let mut dunder_import_fn_names: BTreeSet<&str> = BTreeSet::from(["__import__"]);
-    let mut path_ctor_names: BTreeSet<&str> =
-        BTreeSet::from(["Path", "PurePath", "PosixPath", "WindowsPath"]);
-    let mut open_fn_names: BTreeSet<&str> = BTreeSet::from(["open", "open_code"]);
-    let mut get_exec_path_names: BTreeSet<&str> = BTreeSet::from(["get_exec_path"]);
-    let mut subprocess_mod_names: BTreeSet<&str> = BTreeSet::from(["subprocess"]);
-    let mut shutil_mod_names: BTreeSet<&str> = BTreeSet::from(["shutil"]);
-    let mut asyncio_mod_names: BTreeSet<&str> = BTreeSet::from(["asyncio"]);
-    let mut os_path_mod_names: BTreeSet<&str> = BTreeSet::from(["path", "posixpath", "ntpath"]);
-    let mut pathlib_mod_names: BTreeSet<&str> = BTreeSet::from(["pathlib"]);
-    let mut io_mod_names: BTreeSet<&str> = BTreeSet::from(["io", "builtins"]);
-    let mut subprocess_fn_names: BTreeSet<&str> = BTreeSet::new();
-    let mut shutil_fn_names: BTreeSet<&str> = BTreeSet::new();
-    let mut dynamic_io_fn_names: BTreeSet<&str> = BTreeSet::from([
+    let mut os_mod_names = PyAliasSet::from_static(&["os"]);
+    let mut importlib_mod_names = PyAliasSet::from_static(&["importlib"]);
+    let mut getenv_names = PyAliasSet::from_static(&["getenv", "getenvb"]);
+    let mut environ_names = PyAliasSet::from_static(&["environ", "environb"]);
+    let mut import_fn_names =
+        PyAliasSet::from_static(&["import_module", "importorskip", "__import__"]);
+    let mut dunder_import_fn_names = PyAliasSet::from_static(&["__import__"]);
+    let mut path_ctor_names =
+        PyAliasSet::from_static(&["Path", "PurePath", "PosixPath", "WindowsPath"]);
+    let mut open_fn_names = PyAliasSet::from_static(&["open", "open_code"]);
+    let mut get_exec_path_names = PyAliasSet::from_static(&["get_exec_path"]);
+    let mut subprocess_mod_names = PyAliasSet::from_static(&["subprocess"]);
+    let mut shutil_mod_names = PyAliasSet::from_static(&["shutil"]);
+    let mut asyncio_mod_names = PyAliasSet::from_static(&["asyncio"]);
+    let mut os_path_mod_names = PyAliasSet::from_static(&["path", "posixpath", "ntpath"]);
+    let mut pathlib_mod_names = PyAliasSet::from_static(&["pathlib"]);
+    let mut io_mod_names = PyAliasSet::from_static(&["io", "builtins"]);
+    let mut subprocess_fn_names = PyAliasSet::new();
+    let mut shutil_fn_names = PyAliasSet::new();
+    let mut dynamic_io_fn_names = PyAliasSet::from_static(&[
         "chdir",
         "fchdir",
         "popen",
@@ -2821,15 +2868,15 @@ pub fn parse_python_source_with_patterns(
                                                 } else if pdepth == 1 && bdepth == 0 {
                                                     // Bare string `fromlist="ab"` iterates over
                                                     // individual characters (`pkg.a`, `pkg.b`) in Python!
-                                                    if joined.is_empty() {
+                                                    if joined.is_empty() || joined.len() > 512 {
                                                         dynamic_fromlist = true;
                                                     } else {
                                                         for ch in joined.chars() {
                                                             if ch == '*' || (!ch.is_alphanumeric() && ch != '_') {
                                                                 dynamic_fromlist = true;
-                                                            } else {
-                                                                fromlist_syms.push(ch.to_string());
+                                                                break;
                                                             }
+                                                            fromlist_syms.push(ch.to_string());
                                                         }
                                                     }
                                                 } else if !joined.is_empty() && joined != "*" {

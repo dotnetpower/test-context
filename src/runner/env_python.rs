@@ -19,6 +19,27 @@ pub(super) fn environment_fingerprint_with_python(
     environment_fingerprint_from_parts(spec, include_python, has_rs_files, &rs_tc_dirs, &cargo_cfg_cands)
 }
 
+fn sha256_file_bounded_hex(path: &Path, max_bytes: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut remaining = max_bytes;
+    while remaining > 0 {
+        let want = (buf.len() as u64).min(remaining) as usize;
+        match std::io::Read::read(&mut f, &mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                remaining -= n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
 pub(super) fn environment_fingerprint_from_parts(
     spec: &Spec,
     include_python: bool,
@@ -26,6 +47,42 @@ pub(super) fn environment_fingerprint_from_parts(
     rs_tc_dirs: &[PathBuf],
     cargo_cfg_cands: &BTreeSet<PathBuf>,
 ) -> String {
+    const BASE_ENV_KEYS: &[&str] = &[
+        "TZ",
+        "LANG",
+        "LC_ALL",
+        "RUSTC",
+        "RUSTC_BOOTSTRAP",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTDOC",
+        "RUSTDOCFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS",
+        "RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "CARGO_TARGET_DIR",
+        "NODE_ENV",
+    ];
+    const PY_ENV_KEYS: &[&str] = &[
+        "PYTHONPATH",
+        "PYTHONHASHSEED",
+        "PYTHONOPTIMIZE",
+        "PYTHONNOUSERSITE",
+        "PYTHONUSERBASE",
+        "PYTHONUTF8",
+        "PYTHONCOERCECLOCALE",
+        "PYTHONWARNINGS",
+        "PYTHONDEVMODE",
+        "PYTHONFAULTHANDLER",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONSAFEPATH",
+        "PYTHONIOENCODING",
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ];
     let (pytest_sig, runtime_identity, plugins) = if include_python {
         let pytest_cmd = spec.effective_pytest_cmd();
         let (ident, plugs) = python_runtime_identity(spec);
@@ -37,7 +94,7 @@ pub(super) fn environment_fingerprint_from_parts(
             Vec::new(),
         )
     };
-    let mut evidence = Vec::new();
+    let mut evidence = Vec::with_capacity(4096);
     evidence.extend_from_slice(b"tctx-env-v4\n");
     evidence.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
     evidence.push(b'\n');
@@ -67,13 +124,8 @@ pub(super) fn environment_fingerprint_from_parts(
                 evidence.extend_from_slice(target.to_string_lossy().as_bytes());
             }
             evidence.push(b':');
-            if let Ok(mut f) = std::fs::File::open(cand) {
-                let mut buf = Vec::new();
-                let _ = std::io::Read::read_to_end(
-                    &mut std::io::Read::take(&mut f, 1024 * 1024),
-                    &mut buf,
-                );
-                evidence.extend_from_slice(sha256_hex(&buf).as_bytes());
+            if let Some(digest) = sha256_file_bounded_hex(cand, 1024 * 1024) {
+                evidence.extend_from_slice(digest.as_bytes());
             } else {
                 evidence.extend_from_slice(b"unreadable");
             }
@@ -88,37 +140,14 @@ pub(super) fn environment_fingerprint_from_parts(
         evidence.extend_from_slice(b"cargo-ext:");
         evidence.extend_from_slice(ext_cfg.to_string_lossy().as_bytes());
         evidence.push(b'=');
-        if let Ok(mut f) = std::fs::File::open(&ext_cfg) {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(
-                &mut std::io::Read::take(&mut f, 1024 * 1024),
-                &mut buf,
-            );
-            evidence.extend_from_slice(sha256_hex(&buf).as_bytes());
+        if let Some(digest) = sha256_file_bounded_hex(&ext_cfg, 1024 * 1024) {
+            evidence.extend_from_slice(digest.as_bytes());
         } else {
             evidence.extend_from_slice(b"unreadable");
         }
         evidence.push(b'\n');
     }
 
-    let mut env_keys = vec![
-        "TZ".to_string(),
-        "LANG".to_string(),
-        "LC_ALL".to_string(),
-        "RUSTC".to_string(),
-        "RUSTC_BOOTSTRAP".to_string(),
-        "RUSTC_WRAPPER".to_string(),
-        "RUSTC_WORKSPACE_WRAPPER".to_string(),
-        "RUSTDOC".to_string(),
-        "RUSTDOCFLAGS".to_string(),
-        "CARGO_ENCODED_RUSTDOCFLAGS".to_string(),
-        "RUSTFLAGS".to_string(),
-        "CARGO_BUILD_RUSTFLAGS".to_string(),
-        "CARGO_ENCODED_RUSTFLAGS".to_string(),
-        "CARGO_BUILD_TARGET".to_string(),
-        "CARGO_TARGET_DIR".to_string(),
-        "NODE_ENV".to_string(),
-    ];
     if has_rs_files {
         fingerprint_runner_cmd(&mut evidence, "cargo_runner_cmd", &spec.effective_cargo_cmd());
         // Fingerprint all active `CARGO_TARGET_*_{RUSTFLAGS,LINKER,RUNNER}` AND `CARGO_PROFILE_*`
@@ -126,12 +155,14 @@ pub(super) fn environment_fingerprint_from_parts(
         // and any nested crate with its own toolchain.
         let mut cargo_override_envs: BTreeMap<String, String> = BTreeMap::new();
         for (k, v) in std::env::vars_os() {
-            let ks = k.to_string_lossy();
+            let Some(ks) = k.to_str() else {
+                continue;
+            };
             let is_target_override = ks.starts_with("CARGO_TARGET_")
                 && (ks.ends_with("_RUSTFLAGS") || ks.ends_with("_LINKER") || ks.ends_with("_RUNNER"));
             let is_profile_override = ks.starts_with("CARGO_PROFILE_");
             if is_target_override || is_profile_override {
-                cargo_override_envs.insert(ks.into_owned(), sha256_hex(v.as_encoded_bytes()));
+                cargo_override_envs.insert(ks.to_owned(), sha256_hex(v.as_encoded_bytes()));
             }
         }
         for (ks, digest) in cargo_override_envs {
@@ -149,27 +180,11 @@ pub(super) fn environment_fingerprint_from_parts(
             evidence.push(b'\n');
         }
     }
+    let mut env_keys: Vec<std::borrow::Cow<'static, str>> =
+        Vec::with_capacity(BASE_ENV_KEYS.len() + if include_python { PY_ENV_KEYS.len() } else { 0 });
+    env_keys.extend(BASE_ENV_KEYS.iter().copied().map(std::borrow::Cow::Borrowed));
     if include_python {
-        for py_key in [
-            "PYTHONPATH",
-            "PYTHONHASHSEED",
-            "PYTHONOPTIMIZE",
-            "PYTHONNOUSERSITE",
-            "PYTHONUSERBASE",
-            "PYTHONUTF8",
-            "PYTHONCOERCECLOCALE",
-            "PYTHONWARNINGS",
-            "PYTHONDEVMODE",
-            "PYTHONFAULTHANDLER",
-            "PYTHONDONTWRITEBYTECODE",
-            "PYTHONSAFEPATH",
-            "PYTHONIOENCODING",
-            "PYTEST_ADDOPTS",
-            "PYTEST_PLUGINS",
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
-        ] {
-            env_keys.push(py_key.to_string());
-        }
+        env_keys.extend(PY_ENV_KEYS.iter().copied().map(std::borrow::Cow::Borrowed));
     }
     if let Some(extra) = std::env::var_os("TCTX_ENV_KEYS") {
         env_keys.extend(
@@ -183,15 +198,15 @@ pub(super) fn environment_fingerprint_from_parts(
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 })
-                .map(ToOwned::to_owned),
+                .map(|s| std::borrow::Cow::Owned(s.to_owned())),
         );
     }
-    env_keys.sort();
+    env_keys.sort_unstable();
     env_keys.dedup();
     for key in env_keys {
         evidence.extend_from_slice(key.as_bytes());
         evidence.push(b'=');
-        if let Some(value) = std::env::var_os(&key) {
+        if let Some(value) = std::env::var_os(key.as_ref()) {
             evidence.extend_from_slice(sha256_hex(value.to_string_lossy().as_bytes()).as_bytes());
         }
         evidence.push(b'\n');
@@ -412,6 +427,20 @@ pub(super) fn stamp_plugin_locs_digest(locs: &[PathBuf]) -> Option<String> {
                     if count > 2048 {
                         return None;
                     }
+                    // Reuse already-fetched `symlink_metadata` (`em`) instead of issuing a second `stat` syscall.
+                    #[cfg(unix)]
+                    let stamp = {
+                        use std::os::unix::fs::MetadataExt;
+                        crate::ast_graph::FileStamp {
+                            mtime_sec: em.mtime(),
+                            mtime_nsec: em.mtime_nsec(),
+                            size: em.len(),
+                            ino: em.ino(),
+                            ctime_sec: em.ctime(),
+                            ctime_nsec: em.ctime_nsec(),
+                        }
+                    };
+                    #[cfg(not(unix))]
                     let stamp = file_stamp(&ep)?;
                     entries.insert(ep, stamp);
                 }
@@ -631,37 +660,48 @@ pub(super) fn python_runtime_identity(spec: &Spec) -> (String, Vec<String>) {
         compute_python_runtime_cache_key(spec);
     let cache = PYTHON_RUNTIME_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     DISK_LOADED.get_or_init(|| {
+        const MAX_PY_RUNTIME_CACHE_BYTES: u64 = 4 * 1024 * 1024;
         if let Ok(state_dir) = crate::catalog::state_dir()
-            && let Ok(bytes) = std::fs::read(state_dir.join("python-runtime-cache.json"))
-            && let Ok(persisted) =
-                serde_json::from_slice::<BTreeMap<String, PersistedPythonRuntime>>(&bytes)
+            && let Ok(file) = std::fs::File::open(state_dir.join("python-runtime-cache.json"))
         {
-            let mut guard = cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let now_ms = now_unix_ms();
-            let now = Instant::now();
-            for (k, v) in persisted {
-                let age_ms = now_ms.saturating_sub(v.updated_unix_ms);
-                // Honor persisted expiry across restarts instead of resetting TTL to 1 hour.
-                if age_ms >= 3_600_000 {
-                    continue;
-                }
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            if file
+                .take(MAX_PY_RUNTIME_CACHE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && (bytes.len() as u64) <= MAX_PY_RUNTIME_CACHE_BYTES
+                && let Ok(persisted) =
+                    serde_json::from_slice::<BTreeMap<String, PersistedPythonRuntime>>(&bytes)
+            {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now_ms = now_unix_ms();
+                let now = Instant::now();
+                for (k, v) in persisted.into_iter().take(256) {
+                    let age_ms = now_ms.saturating_sub(v.updated_unix_ms);
+                    // Honor persisted expiry across restarts instead of resetting TTL to 1 hour.
+                    // Also drop previously uncacheable entries so upgraded daemons re-probe cleanly.
+                    if age_ms >= 3_600_000 || v.identity.contains(PY_ENV_UNCACHEABLE_SENTINEL) {
+                        continue;
+                    }
                 let captured = now
                     .checked_sub(Duration::from_millis(age_ms))
                     .unwrap_or(now);
-                guard.entry(k).or_insert(CachedPythonRuntime {
-                    captured,
-                    captured_unix_ms: v.updated_unix_ms,
-                    identity: v.identity,
-                    plugins: v.plugins,
-                    has_editable_plugins: v.has_editable_plugins,
-                    plugin_locs: v.plugin_locs,
-                    plugin_loc_digest: v.plugin_loc_digest,
-                    sys_path_dirs: v.sys_path_dirs,
-                    sys_path_digest: v.sys_path_digest,
-                    missing_pth_paths: v.missing_pth_paths,
-                });
+                    guard.entry(k).or_insert(CachedPythonRuntime {
+                        captured,
+                        captured_unix_ms: v.updated_unix_ms,
+                        identity: v.identity,
+                        plugins: v.plugins,
+                        has_editable_plugins: v.has_editable_plugins,
+                        plugin_locs: v.plugin_locs,
+                        plugin_loc_digest: v.plugin_loc_digest,
+                        sys_path_dirs: v.sys_path_dirs,
+                        sys_path_digest: v.sys_path_digest,
+                        missing_pth_paths: v.missing_pth_paths,
+                    });
+                }
             }
         }
     });
@@ -697,7 +737,7 @@ pub(super) fn python_runtime_identity(spec: &Spec) -> (String, Vec<String>) {
         "sp_locs=set()\n",
         "def _dir_sig(root_dir):\n",
         "  global uncacheable\n",
-        "  h=hashlib.sha256(); cnt=0; tot=0\n",
+        "  h=hashlib.sha256(); cnt=0; tot=0; stat_only=False\n",
         "  for dp,dns,fns in os.walk(root_dir):\n",
         "    kept=[]\n",
         "    for d in sorted(dns):\n",
@@ -715,12 +755,17 @@ pub(super) fn python_runtime_identity(spec: &Spec) -> (String, Vec<String>) {
         "      if os.path.islink(fp): uncacheable=True; return '__TCTX_PY_UNCACHEABLE__'\n",
         "      rel=os.path.relpath(fp,root_dir).replace('\\\\','/')\n",
         "      cnt+=1\n",
-        "      if cnt>2048: uncacheable=True; return '__TCTX_PY_UNCACHEABLE__'\n",
+        "      if cnt>50000: uncacheable=True; return '__TCTX_PY_UNCACHEABLE__'\n",
         "      try:\n",
-        "        with open(fp,'rb') as f: data=f.read(4194305)\n",
-        "        tot+=len(data)\n",
-        "        if len(data)>4194304 or tot>33554432: uncacheable=True; return '__TCTX_PY_UNCACHEABLE__'\n",
-        "        h.update(b'F'); h.update(rel.encode('utf-8','surrogateescape')); h.update(b'\\0'); h.update(data); h.update(b'\\0')\n",
+        "        st=os.stat(fp)\n",
+        "        if not stat_only and cnt<=2048 and st.st_size<=4194304 and tot+st.st_size<=33554432:\n",
+        "          with open(fp,'rb') as f: data=f.read(4194305)\n",
+        "          tot+=len(data)\n",
+        "          if len(data)<=4194304 and tot<=33554432:\n",
+        "            h.update(b'F'); h.update(rel.encode('utf-8','surrogateescape')); h.update(b'\\0'); h.update(data); h.update(b'\\0')\n",
+        "            continue\n",
+        "        stat_only=True\n",
+        "        h.update(b'S'); h.update(rel.encode('utf-8','surrogateescape')); h.update(f'\\0{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}\\0'.encode('ascii'))\n",
         "      except OSError: uncacheable=True; return '__TCTX_PY_UNCACHEABLE__'\n",
         "  return f'{cnt}:{h.hexdigest()}'\n",
         "def _file_sig(fp):\n",
@@ -1021,11 +1066,16 @@ pub(super) fn python_runtime_identity(spec: &Spec) -> (String, Vec<String>) {
                     .open(&tmp)
                     .and_then(|mut f| {
                         f.write_all(&bytes)?;
-                        f.flush()
+                        f.flush()?;
+                        f.sync_data()
                     })
                     .is_ok();
                 if write_ok {
-                    let _ = std::fs::rename(&tmp, state_dir.join("python-runtime-cache.json"));
+                    if std::fs::rename(&tmp, state_dir.join("python-runtime-cache.json")).is_ok()
+                        && let Ok(dir_fd) = std::fs::File::open(&state_dir)
+                    {
+                        let _ = dir_fd.sync_all();
+                    }
                 } else {
                     let _ = std::fs::remove_file(&tmp);
                 }

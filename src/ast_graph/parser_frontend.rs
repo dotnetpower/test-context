@@ -4,7 +4,7 @@ use super::*;
 /// to extract ES/CJS/dynamic imports, `import type` exclusions, Barrel re-exports, Vite asset queries,
 /// `import.meta.env` / `process.env` keys, React component/hook definitions, and Vitest/Jest/Node test symbols.
 pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
-    let tokens = tokenize_frontend(source);
+    let (tokens, lex_depth_exceeded) = tokenize_frontend_checked(source);
     let mut imports = BTreeSet::new();
     let mut type_checking_imports = BTreeSet::new();
     let mut test_symbols = BTreeSet::new();
@@ -13,6 +13,10 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
     let mut markers = BTreeSet::new();
     let mut module_markers = BTreeSet::new();
     let mut env_vars = BTreeSet::new();
+    if lex_depth_exceeded {
+        // Fail closed for caching whenever template nesting exceeded our lexer recursion cap.
+        defined_symbols.insert("fe_dynamic_import".to_string());
+    }
 
     for (idx, tok) in tokens.iter().enumerate() {
         if let JsToken::Ident(id) = tok
@@ -136,11 +140,15 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                 defined_symbols.insert("fe_dynamic_import".to_string());
             }
             if let Some(clean_spec) = clean_frontend_import_specifier(lit) {
-                if let Some(clean_ref) = normalize_data_ref(&clean_spec) {
-                    data_refs.insert(clean_ref);
-                }
-                if frontend_specifier_has_raw_query(lit) {
-                    defined_symbols.insert(format!("fe_raw_import:{clean_spec}"));
+                if clean_spec.len() > 4096 {
+                    defined_symbols.insert("fe_dynamic_import".to_string());
+                } else {
+                    if let Some(clean_ref) = normalize_data_ref(&clean_spec) {
+                        data_refs.insert(clean_ref);
+                    }
+                    if frontend_specifier_has_raw_query(lit) {
+                        defined_symbols.insert(format!("fe_raw_import:{clean_spec}"));
+                    }
                 }
             }
         }

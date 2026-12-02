@@ -266,6 +266,12 @@ export class DaemonClient {
     if (cancellation.isCancellationRequested) {
       return Promise.reject(new RequestCancelledError());
     }
+    const MAX_QUEUED_REQUESTS = 64;
+    if (this.inFlightCount >= MAX_QUEUED_REQUESTS) {
+      return Promise.reject(
+        new Error(`Test Context native client queue overloaded (${this.inFlightCount} pending).`),
+      );
+    }
     const queuedAt = performance.now();
     const enqueueGen = expectedGen ?? this.connectionGeneration;
     this.inFlightCount += 1;
@@ -576,7 +582,11 @@ export class DaemonClient {
     frame.writeUInt32BE(payload.byteLength, 0);
     payload.copy(frame, 4);
     const activeSettings = this.settings();
-    const timeoutMs = activeSettings.requestTimeoutMs;
+    const rawTimeout = activeSettings.requestTimeoutMs;
+    const timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(3_600_000, Math.max(100, rawTimeout))
+        : 180_000;
     const cancelTarget =
       request.root && cancelId !== undefined
         ? { settings: activeSettings, root: request.root, cancelId }
@@ -626,6 +636,16 @@ export class DaemonClient {
     cancelId?: string,
     overrideSettings?: ClientSettings,
   ): Promise<void> {
+    const request: DaemonRequest = {
+      root,
+      name: 'test_cancel',
+      arguments: cancelId ? { cancel_id: cancelId } : {},
+      compact: true,
+    };
+    const payload = Buffer.from(JSON.stringify(request), 'utf8');
+    if (payload.byteLength > MAX_FRAME_BYTES) {
+      return;
+    }
     const cancelTimeoutMs = 2_000;
     const listeners = new Set<() => void>();
     let cancelled = false;
@@ -639,26 +659,38 @@ export class DaemonClient {
       },
     };
     let transport: Duplex | undefined;
+    let resolveDeadline: (() => void) | undefined;
+    const deadlinePromise = new Promise<undefined>((resolve) => {
+      resolveDeadline = (): void => resolve(undefined);
+    });
     const deadlineTimer = setTimeout(() => {
       cancelled = true;
       for (const listener of [...listeners]) {
         listener();
       }
       transport?.destroy();
+      resolveDeadline?.();
     }, cancelTimeoutMs);
     deadlineTimer.unref?.();
     try {
-      transport = await this.connector(overrideSettings ?? this.settings(), boundedCancel);
+      const connectPromise = this.connector(overrideSettings ?? this.settings(), boundedCancel);
+      // If the connector resolves after the 2s deadline already fired, destroy the late transport
+      // immediately so sockets/bridge processes never leak.
+      connectPromise
+        .then((lateTransport) => {
+          if (cancelled && lateTransport !== transport) {
+            lateTransport.destroy();
+          }
+        })
+        .catch(() => undefined);
+      transport = await Promise.race([connectPromise, deadlinePromise]);
+      if (!transport || cancelled) {
+        transport?.destroy();
+        return;
+      }
       transport.on('error', () => {
         // Swallow broken-pipe / disconnect errors on best-effort cancel socket so extension host never crashes.
       });
-      const request: DaemonRequest = {
-        root,
-        name: 'test_cancel',
-        arguments: cancelId ? { cancel_id: cancelId } : {},
-        compact: true,
-      };
-      const payload = Buffer.from(JSON.stringify(request), 'utf8');
       const frame = Buffer.allocUnsafe(FRAMED_JSON_MAGIC.length + 4 + payload.length);
       FRAMED_JSON_MAGIC.copy(frame, 0);
       frame.writeUInt32BE(payload.length, FRAMED_JSON_MAGIC.length);
@@ -699,6 +731,9 @@ export class DaemonClient {
   }
 
   private peekHeaderLength(): number {
+    if (this.receiveBytes < 4 || this.receiveChunks.length === 0) {
+      return 0;
+    }
     const first = this.receiveChunks[0];
     if (this.receiveChunks.length === 1 && first && first.byteLength >= 4) {
       return first.readUInt32BE(0);
@@ -713,7 +748,7 @@ export class DaemonClient {
         break;
       }
     }
-    return header.readUInt32BE(0);
+    return offset === 4 ? header.readUInt32BE(0) : 0;
   }
 
   private onData(socket: Duplex, chunk: Buffer): void {
@@ -733,6 +768,10 @@ export class DaemonClient {
       return;
     }
     const length = this.peekHeaderLength();
+    if (length === 0) {
+      this.disconnect(new Error('Test Context daemon sent an empty zero-length frame.'));
+      return;
+    }
     if (length > MAX_FRAME_BYTES) {
       this.disconnect(new Error('Test Context daemon response exceeds 4 MiB.'));
       return;
@@ -746,6 +785,10 @@ export class DaemonClient {
         ? first
         : Buffer.concat(this.receiveChunks, this.receiveBytes);
     const frame = combined.subarray(4, length + 4);
+    if (frame.byteLength !== length) {
+      this.disconnect(new Error('Test Context daemon response frame length mismatch.'));
+      return;
+    }
     const remaining = combined.byteLength - (length + 4);
     this.receiveChunks = remaining === 0 ? [] : [Buffer.from(combined.subarray(length + 4))];
     this.receiveBytes = remaining;
@@ -760,7 +803,13 @@ export class DaemonClient {
       return;
     }
     try {
-      const response = JSON.parse(frame.toString('utf8')) as {
+      const parsed: unknown = JSON.parse(frame.toString('utf8'));
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        pending.reject(new Error('Invalid Test Context daemon response envelope.'));
+        this.disconnect(new Error('Invalid Test Context daemon response envelope.'));
+        return;
+      }
+      const response = parsed as {
         result?: JsonValue;
         error?: string;
       };

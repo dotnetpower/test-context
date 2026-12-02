@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 
 pub fn tools() -> Value {
-    json!({
+    static TOOLS_SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    TOOLS_SCHEMA
+        .get_or_init(|| {
+            json!({
         "tools": [
             {
                 "name": "test_run",
@@ -20,7 +23,12 @@ pub fn tools() -> Value {
                             "type": "array",
                             "maxItems": 128,
                             "items": { "type": "string" },
-                            "description": "Relative test files, directories, nodeids (path::test), or modified source files. Omit to run workspace tests (when >64 test files and no k/mark filter, scopes to git-dirty or recent-commit affected tests and falls back to all tests if none; pass [\".\"] for full suite)."
+                            "description": "Relative test files, directories, nodeids (path::test), or modified source files. Pass modified files, crate/package directories, or `language_filter` in polyglot repos so only the active language's tests and linters run; omit (or pass [\".\"]) to run the full workspace suite."
+                        },
+                        "language_filter": {
+                            "type": "string",
+                            "enum": ["python", "rust", "frontend", "vitest", "jest", "node"],
+                            "description": "Optional ecosystem/runner filter so polyglot workspaces only run and lint the requested language."
                         },
                         "k": {
                             "type": "string",
@@ -203,6 +211,8 @@ pub fn tools() -> Value {
             }
         ]
     })
+        })
+        .clone()
 }
 
 #[cfg(test)]

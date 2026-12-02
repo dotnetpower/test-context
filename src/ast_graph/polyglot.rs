@@ -18,17 +18,30 @@ pub(super) fn collect_raw_embedded_files(files: &BTreeMap<String, FileNode>) -> 
         }
         let dir_pfx = format!("{cand}/");
         for (k, _) in files
-            .range(dir_pfx.clone()..)
+            .range::<str, _>((
+                std::ops::Bound::Included(dir_pfx.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
             .take_while(|(k, _)| k.starts_with(&dir_pfx))
         {
             out.insert(k.clone());
         }
     };
+    let mut rs_crate_dirs_cache: std::collections::HashMap<(String, bool), Vec<String>> =
+        std::collections::HashMap::new();
     for (path, node) in files {
+        if node.parsed.defined_symbols.is_empty() {
+            continue;
+        }
         if path.ends_with(".rs") {
-            let parent = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
-            let crate_dirs = owning_rust_crate_dirs(path, files);
+            let mut parent_opt: Option<&Path> = None;
+            let mut crate_dirs_opt: Option<Vec<String>> = None;
             for sym in &node.parsed.defined_symbols {
+                if !sym.starts_with("rust_raw_") {
+                    continue;
+                }
+                let parent = *parent_opt
+                    .get_or_insert_with(|| Path::new(path).parent().unwrap_or_else(|| Path::new("")));
                 if let Some(rel_ref) = sym.strip_prefix("rust_raw_embed:") {
                     if let Some(norm) = normalize_lexical_rel(&parent.join(rel_ref))
                         && files.contains_key(&norm)
@@ -39,7 +52,15 @@ pub(super) fn collect_raw_embedded_files(files: &BTreeMap<String, FileNode>) -> 
                         embedded.insert(rel_ref.to_string());
                     }
                 } else if let Some(crate_ref) = sym.strip_prefix("rust_raw_embed_crate:") {
-                    for crate_dir in &crate_dirs {
+                    let crate_dirs = crate_dirs_opt.get_or_insert_with(|| {
+                        let parent_key = normalize_rel_str(parent);
+                        let is_build_rs = path == "build.rs" || path.ends_with("/build.rs");
+                        rs_crate_dirs_cache
+                            .entry((parent_key, is_build_rs))
+                            .or_insert_with(|| owning_rust_crate_dirs(path, files))
+                            .clone()
+                    });
+                    for crate_dir in crate_dirs.iter() {
                         let base = if crate_dir.is_empty() {
                             Path::new(crate_ref).to_path_buf()
                         } else {
@@ -60,7 +81,15 @@ pub(super) fn collect_raw_embedded_files(files: &BTreeMap<String, FileNode>) -> 
                     {
                         insert_file_or_dir(&norm_parent, &mut embedded);
                     }
-                    for crate_dir in &crate_dirs {
+                    let crate_dirs = crate_dirs_opt.get_or_insert_with(|| {
+                        let parent_key = normalize_rel_str(parent);
+                        let is_build_rs = path == "build.rs" || path.ends_with("/build.rs");
+                        rs_crate_dirs_cache
+                            .entry((parent_key, is_build_rs))
+                            .or_insert_with(|| owning_rust_crate_dirs(path, files))
+                            .clone()
+                    });
+                    for crate_dir in crate_dirs.iter() {
                         let base = if crate_dir.is_empty() {
                             Path::new(fs_ref).to_path_buf()
                         } else {
@@ -73,9 +102,12 @@ pub(super) fn collect_raw_embedded_files(files: &BTreeMap<String, FileNode>) -> 
                 }
             }
         } else if path.ends_with(".py") {
-            let parent = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+            let mut parent_opt: Option<&Path> = None;
             for sym in &node.parsed.defined_symbols {
                 if let Some(fs_ref) = sym.strip_prefix("py_raw_fs:") {
+                    let parent = *parent_opt.get_or_insert_with(|| {
+                        Path::new(path).parent().unwrap_or_else(|| Path::new(""))
+                    });
                     if let Some(norm_root) = normalize_lexical_rel(Path::new(fs_ref)) {
                         insert_file_or_dir(&norm_root, &mut embedded);
                     }
@@ -133,6 +165,7 @@ fn link_header_with_impls(
                     }
                 }
             }
+            break;
         }
     }
 }
@@ -228,7 +261,9 @@ pub(super) fn resolve_polyglot_dependencies(
     }
 
     // Collect ancestor `include/`/`inc/`/`src/` search roots for C/C++ and nonstandard headers.
-    let mut c_search_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut c_search_dirs: Vec<std::path::PathBuf> = Vec::with_capacity(6);
+    let mut c_search_seen: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::with_capacity(6);
     if is_c_cpp_source_path(path) || !path.ends_with(".cs") {
         let mut cur: Option<&Path> = Some(parent);
         while let Some(d) = cur {
@@ -238,7 +273,7 @@ pub(super) fn resolve_polyglot_dependencies(
                 } else {
                     d.join(sub)
                 };
-                if !c_search_dirs.contains(&candidate_dir) {
+                if c_search_seen.insert(candidate_dir.clone()) {
                     c_search_dirs.push(candidate_dir);
                 }
             }

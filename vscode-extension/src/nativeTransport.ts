@@ -1,5 +1,6 @@
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createConnection } from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, posix, win32 } from 'node:path';
 import { Duplex } from 'node:stream';
@@ -97,35 +98,55 @@ export async function connectNativeTransport(
     return new Promise<Duplex>((resolveConnect, rejectConnect) => {
       const child = launcher(launch.command, launch.args);
       let transport: Duplex | undefined;
-      let ready = Buffer.alloc(0);
+      const readyBuf = Buffer.allocUnsafe(BRIDGE_READY.length);
+      let readyLen = 0;
+      const MAX_STDERR_BYTES = 8192;
+      const stderrDecoder = new StringDecoder('utf8');
+      let stderrBytes = 0;
       let stderr = '';
       let settled = false;
       const resources: { timer?: NodeJS.Timeout; listener?: DisposableLike } = {};
-      const cleanup = (): void => {
+      const onStderr = (chunk: Buffer): void => {
+        if (stderrBytes >= MAX_STDERR_BYTES) {
+          return;
+        }
+        const slice =
+          stderrBytes + chunk.length > MAX_STDERR_BYTES
+            ? chunk.subarray(0, MAX_STDERR_BYTES - stderrBytes)
+            : chunk;
+        stderrBytes += slice.length;
+        stderr += stderrDecoder.write(slice);
+      };
+      const cleanup = (detachStderr = false): void => {
         clearTimeout(resources.timer);
         resources.listener?.dispose();
         child.stdout.off('data', onReady);
+        if (detachStderr) {
+          child.stderr.off('data', onStderr);
+        }
       };
       const fail = (error: Error): void => {
         if (transport) {
           transport.destroy(error);
         } else if (!settled) {
           settled = true;
-          cleanup();
+          cleanup(true);
           child.kill();
           rejectConnect(error);
         }
       };
       const onReady = (chunk: Buffer): void => {
-        ready = Buffer.concat([ready, chunk]);
-        if (
-          ready.length > BRIDGE_READY.length ||
-          !BRIDGE_READY.subarray(0, ready.length).equals(ready)
-        ) {
+        if (readyLen + chunk.length > BRIDGE_READY.length) {
           fail(new Error('WSL native IPC bridge returned an invalid readiness frame.'));
           return;
         }
-        if (ready.length === BRIDGE_READY.length) {
+        chunk.copy(readyBuf, readyLen);
+        readyLen += chunk.length;
+        if (!BRIDGE_READY.subarray(0, readyLen).equals(readyBuf.subarray(0, readyLen))) {
+          fail(new Error('WSL native IPC bridge returned an invalid readiness frame.'));
+          return;
+        }
+        if (readyLen === BRIDGE_READY.length) {
           settled = true;
           cleanup();
           child.stdout.pause();
@@ -138,11 +159,13 @@ export async function connectNativeTransport(
           resolveConnect(transport);
         }
       };
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr = (stderr + chunk.toString('utf8')).slice(-8192);
+      child.stdin.on('error', () => {
+        // Swallow EPIPE on early bridge exit so the extension host never throws an uncaught stream error.
       });
+      child.stderr.on('data', onStderr);
       child.once('error', fail);
       child.once('close', (code, signal) => {
+        stderr += stderrDecoder.end();
         fail(new Error(`WSL native IPC bridge closed (${code ?? signal}): ${stderr.trim()}`));
       });
       child.stdout.on('data', onReady);
@@ -157,8 +180,9 @@ export async function connectNativeTransport(
   if (platform !== 'linux') {
     throw new Error('Native Test Context requires Linux or the configured Windows WSL bridge.');
   }
+  const normalizedSocketPath = normalizeSocketPath(settings.socketPath);
   return new Promise<Duplex>((resolveConnect, rejectConnect) => {
-    const socket = createConnection(normalizeSocketPath(settings.socketPath));
+    const socket = createConnection(normalizedSocketPath);
     const resources: { timer?: NodeJS.Timeout; listener?: DisposableLike } = {};
     const cleanup = (): void => {
       clearTimeout(resources.timer);
@@ -166,6 +190,8 @@ export async function connectNativeTransport(
     };
     const fail = (error: Error): void => {
       cleanup();
+      socket.off('error', fail);
+      socket.removeAllListeners('connect');
       socket.destroy();
       rejectConnect(error);
     };

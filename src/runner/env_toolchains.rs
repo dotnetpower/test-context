@@ -1,18 +1,69 @@
 use super::*;
 
 pub(super) fn partition_env_hash(base: &str, partition: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
     match partition {
-        Some(part) if !base.is_empty() => {
-            crate::ast_graph::sha256_hex(format!("{base}\0env_partition={part}").as_bytes())
+        Some(part) => {
+            let mut hasher = Sha256::new();
+            if !base.is_empty() {
+                hasher.update(base.as_bytes());
+                hasher.update(b"\0");
+            }
+            hasher.update(b"env_partition=");
+            hasher.update(part.as_bytes());
+            format!("{:x}", hasher.finalize())
         }
-        Some(part) => crate::ast_graph::sha256_hex(format!("env_partition={part}").as_bytes()),
         None => base.to_string(),
     }
 }
 
+/// Returns `true` when the workspace actually has Python test/pytest context (configured
+/// `pytest_cmd`, `conftest.py`, `pytest.ini`, custom pytest `python_files`/`testpaths`, any
+/// Python test file, or any non-Python test that transitively depends on a `.py` file).
+/// Workspaces that only contain standalone helper `.py` scripts without Python tests return
+/// `false` so non-Python workloads avoid spawning `python3` runtime/plugin probes.
+pub(super) fn has_python_test_context(spec: &Spec, graph: &DependencyGraph) -> bool {
+    if !spec.pytest_cmd.is_empty()
+        || !graph.conftest_paths.is_empty()
+        || !graph.testpaths.is_empty()
+        || spec.root.join("pytest.ini").is_file()
+    {
+        return true;
+    }
+    if graph
+        .test_file_patterns
+        .iter()
+        .any(|p| p != "test_*.py" && p != "*_test.py")
+    {
+        return true;
+    }
+    let mut has_any_py = false;
+    for (p, node) in &graph.files {
+        if p.ends_with(".py") {
+            if node.is_test {
+                return true;
+            }
+            has_any_py = true;
+        }
+    }
+    if !has_any_py {
+        return false;
+    }
+    if graph.dep_hash_for_test.keys().any(|p| p.ends_with(".py")) {
+        return true;
+    }
+    graph.transitive_dep_ids_for_test.values().any(|ids| {
+        ids.iter().any(|&id| {
+            graph
+                .file_index_to_path
+                .get(id as usize)
+                .is_some_and(|p| p.ends_with(".py"))
+        })
+    })
+}
+
 pub(super) fn environment_fingerprint_for_graph(spec: &Spec, graph: &DependencyGraph) -> String {
-    let has_python =
-        !spec.pytest_cmd.is_empty() || graph.files.keys().any(|path| path.ends_with(".py"));
+    let has_python = has_python_test_context(spec, graph);
     environment_fingerprint_with_python(spec, has_python, Some(graph))
 }
 
@@ -23,15 +74,17 @@ pub(super) fn cargo_config_candidates_for_spec(
     let mut cands = BTreeSet::new();
     cands.insert(spec.root.join(".cargo/config.toml"));
     cands.insert(spec.root.join(".cargo/config"));
+    let mut seen_dirs: std::collections::HashSet<&Path> = std::collections::HashSet::new();
     for scope in &spec.scopes {
         if scope != "." {
             let mut cur = Some(Path::new(scope.as_str()));
             while let Some(dir) = cur {
-                if dir.as_os_str().is_empty() {
+                if dir.as_os_str().is_empty() || !seen_dirs.insert(dir) {
                     break;
                 }
-                cands.insert(spec.root.join(dir).join(".cargo/config.toml"));
-                cands.insert(spec.root.join(dir).join(".cargo/config"));
+                let base = spec.root.join(dir);
+                cands.insert(base.join(".cargo/config.toml"));
+                cands.insert(base.join(".cargo/config"));
                 cur = dir.parent();
             }
         }
@@ -41,11 +94,12 @@ pub(super) fn cargo_config_candidates_for_spec(
             if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
                 let mut cur = Path::new(path).parent();
                 while let Some(dir) = cur {
-                    if dir.as_os_str().is_empty() {
+                    if dir.as_os_str().is_empty() || !seen_dirs.insert(dir) {
                         break;
                     }
-                    cands.insert(spec.root.join(dir).join(".cargo/config.toml"));
-                    cands.insert(spec.root.join(dir).join(".cargo/config"));
+                    let base = spec.root.join(dir);
+                    cands.insert(base.join(".cargo/config.toml"));
+                    cands.insert(base.join(".cargo/config"));
                     cur = dir.parent();
                 }
             }
@@ -78,12 +132,14 @@ pub(super) fn has_symlinked_cargo_config(spec: &Spec, graph: Option<&DependencyG
         .any(|cand| cargo_config_traverses_symlink(&spec.root, cand))
 }
 
-pub(super) fn crate_has_local_cargo_config(root: &Path, crate_dir: &str) -> bool {
-    if crate_dir.is_empty() {
-        return false;
-    }
-    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let rustup_overrides: Vec<PathBuf> = std::env::var_os("RUSTUP_HOME")
+fn cached_rustup_override_dirs() -> std::sync::Arc<Vec<PathBuf>> {
+    type CacheEntry = (
+        PathBuf,
+        Option<crate::ast_graph::FileStamp>,
+        std::sync::Arc<Vec<PathBuf>>,
+    );
+    static RUSTUP_SETTINGS_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let Some(settings_path) = std::env::var_os("RUSTUP_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
@@ -91,15 +147,43 @@ pub(super) fn crate_has_local_cargo_config(root: &Path, crate_dir: &str) -> bool
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".rustup"))
         })
-        .and_then(|d| std::fs::read_to_string(d.join("settings.toml")).ok())
+        .map(|d| d.join("settings.toml"))
+    else {
+        return std::sync::Arc::new(Vec::new());
+    };
+    let stamp = file_stamp(&settings_path);
+    let cache = RUSTUP_SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((ref p, s, ref dirs)) = *cache.lock().unwrap_or_else(|p| p.into_inner())
+        && *p == settings_path
+        && s == stamp
+    {
+        return std::sync::Arc::clone(dirs);
+    }
+    let parsed: Vec<PathBuf> = std::fs::read_to_string(&settings_path)
+        .ok()
         .map(|txt| {
             parse_rustup_override_dirs(&txt)
                 .into_iter()
                 .map(|s| Path::new(&s).canonicalize().unwrap_or_else(|_| PathBuf::from(s)))
-                .filter(|p| p.starts_with(&root_canon) && *p != root_canon)
                 .collect()
         })
         .unwrap_or_default();
+    let arc = std::sync::Arc::new(parsed);
+    *cache.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some((settings_path, stamp, std::sync::Arc::clone(&arc)));
+    arc
+}
+
+pub(super) fn crate_has_local_cargo_config(root: &Path, crate_dir: &str) -> bool {
+    if crate_dir.is_empty() {
+        return false;
+    }
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let all_overrides = cached_rustup_override_dirs();
+    let rustup_overrides: Vec<&PathBuf> = all_overrides
+        .iter()
+        .filter(|p| p.starts_with(&root_canon) && **p != root_canon)
+        .collect();
     let mut cur = Some(Path::new(crate_dir));
     while let Some(dir) = cur {
         if dir.as_os_str().is_empty() {
@@ -115,7 +199,7 @@ pub(super) fn crate_has_local_cargo_config(root: &Path, crate_dir: &str) -> bool
         }
         if !rustup_overrides.is_empty() {
             let full_canon = full.canonicalize().unwrap_or(full);
-            if rustup_overrides.contains(&full_canon) {
+            if rustup_overrides.iter().any(|o| **o == full_canon) {
                 return true;
             }
         }
@@ -513,16 +597,20 @@ pub(super) fn rust_toolchain_cache_key(dir: &Path) -> (PathBuf, String) {
     // Also stamp the resolved `bin/rustc` binary inside each installed/linked rustup toolchain
     // (including `rustup toolchain link` symlinked targets whose underlying compiler binary can be
     // replaced in-place without updating the `toolchains/` directory mtime!).
-    let mut rustup_tc_rustc_stamps: Vec<(String, Option<crate::ast_graph::FileStamp>)> = Vec::new();
+    let mut rustup_tc_rustc_stamps: Vec<(String, Option<crate::ast_graph::FileStamp>, bool)> =
+        Vec::new();
     if let Some(ref rh) = rustup_home
         && let Ok(rd) = std::fs::read_dir(rh.join("toolchains"))
     {
         for ent in rd.flatten() {
             let tc_path = ent.path();
             let tc_name = ent.file_name().to_string_lossy().into_owned();
-            let rustc_cand = tc_path.join("bin").join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+            let rustc_cand = tc_path
+                .join("bin")
+                .join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+            let exists = rustc_cand.exists();
             let real_cand = rustc_cand.canonicalize().unwrap_or(rustc_cand);
-            rustup_tc_rustc_stamps.push((tc_name, file_stamp(&real_cand)));
+            rustup_tc_rustc_stamps.push((tc_name, file_stamp(&real_cand), exists));
         }
         rustup_tc_rustc_stamps.sort_by(|a, b| a.0.cmp(&b.0));
     }
@@ -903,8 +991,7 @@ pub(super) fn frontend_env_is_uncacheable(
 }
 
 pub(super) fn python_env_is_uncacheable(spec: &Spec, graph: &DependencyGraph) -> bool {
-    let has_py = !spec.pytest_cmd.is_empty() || graph.files.keys().any(|p| p.ends_with(".py"));
-    if !has_py {
+    if !has_python_test_context(spec, graph) {
         return false;
     }
     let (ident, plugs) = python_runtime_identity(spec);

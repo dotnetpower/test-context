@@ -6,7 +6,48 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode(&hasher.finalize())
 }
 
-pub(super) fn build_node_hash_bytes(dep_path: &str, dep_node: &FileNode, is_self_test: bool) -> Vec<u8> {
+pub(super) fn node_has_dynamic_env(node: &FileNode) -> bool {
+    node.parsed.defined_symbols.iter().any(|s| {
+        s == "py_dynamic_env" || s == "rust_dynamic_env" || s == "fe_dynamic_env"
+    })
+}
+
+pub(super) fn sha256_hex_stack(bytes: &[u8]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
+pub(super) fn compute_full_process_env_digest() -> String {
+    let mut all_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    all_vars.sort_unstable_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+    let mut hasher = Sha256::new();
+    for (k, v) in all_vars {
+        let kb = k.as_encoded_bytes();
+        let vb = v.as_encoded_bytes();
+        hasher.update((kb.len() as u64).to_le_bytes());
+        hasher.update(kb);
+        hasher.update(b"=");
+        hasher.update((vb.len() as u64).to_le_bytes());
+        hasher.update(vb);
+        hasher.update(b"\0");
+    }
+    hex_encode(&hasher.finalize())
+}
+
+pub(super) fn build_node_hash_bytes_with_env(
+    dep_path: &str,
+    dep_node: &FileNode,
+    is_self_test: bool,
+    full_env_digest: Option<&str>,
+) -> Vec<u8> {
     let effective_sha = if !is_self_test && !dep_node.api_semantic_sha256.is_empty() {
         &dep_node.api_semantic_sha256
     } else if dep_node.semantic_sha256.is_empty() {
@@ -14,10 +55,12 @@ pub(super) fn build_node_hash_bytes(dep_path: &str, dep_node: &FileNode, is_self
     } else {
         &dep_node.semantic_sha256
     };
+    let has_dyn_env = node_has_dynamic_env(dep_node);
     let mut out = Vec::with_capacity(
         5 + dep_path.len()
             + effective_sha.len()
-            + dep_node.parsed.env_vars_referenced.len() * 80,
+            + dep_node.parsed.env_vars_referenced.len() * 80
+            + if has_dyn_env { 80 } else { 0 },
     );
     out.extend_from_slice(b"py:");
     out.extend_from_slice(dep_path.as_bytes());
@@ -29,10 +72,24 @@ pub(super) fn build_node_hash_bytes(dep_path: &str, dep_node: &FileNode, is_self
         out.extend_from_slice(env_key.as_bytes());
         if let Some(val) = std::env::var_os(env_key) {
             out.extend_from_slice(b"=S:");
-            out.extend_from_slice(sha256_hex(val.as_encoded_bytes()).as_bytes());
+            let hex_buf = sha256_hex_stack(val.as_encoded_bytes());
+            out.extend_from_slice(&hex_buf);
         } else {
             out.extend_from_slice(b"=U");
         }
+        out.push(b'\n');
+    }
+    if has_dyn_env {
+        let computed;
+        let digest = match full_env_digest {
+            Some(d) => d,
+            None => {
+                computed = compute_full_process_env_digest();
+                computed.as_str()
+            }
+        };
+        out.extend_from_slice(b"dyn_env_all:");
+        out.extend_from_slice(digest.as_bytes());
         out.push(b'\n');
     }
     out
@@ -65,7 +122,7 @@ pub(super) fn rust_source_has_location_macro(source: &str) -> bool {
                 let mut depth = 1usize;
                 while *pos + 1 < len && depth > 0 {
                     if bytes[*pos] == b'/' && bytes[*pos + 1] == b'*' {
-                        depth += 1;
+                        depth = depth.saturating_add(1).min(512);
                         *pos += 2;
                     } else if bytes[*pos] == b'*' && bytes[*pos + 1] == b'/' {
                         depth -= 1;
@@ -939,31 +996,42 @@ pub(super) fn is_preserved_comment_directive(comment: &str) -> bool {
         || c.contains("```")
 }
 
-/// Splits Python source text on `\r\n`, `\n`, and bare `\r` (Python universal newlines)
-/// so bare-CR files (`x=1 # note\ry=2`) never swallow code on the line following `#`.
-pub(super) fn split_python_lines(source: &str) -> Vec<&str> {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b'\r' {
-            lines.push(&source[start..i]);
-            i += if i + 1 < len && bytes[i + 1] == b'\n' { 2 } else { 1 };
-            start = i;
-        } else if bytes[i] == b'\n' {
-            lines.push(&source[start..i]);
-            i += 1;
-            start = i;
-        } else {
+/// Iterates Python source lines on `\r\n`, `\n`, and bare `\r` (Python universal newlines)
+/// without allocating a full `Vec<&str>` per file.
+struct PythonUniversalLines<'a> {
+    source: &'a str,
+    pos: usize,
+}
+
+impl<'a> Iterator for PythonUniversalLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.source.as_bytes();
+        let len = bytes.len();
+        if self.pos >= len {
+            return None;
+        }
+        let start = self.pos;
+        let mut i = start;
+        while i < len {
+            if bytes[i] == b'\r' {
+                self.pos = i + if i + 1 < len && bytes[i + 1] == b'\n' { 2 } else { 1 };
+                return Some(&self.source[start..i]);
+            }
+            if bytes[i] == b'\n' {
+                self.pos = i + 1;
+                return Some(&self.source[start..i]);
+            }
             i += 1;
         }
+        self.pos = len;
+        Some(&self.source[start..len])
     }
-    if start < len {
-        lines.push(&source[start..len]);
-    }
-    lines
+}
+
+pub(super) fn iter_python_lines(source: &str) -> impl Iterator<Item = &str> {
+    PythonUniversalLines { source, pos: 0 }
 }
 
 pub(super) fn hash_python_semantic_into(source: &str, hasher: &mut Sha256) {
@@ -972,7 +1040,7 @@ pub(super) fn hash_python_semantic_into(source: &str, hasher: &mut Sha256) {
     let mut in_single: Option<u8> = None;
     let mut verbatim_tail = false;
     let mut prev_ended_with_continuation = false;
-    for (line_idx, raw_line) in split_python_lines(source).into_iter().enumerate() {
+    for (line_idx, raw_line) in iter_python_lines(source).enumerate() {
         if verbatim_tail {
             hasher.update(raw_line.as_bytes());
             hasher.update(b"\n");

@@ -50,18 +50,33 @@ pub struct WalFlushOutcome {
     pub(super) compaction_error: Option<String>,
 }
 
+fn wal_checksum_stack_hex(bytes: &[u8]) -> [u8; 64] {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
 impl PendingWalFlush {
     /// Performs file locking, WAL append, fsync, and optional compaction completely outside `RootState`.
     pub fn flush(&self) -> Result<WalFlushOutcome> {
         let wal_path = RootCache::wal_path(&self.root)?;
         let lock_path = RootCache::lock_path(&self.root)?;
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)?;
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        lock_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let lock_file = lock_opts.open(&lock_path)?;
+        if !lock_file.metadata()?.is_file() {
+            return Err(crate::invalid("CACHE_FAIL_CLOSED: cache lock path is not a regular file").into());
+        }
         lock_file.lock_exclusive()?;
         let disk_wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         let disk_snap_stamp = RootCache::snapshot_stamp(&self.root);
@@ -109,7 +124,12 @@ impl PendingWalFlush {
             // Already hold lock_file; write WAL directly
             let mut options = std::fs::OpenOptions::new();
             options.create(true).read(true).write(true);
-            let mut wal = options.mode(0o600).open(&wal_path)?;
+            #[cfg(unix)]
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            let mut wal = options.open(&wal_path)?;
+            if !wal.metadata()?.is_file() {
+                return Err(crate::invalid("CACHE_FAIL_CLOSED: WAL path is not a regular file").into());
+            }
             if durable.wal_needs_repair {
                 wal.set_len(durable.wal_valid_bytes)?;
                 if durable.wal_needs_newline && durable.wal_valid_bytes > 0 {
@@ -126,9 +146,12 @@ impl PendingWalFlush {
             let write_res: Result<()> = (|| {
                 {
                     let mut writer = BufWriter::with_capacity(64 * 1024, &mut wal);
+                    let mut event_bytes = Vec::with_capacity(1024);
                     for event in &durable.pending_events {
-                        let event_bytes = serde_json::to_vec(event)?;
-                        let checksum = sha256_hex(&event_bytes);
+                        event_bytes.clear();
+                        serde_json::to_writer(&mut event_bytes, event)?;
+                        let checksum_buf = wal_checksum_stack_hex(&event_bytes);
+                        let checksum = std::str::from_utf8(&checksum_buf).unwrap_or("");
                         write!(
                             writer,
                             "{{\"sequence\":{next_sequence},\"checksum\":\"{checksum}\",\"event\":"
@@ -140,6 +163,12 @@ impl PendingWalFlush {
                     writer.flush()?;
                 }
                 wal.sync_data()?;
+                if wal_start_pos == 0
+                    && let Some(parent) = wal_path.parent()
+                    && let Ok(dir) = std::fs::File::open(parent)
+                {
+                    let _ = dir.sync_all();
+                }
                 Ok(())
             })();
             if write_res.is_ok() {
@@ -179,7 +208,7 @@ impl PendingWalFlush {
             durable.pending_invocation_idx.clear();
             // WAL events are already durably synced; if post-sync compaction fails, never return Err
             // (which would cause `restore_failed_flush` to re-append already-committed events).
-            let compaction_error = if durable.wal_valid_bytes > 4 * 1024 * 1024 {
+            let compaction_error = if durable.wal_valid_bytes > 2 * 1024 * 1024 {
                 durable
                     .compact_snapshot(&wal_path)
                     .err()
@@ -206,16 +235,24 @@ impl PendingWalFlush {
 
         let mut options = std::fs::OpenOptions::new();
         options.create(true).read(true).write(true);
-        let mut wal = options.mode(0o600).open(&wal_path)?;
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let mut wal = options.open(&wal_path)?;
+        if !wal.metadata()?.is_file() {
+            return Err(crate::invalid("CACHE_FAIL_CLOSED: WAL path is not a regular file").into());
+        }
         wal.seek(std::io::SeekFrom::End(0))?;
         let wal_start_pos = wal.stream_position()?;
         let mut next_sequence = self.wal_sequence.saturating_add(1);
         let write_res: Result<()> = (|| {
             {
                 let mut writer = BufWriter::with_capacity(64 * 1024, &mut wal);
+                let mut event_bytes = Vec::with_capacity(1024);
                 for event in &self.events {
-                    let event_bytes = serde_json::to_vec(event)?;
-                    let checksum = sha256_hex(&event_bytes);
+                    event_bytes.clear();
+                    serde_json::to_writer(&mut event_bytes, event)?;
+                    let checksum_buf = wal_checksum_stack_hex(&event_bytes);
+                    let checksum = std::str::from_utf8(&checksum_buf).unwrap_or("");
                     write!(
                         writer,
                         "{{\"sequence\":{next_sequence},\"checksum\":\"{checksum}\",\"event\":"
@@ -227,6 +264,12 @@ impl PendingWalFlush {
                 writer.flush()?;
             }
             wal.sync_data()?;
+            if wal_start_pos == 0
+                && let Some(parent) = wal_path.parent()
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
             Ok(())
         })();
         if let Err(err) = write_res {
@@ -240,7 +283,7 @@ impl PendingWalFlush {
         }
         let new_seq = next_sequence.saturating_sub(1);
         let new_pos = wal.stream_position()?;
-        if new_pos > 4 * 1024 * 1024 {
+        if new_pos > 2 * 1024 * 1024 {
             let mut durable = RootCache::load_unlocked_with_limits(
                 &self.root,
                 self.max_cached_results,

@@ -36,11 +36,14 @@ pub(super) fn parse_vitest_jest_json_output(
             std::collections::HashSet::new();
         let mut ambiguous_node_keys: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        let mut failed_seen: std::collections::HashSet<String> =
+            entry.failed_nodeids.iter().cloned().collect();
+        const MAX_ASSERTIONS_PER_FILE: usize = 100_000;
         if let Some(assertions) = file_res
             .get("assertionResults")
             .and_then(serde_json::Value::as_array)
         {
-            for case in assertions {
+            for case in assertions.iter().take(MAX_ASSERTIONS_PER_FILE) {
                 let title = case
                     .get("title")
                     .and_then(serde_json::Value::as_str)
@@ -58,22 +61,11 @@ pub(super) fn parse_vitest_jest_json_output(
                 let dur_ms = case
                     .get("duration")
                     .and_then(serde_json::Value::as_f64)
-                    .map(|d| d.max(0.0).round() as u64)
+                    .filter(|d| d.is_finite())
+                    .map(|d| d.clamp(0.0, 86_400_000.0).round() as u64)
                     .unwrap_or(1)
                     .max(1);
                 entry.duration_ms = entry.duration_ms.saturating_add(dur_ms);
-
-                let fail_msg = case
-                    .get("failureMessages")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default();
-                let snip = truncate_str(&fail_msg, 2048);
 
                 let outcome = match status {
                     "passed" => {
@@ -93,20 +85,53 @@ pub(super) fn parse_vitest_jest_json_output(
                         TestOutcome::Error
                     }
                 };
+                let snip = if outcome.is_green() {
+                    String::new()
+                } else {
+                    let mut fail_msg = String::new();
+                    if let Some(arr) = case
+                        .get("failureMessages")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for msg in arr.iter().filter_map(serde_json::Value::as_str) {
+                            if fail_msg.len() >= 2048 {
+                                break;
+                            }
+                            if !fail_msg.is_empty() {
+                                fail_msg.push('\n');
+                            }
+                            let rem = 2048usize.saturating_sub(fail_msg.len());
+                            if msg.len() <= rem {
+                                fail_msg.push_str(msg);
+                            } else {
+                                let mut end = rem;
+                                while end > 0 && !msg.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                fail_msg.push_str(&msg[..end]);
+                                break;
+                            }
+                        }
+                    }
+                    fail_msg
+                };
 
                 let primary_id = if title.is_empty() {
                     matched_file.clone()
                 } else {
                     format!("{matched_file}::{title}")
                 };
-                if !outcome.is_green() && !entry.failed_nodeids.contains(&primary_id) {
+                if !outcome.is_green() && !failed_seen.contains(primary_id.as_str()) {
+                    failed_seen.insert(primary_id.clone());
                     entry.failed_nodeids.push(primary_id.clone());
                 }
                 // Never let duplicate test titles silently overwrite an earlier failure with a pass.
-                if !seen_node_keys.insert(primary_id.clone()) {
+                if ambiguous_node_keys.contains(primary_id.as_str()) {
+                    // already marked ambiguous
+                } else if !seen_node_keys.insert(primary_id.clone()) {
                     ambiguous_node_keys.insert(primary_id.clone());
                     entry.node_results.remove(&primary_id);
-                } else if !ambiguous_node_keys.contains(&primary_id) {
+                } else {
                     entry.node_results.insert(
                         primary_id.clone(),
                         CachedNodeResult {
@@ -119,10 +144,12 @@ pub(super) fn parse_vitest_jest_json_output(
                 }
                 if !full_name.is_empty() && full_name != title {
                     let full_id = format!("{matched_file}::{full_name}");
-                    if !seen_node_keys.insert(full_id.clone()) {
+                    if ambiguous_node_keys.contains(full_id.as_str()) {
+                        // already marked ambiguous
+                    } else if !seen_node_keys.insert(full_id.clone()) {
                         ambiguous_node_keys.insert(full_id.clone());
                         entry.node_results.remove(&full_id);
-                    } else if !ambiguous_node_keys.contains(&full_id) {
+                    } else {
                         entry.node_results.insert(
                             full_id.clone(),
                             CachedNodeResult {
@@ -391,6 +418,8 @@ pub(super) fn parse_node_jsonl_batch_output(
     let mut seen_nodeids: BTreeSet<String> = BTreeSet::new();
     let mut ambiguous_nodeids: BTreeSet<String> = BTreeSet::new();
     let mut file_level_failed: BTreeSet<String> = BTreeSet::new();
+    let mut file_match_cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::with_capacity(runnable_to_source.len().max(8));
     for raw_line in stdout_str.lines() {
         let line = raw_line.trim();
         if !line.starts_with('{') || !line.ends_with('}') {
@@ -410,32 +439,35 @@ pub(super) fn parse_node_jsonl_batch_output(
         if raw_file.is_empty() {
             continue;
         }
-        let matched_file = {
-            let mut best: Option<(usize, &str)> = None;
-            let mut ambiguous = false;
-            for (runnable, src) in runnable_to_source {
-                if path_matches_suffix_on_boundary(&raw_file, runnable.as_str()) {
-                    let score = runnable.len();
-                    match best {
-                        Some((best_len, _)) if score > best_len => {
-                            best = Some((score, src.as_str()));
-                            ambiguous = false;
+        let matched_file = file_match_cache
+            .entry(raw_file.clone())
+            .or_insert_with(|| {
+                let mut best: Option<(usize, &str)> = None;
+                let mut ambiguous = false;
+                for (runnable, src) in runnable_to_source {
+                    if path_matches_suffix_on_boundary(&raw_file, runnable.as_str()) {
+                        let score = runnable.len();
+                        match best {
+                            Some((best_len, _)) if score > best_len => {
+                                best = Some((score, src.as_str()));
+                                ambiguous = false;
+                            }
+                            Some((best_len, best_src)) if score == best_len && best_src != src => {
+                                ambiguous = true;
+                            }
+                            None => best = Some((score, src.as_str())),
+                            _ => {}
                         }
-                        Some((best_len, best_src)) if score == best_len && best_src != src => {
-                            ambiguous = true;
-                        }
-                        None => best = Some((score, src.as_str())),
-                        _ => {}
                     }
                 }
-            }
-            if ambiguous {
-                None
-            } else {
-                best.map(|(_, s)| s.to_string())
-                    .or_else(|| match_testcase_to_file(Some(&raw_file), "", known_files))
-            }
-        };
+                if ambiguous {
+                    None
+                } else {
+                    best.map(|(_, s)| s.to_string())
+                        .or_else(|| match_testcase_to_file(Some(&raw_file), "", known_files))
+                }
+            })
+            .clone();
         let Some(test_file) = matched_file else {
             continue;
         };
@@ -789,6 +821,21 @@ pub(super) fn execute_frontend_test_batch(
                 };
                 command.arg("-t").arg(pat);
             }
+            let has_worker_override = extra_args.iter().any(|a| {
+                a == "--runInBand"
+                    || a == "-i"
+                    || a == "--maxWorkers"
+                    || a.starts_with("--maxWorkers=")
+                    || a == "--maxConcurrency"
+                    || a.starts_with("--maxConcurrency=")
+                    || a.starts_with("--poolOptions")
+                    || a == "--no-file-parallelism"
+            });
+            if !has_worker_override
+                && let Some(max_w) = crate::pressure::effective_frontend_max_workers()
+            {
+                command.arg(format!("--maxWorkers={max_w}"));
+            }
             for arg in extra_args {
                 command.arg(arg);
             }
@@ -810,17 +857,17 @@ pub(super) fn execute_frontend_test_batch(
                 pkg_active_pgid,
                 active_pgids,
             )?;
+            if output.cancelled {
+                return Err(invalid(
+                    "TEST_CANCELLED: frontend test child process group was terminated",
+                )
+                .into());
+            }
             if output.timed_out {
                 return Err(invalid(format!(
                     "frontend test execution timed out after {}s",
                     spec.policy.pytest_timeout_secs
                 ))
-                .into());
-            }
-            if output.cancelled {
-                return Err(invalid(
-                    "TEST_CANCELLED: frontend test child process group was terminated",
-                )
                 .into());
             }
             let stdout_str = String::from_utf8_lossy(&output.stdout);
@@ -990,8 +1037,8 @@ pub(super) fn execute_frontend_test_batch(
             && distinct_pkg_dirs.len() == pkg_groups.len()
             && !has_serial_frontend_flag(extra_args);
         if allow_parallel_pkgs {
-            const MAX_CONCURRENT_FE_PKGS: usize = 4;
-            let worker_count = pkg_groups.len().min(MAX_CONCURRENT_FE_PKGS);
+            let max_concurrent_fe_pkgs = crate::pressure::effective_parallel_workers(4);
+            let worker_count = pkg_groups.len().min(max_concurrent_fe_pkgs).max(1);
             let queue = Mutex::new(pkg_groups.into_iter().collect::<VecDeque<_>>());
             let run_ref = &run_one_pkg;
             let queue_ref = &queue;

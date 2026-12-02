@@ -3,6 +3,8 @@ use super::*;
 pub struct Client {
     pub(super) stream: UnixStream,
     pub(super) reader: BufReader<UnixStream>,
+    pub(super) read_buf: Vec<u8>,
+    pub(super) desynced: bool,
 }
 
 impl Client {
@@ -11,6 +13,11 @@ impl Client {
     }
 
     pub fn connect_with_timeout(read_timeout: Duration) -> Result<Self> {
+        let effective_read_timeout = if read_timeout.is_zero() {
+            Duration::from_millis(100)
+        } else {
+            read_timeout
+        };
         let sock = catalog::socket_path()?;
         let mut stream = UnixStream::connect(&sock).map_err(|e| {
             invalid(format!(
@@ -18,14 +25,25 @@ impl Client {
                 sock.display()
             ))
         })?;
-        stream.set_read_timeout(Some(read_timeout))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_read_timeout(Some(effective_read_timeout))?;
+        let write_timeout = effective_read_timeout.min(Duration::from_secs(30));
+        stream.set_write_timeout(Some(write_timeout))?;
         stream.write_all(BINARY_MAGIC)?;
         let reader = BufReader::new(stream.try_clone()?);
-        Ok(Self { stream, reader })
+        Ok(Self {
+            stream,
+            reader,
+            read_buf: Vec::with_capacity(4096),
+            desynced: false,
+        })
     }
 
     pub fn call(&mut self, request: &Request) -> Result<Value> {
+        use bincode::Options;
+
+        if self.desynced {
+            return Err(invalid("daemon client stream desynchronized; reconnect required").into());
+        }
         let arguments_json = if request.arguments.is_null()
             || request
                 .arguments
@@ -36,30 +54,60 @@ impl Client {
         } else {
             serde_json::to_vec(&request.arguments)?
         };
-        let bytes = bincode::serialize(&BinaryRequestRef {
-            root: request.root.as_deref(),
-            name: &request.name,
-            arguments_json: &arguments_json,
-            compact: request.compact,
-        })?;
+        let bytes = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_WIRE as u64)
+            .serialize(&BinaryRequestRef {
+                root: request.root.as_deref(),
+                name: &request.name,
+                arguments_json: &arguments_json,
+                compact: request.compact,
+            })?;
         if bytes.len() > MAX_WIRE {
             return Err(invalid("request too large").into());
         }
-        write_framed(&mut self.stream, &bytes)?;
+        if let Err(err) = write_framed(&mut self.stream, &bytes) {
+            self.desynced = true;
+            return Err(err);
+        }
 
         let mut length = [0u8; 4];
-        self.reader.read_exact(&mut length)?;
-        let length = u32::from_be_bytes(length) as usize;
-        if length > MAX_WIRE {
-            return Err(invalid("daemon response too large").into());
+        if let Err(err) = self.reader.read_exact(&mut length) {
+            self.desynced = true;
+            return Err(err.into());
         }
-        let mut response = vec![0u8; length];
-        self.reader.read_exact(&mut response)?;
-        let response: BinaryResponse = bincode::deserialize(&response)?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length == 0 || length > MAX_WIRE {
+            self.desynced = true;
+            return Err(invalid("daemon response frame empty or too large").into());
+        }
+        self.read_buf.resize(length, 0);
+        if let Err(err) = self.reader.read_exact(&mut self.read_buf) {
+            self.read_buf.clear();
+            self.desynced = true;
+            return Err(err.into());
+        }
+        let response: BinaryResponse = match bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_WIRE as u64)
+            .deserialize(&self.read_buf)
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.desynced = true;
+                return Err(err.into());
+            }
+        };
+        if self.read_buf.capacity() > 128 * 1024 {
+            self.read_buf.clear();
+            self.read_buf.shrink_to(4096);
+        }
         if response.ok {
             Ok(serde_json::from_slice(&response.payload)?)
         } else {
-            Err(ApplicationError(String::from_utf8(response.payload)?).into())
+            Err(ApplicationError(String::from_utf8_lossy(&response.payload).into_owned()).into())
         }
     }
 }
@@ -101,19 +149,19 @@ pub(super) fn is_idempotent_request(req: &Request) -> bool {
 pub(super) fn try_start_user_service_once() -> bool {
     static START_GATE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
     let gate = START_GATE.get_or_init(|| Mutex::new(None));
-    let mut last_attempt = gate.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(ts) = *last_attempt
-        && ts.elapsed() < SYSTEMCTL_START_COOLDOWN
     {
-        return false;
+        let mut last_attempt = gate.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ts) = *last_attempt
+            && ts.elapsed() < SYSTEMCTL_START_COOLDOWN
+        {
+            return false;
+        }
+        *last_attempt = Some(Instant::now());
     }
-    *last_attempt = Some(Instant::now());
-    std::process::Command::new("systemctl")
-        .args(["--user", "start", "test-context.service"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["--user", "start", "test-context.service"]);
+    crate::workspace::run_command_with_timeout(&mut cmd, Duration::from_secs(5), 16 * 1024)
+        .is_ok_and(|out| !out.timed_out && out.status.success())
 }
 
 pub fn request_pooled_or_local(req: &Request) -> Result<Value> {
@@ -123,15 +171,17 @@ pub fn request_pooled_or_local(req: &Request) -> Result<Value> {
         return request_or_local(req);
     }
     const MAX_POOLED_CLIENTS: usize = 4;
-    static CLIENT_POOL: OnceLock<Mutex<Vec<(PathBuf, Client)>>> = OnceLock::new();
+    const MAX_POOL_IDLE: Duration = Duration::from_secs(60);
+    static CLIENT_POOL: OnceLock<Mutex<Vec<(PathBuf, Instant, Client)>>> = OnceLock::new();
     let sock = catalog::socket_path().ok();
     let pool = CLIENT_POOL.get_or_init(|| Mutex::new(Vec::new()));
     let popped = sock.as_ref().and_then(|expected| {
         let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|(_, ts, _)| ts.elapsed() < MAX_POOL_IDLE);
         guard
             .iter()
-            .position(|(p, _)| p == expected)
-            .map(|idx| guard.swap_remove(idx).1)
+            .position(|(p, _, _)| p == expected)
+            .map(|idx| guard.swap_remove(idx).2)
     });
     if let Some(mut client) = popped {
         match client.call(req) {
@@ -139,7 +189,7 @@ pub fn request_pooled_or_local(req: &Request) -> Result<Value> {
                 if let Some(sock_path) = sock {
                     let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
                     if guard.len() < MAX_POOLED_CLIENTS {
-                        guard.push((sock_path, client));
+                        guard.push((sock_path, Instant::now(), client));
                     }
                 }
                 return Ok(val);
@@ -148,12 +198,16 @@ pub fn request_pooled_or_local(req: &Request) -> Result<Value> {
                 if let Some(sock_path) = sock {
                     let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
                     if guard.len() < MAX_POOLED_CLIENTS {
-                        guard.push((sock_path, client));
+                        guard.push((sock_path, Instant::now(), client));
                     }
                 }
                 return Err(err);
             }
-            Err(err) if is_timeout_error(err.as_ref()) => return Err(err),
+            Err(err) if is_timeout_error(err.as_ref()) => {
+                // Explicitly drop timed-out pooled client so late responses cannot desync future calls.
+                drop(client);
+                return Err(err);
+            }
             Err(_) => {
                 // Stale idle pooled connection closed by daemon; safe to retry idempotent request
             }
@@ -165,7 +219,7 @@ pub fn request_pooled_or_local(req: &Request) -> Result<Value> {
                 if let Some(sock_path) = sock {
                     let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
                     if guard.len() < MAX_POOLED_CLIENTS {
-                        guard.push((sock_path, fresh));
+                        guard.push((sock_path, Instant::now(), fresh));
                     }
                 }
                 return Ok(val);
@@ -174,12 +228,15 @@ pub fn request_pooled_or_local(req: &Request) -> Result<Value> {
                 if let Some(sock_path) = sock {
                     let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
                     if guard.len() < MAX_POOLED_CLIENTS {
-                        guard.push((sock_path, fresh));
+                        guard.push((sock_path, Instant::now(), fresh));
                     }
                 }
                 return Err(err);
             }
-            Err(err) if is_timeout_error(err.as_ref()) => return Err(err),
+            Err(err) if is_timeout_error(err.as_ref()) => {
+                drop(fresh);
+                return Err(err);
+            }
             Err(_) => {}
         }
     }
@@ -375,6 +432,9 @@ pub fn native_bridge(mut input: impl Read, mut output: impl Write) -> Result<()>
 }
 
 pub(super) fn write_framed(stream: &mut impl Write, payload: &[u8]) -> Result<()> {
+    if payload.len() > MAX_WIRE {
+        return Err(invalid("framed IPC payload exceeds MAX_WIRE").into());
+    }
     let len_bytes = u32::try_from(payload.len())?.to_be_bytes();
     let mut header_off = 0usize;
     let mut payload_off = 0usize;

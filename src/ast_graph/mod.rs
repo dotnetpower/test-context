@@ -40,6 +40,7 @@ mod polyglot;
 mod tests;
 
 use snapshot::*;
+pub(crate) use snapshot::AST_SNAPSHOT_SCHEMA;
 use classify::*;
 use query::*;
 use bridges::*;

@@ -144,19 +144,30 @@ enum Action {
     },
 }
 
+fn canonicalize_cli_root(root: &std::path::Path) -> Result<PathBuf> {
+    root.canonicalize().map_err(|e| {
+        invalid(format!(
+            "workspace root does not exist or cannot be canonicalized ({}): {e}",
+            root.display()
+        ))
+        .into()
+    })
+}
+
 fn main() {
     // Support invocation via `tctx-pytest`, `tctx-cargo-test`, `tctx-vitest`, or `tctx-jest` symlink as a drop-in replacement
-    let argv0 = std::env::args()
-        .next()
+    let all_args: Vec<String> = std::env::args().collect();
+    let argv0 = all_args
+        .first()
         .and_then(|p| {
             PathBuf::from(p)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
         })
         .unwrap_or_default();
+    let raw_args = all_args.get(1..).unwrap_or(&[]);
     if argv0 == "tctx-pytest" {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        match run_pytest_dropin(PathBuf::from("."), &raw_args) {
+        match run_pytest_dropin(PathBuf::from("."), raw_args) {
             Ok(code) => std::process::exit(code),
             Err(err) => {
                 eprintln!("tctx-pytest error: {err}");
@@ -165,8 +176,7 @@ fn main() {
         }
     }
     if argv0 == "tctx-cargo-test" {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        match run_cargo_test_dropin(PathBuf::from("."), &raw_args) {
+        match run_cargo_test_dropin(PathBuf::from("."), raw_args) {
             Ok(code) => std::process::exit(code),
             Err(err) => {
                 eprintln!("tctx-cargo-test error: {err}");
@@ -175,13 +185,12 @@ fn main() {
         }
     }
     if argv0 == "tctx-vitest" || argv0 == "tctx-jest" {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
         let req_runner = if argv0 == "tctx-jest" {
             "jest"
         } else {
             "vitest"
         };
-        match run_frontend_dropin(PathBuf::from("."), &raw_args, req_runner) {
+        match run_frontend_dropin(PathBuf::from("."), raw_args, req_runner) {
             Ok(code) => std::process::exit(code),
             Err(err) => {
                 eprintln!("{argv0} error: {err}");
@@ -293,7 +302,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Action::Status => {
-            let root = args.root.canonicalize()?;
+            let root = canonicalize_cli_root(&args.root)?;
             let res = daemon::request_or_local(&daemon::Request {
                 root: Some(root),
                 name: "test_status".to_string(),
@@ -304,7 +313,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Action::Sync { wait } => {
-            let root = args.root.canonicalize()?;
+            let root = canonicalize_cli_root(&args.root)?;
             let res = daemon::request_or_local(&daemon::Request {
                 root: Some(root),
                 name: "test_sync".to_string(),
@@ -315,7 +324,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Action::Invalidate { file } => {
-            let root = args.root.canonicalize()?;
+            let root = canonicalize_cli_root(&args.root)?;
             let res = daemon::request_or_local(&daemon::Request {
                 root: Some(root),
                 name: "test_invalidate".to_string(),
@@ -326,7 +335,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Action::Graph { file } => {
-            let root = args.root.canonicalize()?;
+            let root = canonicalize_cli_root(&args.root)?;
             let res = daemon::request_or_local(&daemon::Request {
                 root: Some(root),
                 name: "test_graph".to_string(),
@@ -556,5 +565,48 @@ mod tests {
         let parsed_bin = parse_cargo_test_dropin_args(tmp.path(), &bin_args);
         assert_eq!(parsed_bin.targets, vec!["src/bin/helper.rs".to_string()]);
         assert_eq!(parsed_bin.k, None);
+
+        // Round 4: flag-like token after -p / --test / --bin must report Cargo-compatible missing value error.
+        let missing_pkg: Vec<String> = ["test", "-p", "--lib"].into_iter().map(String::from).collect();
+        let parsed_missing = parse_cargo_test_dropin_args(tmp.path(), &missing_pkg);
+        assert!(
+            parsed_missing
+                .unresolved_target_error
+                .as_deref()
+                .is_some_and(|e| e.contains("a value is required for '-p <SPEC>'"))
+        );
+
+        // Round 5: pytest_dropin & frontend_dropin handle `--` separator, `=` forms, and reject `..`.
+        let py_args: Vec<String> = ["-k=fast", "-m=unit", "--", "-weird_test.py"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let py_parsed = cli::parse_pytest_dropin_args(&py_args);
+        assert_eq!(py_parsed.k.as_deref(), Some("fast"));
+        assert_eq!(py_parsed.mark.as_deref(), Some("unit"));
+        assert_eq!(py_parsed.targets, vec!["-weird_test.py".to_string()]);
+
+        let fe_args: Vec<String> = ["run", "--bail", "--testNamePattern=App", "--", "../outside.test.ts::case1", "-flagpat"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let fe_parsed = cli::parse_frontend_dropin_args(tmp.path(), &fe_args);
+        assert_eq!(fe_parsed.k.as_deref(), Some("App"));
+        assert!(fe_parsed.usage_error.is_none());
+        assert!(fe_parsed.targets.is_empty());
+        assert_eq!(
+            fe_parsed.extra_args,
+            vec![
+                "--bail".to_string(),
+                "../outside.test.ts::case1".to_string(),
+                "--".to_string(),
+                "-flagpat".to_string(),
+            ]
+        );
+
+        let py_cov_args: Vec<String> = ["--cov"].into_iter().map(String::from).collect();
+        let py_cov_parsed = cli::parse_pytest_dropin_args(&py_cov_args);
+        assert!(py_cov_parsed.usage_error.is_none());
+        assert_eq!(py_cov_parsed.extra_args, vec!["--cov".to_string()]);
     }
 }

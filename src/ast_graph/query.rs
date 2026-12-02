@@ -40,24 +40,54 @@ impl DependencyGraph {
             computed_roots = self.compute_local_python_roots();
             &computed_roots
         };
-        let excluded = [
-            "pytest",
-            "_pytest",
-            "conftest",
-            "anyio",
-            "trio",
-            "hypothesis",
-            "pytest_asyncio",
-            "pytest_trio",
-            "pytest_cov",
-        ];
         let mut externals = BTreeSet::new();
         let num_indexed = self.file_index_to_path.len();
-        let mut relevant_paths = BTreeSet::new();
+        let mut collect_from_node = |node: &FileNode| {
+            for spec in &node.parsed.imports {
+                if spec.level > 0 || spec.module.is_empty() {
+                    continue;
+                }
+                let (top, rest) = match spec.module.split_once('.') {
+                    Some((t, r)) => (t, Some(r)),
+                    None => (spec.module.as_str(), None),
+                };
+                if top.is_empty()
+                    || local_roots.contains(top)
+                    || matches!(
+                        top,
+                        "pytest"
+                            | "_pytest"
+                            | "conftest"
+                            | "anyio"
+                            | "trio"
+                            | "hypothesis"
+                            | "pytest_asyncio"
+                            | "pytest_trio"
+                            | "pytest_cov"
+                    )
+                {
+                    continue;
+                }
+                externals.insert(top.to_string());
+                if matches!(
+                    top,
+                    "fastapi" | "azure" | "openai" | "pydantic" | "httpx" | "starlette"
+                ) && rest.is_some_and(|r| !r.contains('.'))
+                {
+                    externals.insert(spec.module.clone());
+                }
+            }
+        };
         if num_indexed == self.files.len() && num_indexed > 0 {
             let mut seen = vec![false; num_indexed];
             for test_file in test_files {
-                relevant_paths.insert(test_file.as_str());
+                if let Some(&tid) = self.path_to_id.get(test_file) {
+                    if let Some(slot) = seen.get_mut(tid as usize) {
+                        *slot = true;
+                    }
+                } else if let Some(node) = self.files.get(test_file) {
+                    collect_from_node(node);
+                }
                 if let Some(ids) = self.transitive_dep_ids_for_test.get(test_file) {
                     for &id in ids {
                         if let Some(slot) = seen.get_mut(id as usize) {
@@ -67,34 +97,16 @@ impl DependencyGraph {
                 }
             }
             for (idx, flag) in seen.into_iter().enumerate() {
-                if flag {
-                    relevant_paths.insert(self.file_index_to_path[idx].as_str());
+                if flag
+                    && let Some(node) = self.files.get(&self.file_index_to_path[idx])
+                {
+                    collect_from_node(node);
                 }
             }
         } else {
             for test_file in test_files {
-                relevant_paths.insert(test_file.as_str());
-            }
-        }
-        for path in relevant_paths {
-            let Some(node) = self.files.get(path) else {
-                continue;
-            };
-            for spec in &node.parsed.imports {
-                if spec.level > 0 || spec.module.is_empty() {
-                    continue;
-                }
-                let top = spec.module.split('.').next().unwrap_or("");
-                if top.is_empty() || local_roots.contains(top) || excluded.contains(&top) {
-                    continue;
-                }
-                externals.insert(top.to_string());
-                if matches!(
-                    top,
-                    "fastapi" | "azure" | "openai" | "pydantic" | "httpx" | "starlette"
-                ) && spec.module.split('.').count() <= 2
-                {
-                    externals.insert(spec.module.clone());
+                if let Some(node) = self.files.get(test_file) {
+                    collect_from_node(node);
                 }
             }
         }
@@ -129,6 +141,16 @@ impl DependencyGraph {
                         queue.push_back(imp_id);
                     }
                 }
+            }
+            if extra.is_empty() {
+                // `file_index_to_path` is already strictly sorted in `BTreeMap` order.
+                let mut out = Vec::new();
+                for (idx, &flag) in visited.iter().enumerate() {
+                    if flag {
+                        out.push(self.file_index_to_path[idx].clone());
+                    }
+                }
+                return out;
             }
             for (idx, &flag) in visited.iter().enumerate() {
                 if flag {
@@ -247,6 +269,15 @@ impl DependencyGraph {
             if let Some(node) = self.files.get(curr_path) {
                 if node.is_test {
                     tests.insert(curr_path.clone());
+                }
+                if node.is_config || self.tsconfig_extends_rev.contains_key(curr_path.as_str()) {
+                    for (test_path, ids) in &self.transitive_dep_ids_for_test {
+                        if !tests.contains(test_path)
+                            && self.is_config_relevant_to_test_ids(curr_path, test_path, ids)
+                        {
+                            tests.insert(test_path.clone());
+                        }
+                    }
                 }
                 if node.is_conftest {
                     let scope_dir = conftest_scope_dir(curr_path);
@@ -1004,11 +1035,21 @@ impl DependencyGraph {
             self.base_hasher_for_test(test_path, &reachable_ids, &base_hasher, &non_py_base_hasher);
         self.update_relevant_config_hashes(&mut hasher, test_path, &reachable_ids);
         self.update_runtime_dep_raw_hashes(&mut hasher, test_path, &reachable_ids);
+        let full_env_digest = self
+            .files
+            .values()
+            .any(node_has_dynamic_env)
+            .then(compute_full_process_env_digest);
         for &dep_id in &reachable_ids {
             if let Some(dep_path) = self.file_index_to_path.get(dep_id as usize)
                 && let Some(node) = self.files.get(dep_path)
             {
-                let bytes = build_node_hash_bytes(dep_path, node, dep_id == self_id);
+                let bytes = build_node_hash_bytes_with_env(
+                    dep_path,
+                    node,
+                    dep_id == self_id,
+                    full_env_digest.as_deref(),
+                );
                 hasher.update(&bytes);
             }
         }
@@ -1192,9 +1233,10 @@ impl DependencyGraph {
             }
         }
         scored.sort();
-        let mut suggestions = Vec::new();
+        let mut suggestions = Vec::with_capacity(5);
+        let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(5);
         for (_, cand) in scored {
-            if !suggestions.contains(&cand) {
+            if emitted.insert(cand.clone()) {
                 suggestions.push(cand);
                 if suggestions.len() >= 5 {
                     break;
@@ -1208,7 +1250,11 @@ impl DependencyGraph {
 
 /// Computes iterative Tarjan Strongly Connected Components (in reverse topological order)
 /// and propagates reachability bitsets bottom-up across the condensed DAG.
-pub(super) fn compute_scc_reachability_bitsets(adj: &[Vec<u32>]) -> (Vec<u32>, Vec<Vec<u64>>) {
+const MAX_SCC_BITSET_BYTES: usize = 32 * 1024 * 1024;
+
+pub(super) fn compute_scc_reachability_bitsets(
+    adj: &[Vec<u32>],
+) -> Option<(Vec<u32>, Vec<Vec<u64>>)> {
     let n = adj.len();
     let mut index = vec![u32::MAX; n];
     let mut lowlink = vec![0u32; n];
@@ -1277,6 +1323,13 @@ pub(super) fn compute_scc_reachability_bitsets(adj: &[Vec<u32>]) -> (Vec<u32>, V
 
     // Tarjan emits SCCs in reverse topological order: every outgoing edge goes to a lower SCC ID.
     let words = n.div_ceil(64);
+    let estimated_bytes = scc_members
+        .len()
+        .saturating_mul(words)
+        .saturating_mul(std::mem::size_of::<u64>());
+    if estimated_bytes > MAX_SCC_BITSET_BYTES {
+        return None;
+    }
     let mut scc_bits: Vec<Vec<u64>> = Vec::with_capacity(scc_members.len());
     for (scc_id, members) in scc_members.iter().enumerate() {
         let mut bits = vec![0u64; words];
@@ -1296,7 +1349,7 @@ pub(super) fn compute_scc_reachability_bitsets(adj: &[Vec<u32>]) -> (Vec<u32>, V
         }
         scc_bits.push(bits);
     }
-    (node_to_scc, scc_bits)
+    Some((node_to_scc, scc_bits))
 }
 
 pub(super) fn extract_sorted_ids_from_bitset(bits: &[u64]) -> Vec<u32> {
@@ -1331,24 +1384,58 @@ pub(super) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8
 pub(super) fn edit_distance(a: &str, b: &str) -> usize {
     const MAX_LEN: usize = 128;
     const CUTOFF: usize = 8;
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    if a_bytes.len() > MAX_LEN
-        || b_bytes.len() > MAX_LEN
-        || a_bytes.len().abs_diff(b_bytes.len()) > CUTOFF
+    if a.is_ascii() && b.is_ascii() {
+        let a_bytes = a.as_bytes();
+        let b_bytes = b.as_bytes();
+        if a_bytes.len() > MAX_LEN
+            || b_bytes.len() > MAX_LEN
+            || a_bytes.len().abs_diff(b_bytes.len()) > CUTOFF
+        {
+            return 99;
+        }
+        let m = b_bytes.len();
+        let mut prev = [0usize; MAX_LEN + 1];
+        let mut curr = [0usize; MAX_LEN + 1];
+        for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
+            *slot = j;
+        }
+        for (i, &ca) in a_bytes.iter().enumerate() {
+            curr[0] = i + 1;
+            let mut row_min = curr[0];
+            for (j, &cb) in b_bytes.iter().enumerate() {
+                let cost = usize::from(!ca.eq_ignore_ascii_case(&cb));
+                let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+                curr[j + 1] = val;
+                if val < row_min {
+                    row_min = val;
+                }
+            }
+            if row_min > CUTOFF {
+                return 99;
+            }
+            prev[..=m].copy_from_slice(&curr[..=m]);
+        }
+        return prev[m];
+    }
+    // Unicode scalar value fallback so multibyte characters count as 1 edit instead of 3-4 bytes.
+    let a_chars: Vec<char> = a.chars().take(MAX_LEN + 1).collect();
+    let b_chars: Vec<char> = b.chars().take(MAX_LEN + 1).collect();
+    if a_chars.len() > MAX_LEN
+        || b_chars.len() > MAX_LEN
+        || a_chars.len().abs_diff(b_chars.len()) > CUTOFF
     {
         return 99;
     }
-    let m = b_bytes.len();
+    let m = b_chars.len();
     let mut prev = [0usize; MAX_LEN + 1];
     let mut curr = [0usize; MAX_LEN + 1];
     for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
         *slot = j;
     }
-    for (i, &ca) in a_bytes.iter().enumerate() {
+    for (i, &ca) in a_chars.iter().enumerate() {
         curr[0] = i + 1;
         let mut row_min = curr[0];
-        for (j, &cb) in b_bytes.iter().enumerate() {
+        for (j, &cb) in b_chars.iter().enumerate() {
             let cost = usize::from(!ca.eq_ignore_ascii_case(&cb));
             let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
             curr[j + 1] = val;

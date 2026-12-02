@@ -1,3 +1,4 @@
+//! Layer: L6 | Domain: auto_healed
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,9 +49,10 @@ pub(super) fn tokenize_rust(source: &str) -> Vec<RsToken<'_>> {
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
                 i += 2;
                 let mut depth = 1usize;
+                const MAX_RUST_COMMENT_DEPTH: usize = 512;
                 while i < len && depth > 0 {
                     if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
+                        depth = depth.saturating_add(1).min(MAX_RUST_COMMENT_DEPTH);
                         i += 2;
                     } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                         depth -= 1;
@@ -228,7 +230,7 @@ pub(super) fn try_scan_rust_raw_or_byte_string(source: &str, start_idx: usize) -
         hashes += 1;
         i += 1;
     }
-    if i >= len || bytes[i] != b'"' {
+    if hashes > 255 || i >= len || bytes[i] != b'"' {
         return None;
     }
     let content_start = i + 1;
@@ -356,23 +358,25 @@ pub(super) fn normalize_include_ref(lit: &str) -> Option<String> {
 /// ancestor manifest first) so both conventional nested crates AND custom `[lib] path` targets
 /// declared in an outer `Cargo.toml` are discovered.
 pub fn owning_rust_crate_dirs(path: &str, files: &BTreeMap<String, FileNode>) -> Vec<String> {
-    let mut dirs = Vec::new();
+    let mut dirs = Vec::with_capacity(4);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(4);
+    let mut manifest_buf = String::with_capacity(path.len() + 12);
     let mut cur = Path::new(path).parent();
     while let Some(dir) = cur {
         let dir_str = normalize_rel_str(dir);
-        let manifest = if dir_str.is_empty() {
-            "Cargo.toml".to_string()
-        } else {
-            format!("{dir_str}/Cargo.toml")
-        };
-        if files.contains_key(&manifest) && !dirs.contains(&dir_str) {
+        manifest_buf.clear();
+        if !dir_str.is_empty() {
+            manifest_buf.push_str(&dir_str);
+            manifest_buf.push('/');
+        }
+        manifest_buf.push_str("Cargo.toml");
+        if files.contains_key(manifest_buf.as_str()) && seen.insert(dir_str.clone()) {
             dirs.push(dir_str);
         }
         cur = dir.parent();
     }
-    let fallback = rust_crate_dir(path);
     if dirs.is_empty() {
-        dirs.push(fallback);
+        dirs.push(rust_crate_dir(path));
     }
     dirs
 }
@@ -1530,13 +1534,15 @@ pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_
 }
 
 pub(super) fn parse_rust_use_statement(tokens: &[RsToken<'_>], start: usize) -> (Vec<ImportSpec>, usize) {
+    const MAX_USE_STMT_TOKENS: usize = 16_384;
     let n = tokens.len();
+    let max_end = start.saturating_add(MAX_USE_STMT_TOKENS).min(n);
     let mut end = start;
     let mut brace_depth = 0usize;
-    while end < n {
+    while end < max_end {
         match &tokens[end] {
             RsToken::LBrace => {
-                brace_depth += 1;
+                brace_depth = brace_depth.saturating_add(1);
                 end += 1;
             }
             RsToken::RBrace => {
@@ -1579,74 +1585,89 @@ pub(super) fn parse_rust_use_statement(tokens: &[RsToken<'_>], start: usize) -> 
 }
 
 pub(super) fn expand_rust_use_slice(prefix: &[String], slice: &[RsToken<'_>]) -> Vec<Vec<String>> {
-    let mut results = Vec::new();
-    let mut current = prefix.to_vec();
-    let mut i = 0usize;
-    let n = slice.len();
-    while i < n {
-        match &slice[i] {
-            RsToken::ColonColon => {
-                i += 1;
-            }
-            RsToken::Ident("as") => {
-                i += 2;
-            }
-            RsToken::Ident(seg) => {
-                if *seg == "self" && !current.is_empty() {
-                    // `use crate::foo::{self, bar}` -> `current` itself is imported
-                } else {
-                    current.push((*seg).to_string());
+    const MAX_USE_EXPAND_DEPTH: usize = 32;
+    const MAX_USE_EXPAND_PATHS: usize = 2048;
+    fn expand_inner(
+        prefix: &[String],
+        slice: &[RsToken<'_>],
+        rec_depth: usize,
+        results: &mut Vec<Vec<String>>,
+    ) {
+        if rec_depth > MAX_USE_EXPAND_DEPTH || results.len() >= MAX_USE_EXPAND_PATHS {
+            return;
+        }
+        let mut current = prefix.to_vec();
+        let mut i = 0usize;
+        let n = slice.len();
+        while i < n {
+            match &slice[i] {
+                RsToken::ColonColon => {
+                    i += 1;
                 }
-                i += 1;
-            }
-            RsToken::Star => {
-                current.push("*".to_string());
-                i += 1;
-            }
-            RsToken::LBrace => {
-                // Find matching RBrace and split top-level comma items
-                let mut depth = 1usize;
-                let mut j = i + 1;
-                let mut item_start = j;
-                while j < n && depth > 0 {
-                    match &slice[j] {
-                        RsToken::LBrace => {
-                            depth += 1;
-                            j += 1;
-                        }
-                        RsToken::RBrace => {
-                            depth -= 1;
-                            if depth == 0 {
+                RsToken::Ident("as") => {
+                    i += 2;
+                }
+                RsToken::Ident(seg) => {
+                    if *seg == "self" && !current.is_empty() {
+                        // `use crate::foo::{self, bar}` -> `current` itself is imported
+                    } else {
+                        current.push((*seg).to_string());
+                    }
+                    i += 1;
+                }
+                RsToken::Star => {
+                    current.push("*".to_string());
+                    i += 1;
+                }
+                RsToken::LBrace => {
+                    let mut depth = 1usize;
+                    let mut j = i + 1;
+                    let mut item_start = j;
+                    while j < n && depth > 0 {
+                        match &slice[j] {
+                            RsToken::LBrace => {
+                                depth = depth.saturating_add(1);
+                                j += 1;
+                            }
+                            RsToken::RBrace => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    let sub = &slice[item_start..j];
+                                    if !sub.is_empty() {
+                                        expand_inner(&current, sub, rec_depth + 1, results);
+                                    }
+                                }
+                                j += 1;
+                            }
+                            RsToken::Comma if depth == 1 => {
                                 let sub = &slice[item_start..j];
                                 if !sub.is_empty() {
-                                    results.extend(expand_rust_use_slice(&current, sub));
+                                    expand_inner(&current, sub, rec_depth + 1, results);
                                 }
+                                j += 1;
+                                item_start = j;
                             }
-                            j += 1;
-                        }
-                        RsToken::Comma if depth == 1 => {
-                            let sub = &slice[item_start..j];
-                            if !sub.is_empty() {
-                                results.extend(expand_rust_use_slice(&current, sub));
+                            _ => {
+                                j += 1;
                             }
-                            j += 1;
-                            item_start = j;
                         }
-                        _ => {
-                            j += 1;
+                        if results.len() >= MAX_USE_EXPAND_PATHS {
+                            return;
                         }
                     }
+                    return;
                 }
-                return results;
-            }
-            _ => {
-                i += 1;
+                _ => {
+                    i += 1;
+                }
             }
         }
+        if !current.is_empty() && results.len() < MAX_USE_EXPAND_PATHS {
+            results.push(current);
+        }
     }
-    if !current.is_empty() {
-        results.push(current);
-    }
+    let mut results = Vec::new();
+    expand_inner(prefix, slice, 0, &mut results);
     results
 }
 

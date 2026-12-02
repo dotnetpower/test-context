@@ -3,14 +3,14 @@ use super::*;
 pub fn serve() -> Result<()> {
     STOP_REQUESTED.store(false, Ordering::Release);
     unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            request_stop as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            request_stop as *const () as libc::sighandler_t,
-        );
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = request_stop as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        // Explicitly omit SA_RESTART so blocking poll/accept wakes immediately on SIGTERM/SIGINT.
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let dir = catalog::state_dir()?;
     let lock_path = dir.join("daemon.lock");
@@ -26,19 +26,31 @@ pub fn serve() -> Result<()> {
         .map_err(|_| invalid("another tctx daemon is already running"))?;
 
     let sock_path = catalog::socket_path()?;
-    if sock_path.exists() {
-        let metadata = std::fs::symlink_metadata(&sock_path)?;
-        if !metadata.file_type().is_socket()
-            || metadata.file_type().is_symlink()
-            || metadata.uid() != unsafe { libc::geteuid() }
-        {
-            return Err(invalid(format!(
-                "refusing to replace non-socket or unowned runtime path: {}",
-                sock_path.display()
-            ))
-            .into());
+    match std::fs::symlink_metadata(&sock_path) {
+        Ok(metadata) => {
+            let euid = unsafe { libc::geteuid() };
+            if !metadata.file_type().is_socket()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != euid
+            {
+                return Err(invalid(format!(
+                    "refusing to replace non-socket or unowned runtime path: {}",
+                    sock_path.display()
+                ))
+                .into());
+            }
+            // Re-verify inode & ownership immediately before stale unlink.
+            if let Ok(recheck) = std::fs::symlink_metadata(&sock_path)
+                && recheck.file_type().is_socket()
+                && !recheck.file_type().is_symlink()
+                && recheck.uid() == euid
+                && recheck.ino() == metadata.ino()
+            {
+                let _ = std::fs::remove_file(&sock_path);
+            }
         }
-        let _ = std::fs::remove_file(&sock_path);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let tmp_sock = dir.join("sock.tmp");
     let _ = std::fs::remove_file(&tmp_sock);
@@ -55,6 +67,9 @@ pub fn serve() -> Result<()> {
     listener.set_nonblocking(true)?;
     std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&tmp_sock, &sock_path)?;
+    if let Ok(dir_fd) = std::fs::File::open(&dir) {
+        let _ = dir_fd.sync_all();
+    }
     let runtime_identity = Arc::new(RuntimeIdentity::capture(&dir, &sock_path, &lock_file)?);
 
     if let Ok(gc_res) = registration::prune(true) {
@@ -545,6 +560,38 @@ pub(super) fn read_until_len_deadline(
     Ok(Some(true))
 }
 
+const MAX_GLOBAL_INFLIGHT_WIRE_BYTES: usize = 32 * 1024 * 1024;
+static GLOBAL_INFLIGHT_WIRE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+struct InflightWireBudgetGuard(usize);
+
+impl InflightWireBudgetGuard {
+    fn try_reserve(bytes: usize) -> Option<Self> {
+        let mut cur = GLOBAL_INFLIGHT_WIRE_BYTES.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > MAX_GLOBAL_INFLIGHT_WIRE_BYTES {
+                return None;
+            }
+            match GLOBAL_INFLIGHT_WIRE_BYTES.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(bytes)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InflightWireBudgetGuard {
+    fn drop(&mut self) {
+        GLOBAL_INFLIGHT_WIRE_BYTES.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
 pub(super) fn read_next_frame_bounded(
     stream: &mut UnixStream,
     buf: &mut Vec<u8>,
@@ -558,9 +605,14 @@ pub(super) fn read_next_frame_bounded(
         Some(true) => {}
     }
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if len == 0 {
+        return Err(invalid("empty zero-length frame").into());
+    }
     if len > MAX_WIRE {
         return Err(invalid("frame exceeds MAX_WIRE").into());
     }
+    let _budget = InflightWireBudgetGuard::try_reserve(len)
+        .ok_or_else(|| invalid("daemon global in-flight IPC wire budget exceeded"))?;
     match read_until_len_deadline(stream, buf, 4 + len, deadline, soft_timeout)? {
         None => return Ok(FrameReadOutcome::PartialTimeout),
         Some(false) => {
@@ -572,11 +624,19 @@ pub(super) fn read_next_frame_bounded(
         }
         Some(true) => {}
     }
-    let payload = buf[4..4 + len].to_vec();
-    buf.drain(..4 + len);
-    if buf.capacity() > 64 * 1024 && buf.is_empty() {
-        buf.shrink_to(4096);
-    }
+    let total = 4 + len;
+    let payload = if buf.len() == total {
+        let tail = buf.split_off(4);
+        buf.clear();
+        if buf.capacity() > 64 * 1024 {
+            buf.shrink_to(4096);
+        }
+        tail
+    } else {
+        let p = buf[4..total].to_vec();
+        buf.drain(..total);
+        p
+    };
     Ok(FrameReadOutcome::Complete(payload))
 }
 
@@ -585,21 +645,44 @@ pub(super) fn try_pop_buffered_frame(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>
         return Ok(None);
     }
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if len == 0 {
+        return Err(invalid("empty zero-length frame").into());
+    }
     if len > MAX_WIRE {
         return Err(invalid("frame exceeds MAX_WIRE").into());
     }
-    if buf.len() < 4 + len {
+    let total = 4 + len;
+    if buf.len() < total {
         return Ok(None);
     }
-    let payload = buf[4..4 + len].to_vec();
-    buf.drain(..4 + len);
+    let payload = if buf.len() == total {
+        let tail = buf.split_off(4);
+        buf.clear();
+        tail
+    } else {
+        let p = buf[4..total].to_vec();
+        buf.drain(..total);
+        p
+    };
     Ok(Some(payload))
 }
 
 pub(super) fn decode_persistent_request(protocol: PersistentProtocol, payload: &[u8]) -> Result<Request> {
+    use bincode::Options;
+
+    if payload.len() > MAX_WIRE {
+        return Err(invalid("frame exceeds MAX_WIRE").into());
+    }
     match protocol {
         PersistentProtocol::Binary => {
-            let bin_req: BinaryRequest = bincode::deserialize(payload)?;
+            let bin_req: BinaryRequest = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .allow_trailing_bytes()
+                .with_limit(MAX_WIRE as u64)
+                .deserialize(payload)?;
+            if bin_req.arguments_json.len() > MAX_WIRE {
+                return Err(invalid("request arguments exceed MAX_WIRE").into());
+            }
             let arguments: Value = if bin_req.arguments_json.is_empty() {
                 json!({})
             } else {

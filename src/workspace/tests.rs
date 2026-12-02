@@ -98,6 +98,21 @@ fn root_gitignore_excludes_mutable_runtime_dirs_and_honors_negation() {
     let ws2 = Workspace::new(root2.path(), Vec::new(), Vec::new()).unwrap();
     let inv2 = ws2.files_limited(&MemoryPolicy::default()).unwrap();
     assert_eq!(inv2.files, vec![PathBuf::from("src/nested/keep.py")]);
+
+    // Round 6: pathological .gitignore with >4096 active rules fails closed safely to empty matcher.
+    let root3 = tempfile::tempdir().unwrap();
+    let many_rules: String = (0..4200).map(|i| format!("rule_{i}.tmp\n")).collect();
+    std::fs::write(root3.path().join(".gitignore"), many_rules).unwrap();
+    let ws3 = Workspace::new(root3.path(), Vec::new(), Vec::new()).unwrap();
+    assert!(!ws3.is_gitignored_entry(Path::new("rule_0.tmp"), false));
+
+    // Round 8: capture_with_timeout surfaces explicit timeout error message instead of raw signal 9.
+    let mut sleep_cmd = std::process::Command::new("sh");
+    sleep_cmd.args(["-c", "sleep 5"]);
+    let err = capture_with_timeout(&mut sleep_cmd, Duration::from_millis(80))
+        .expect_err("sleeping command must time out")
+        .to_string();
+    assert!(err.contains("timed out"), "expected timeout error, got: {err}");
 }
 
 #[cfg(unix)]

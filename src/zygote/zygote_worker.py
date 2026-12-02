@@ -3,7 +3,7 @@ import sys
 # `resource.py` or `json.py` can NEVER shadow a bootstrap import before auditing is installed.
 _orig_sys_path = list(sys.path)
 _bootstrap_cwd = None
-sys.path = [p for p in sys.path if p not in ("", ".") and not p.startswith(tuple(x for x in (sys.prefix, sys.base_prefix) if False))]
+sys.path = [p for p in sys.path if p not in ("", ".")]
 import os as _os_early
 _parent_startup_root = _os_early.path.realpath(_os_early.getcwd())
 _pp_raw = [p for p in _os_early.environ.get("PYTHONPATH", "").split(_os_early.pathsep) if p]
@@ -91,6 +91,9 @@ def _startup_stamp(p):
     except Exception:
         return None
 
+_STARTUP_ISLINK_CACHE = {}
+
+
 def _startup_has_symlink_component(raw_p):
     try:
         abs_p = raw_p if os.path.isabs(raw_p) else os.path.join(_parent_startup_root, raw_p)
@@ -102,18 +105,26 @@ def _startup_has_symlink_component(raw_p):
             cur = os.path.join(cur, part) if cur else part
             if part == "..":
                 continue
-            try:
-                if os.path.islink(cur):
-                    return True
-            except Exception:
-                pass
+            cached = _STARTUP_ISLINK_CACHE.get(cur)
+            if cached is None:
+                try:
+                    cached = os.path.islink(cur)
+                except Exception:
+                    cached = False
+                if len(_STARTUP_ISLINK_CACHE) >= 8192:
+                    _STARTUP_ISLINK_CACHE.clear()
+                _STARTUP_ISLINK_CACHE[cur] = cached
+            if cached:
+                return True
     except Exception:
-        pass
+        return True
     return False
 
 _FRAME_REALPATH_CACHE = {}
 
 def _cached_frame_realpath(fn):
+    if not fn or fn.startswith("<"):
+        return fn
     cached = _FRAME_REALPATH_CACHE.get(fn)
     if cached is not None:
         return cached
@@ -121,8 +132,9 @@ def _cached_frame_realpath(fn):
         res = os.path.realpath(fn)
     except Exception:
         res = fn
-    if len(_FRAME_REALPATH_CACHE) < 8192:
-        _FRAME_REALPATH_CACHE[fn] = res
+    if len(_FRAME_REALPATH_CACHE) >= 8192:
+        _FRAME_REALPATH_CACHE.clear()
+    _FRAME_REALPATH_CACHE[fn] = res
     return res
 
 def _startup_is_internal_caller():
@@ -148,10 +160,10 @@ def _startup_is_internal_caller():
                 if real_fn == _parent_startup_root or real_fn.startswith(_parent_startup_root + os.sep):
                     return False
                 bn = os.path.basename(fn)
-                if bn in ("posixpath.py", "genericpath.py", "ntpath.py", "pathlib.py", "stat.py", "subprocess.py"):
+                if bn in ("posixpath.py", "genericpath.py", "ntpath.py", "pathlib.py", "_local.py", "_abc.py", "stat.py", "subprocess.py"):
                     f = f.f_back
                     continue
-                if bn in ("site.py", "sysconfig.py", "inspect.py", "linecache.py", "tokenize.py", "platform.py"):
+                if bn in ("site.py", "sysconfig.py", "inspect.py", "linecache.py", "tokenize.py", "platform.py", "ssl.py"):
                     return True
                 norm_fn = real_fn.replace("\\", "/")
                 if any(tok in norm_fn for tok in ("/_pytest/", "/pytest/", "/pluggy/", "/importlib/", "/pkg_resources/", "/packaging/", "/zipfile/")):
@@ -186,7 +198,7 @@ def _startup_is_exempt_external(real_p, is_open, internal_caller=False, lex_p=No
         return True
     if not is_open and any(real_p == ep or real_p.startswith(ep + os.sep) for ep in _parent_py_code_dirs):
         return False
-    if internal_caller and real_p.startswith(("/proc/", "/sys/", "/dev/")):
+    if internal_caller and real_p.startswith(("/proc/", "/sys/", "/dev/", "/etc/ssl", "/etc/pki", "/etc/ca-certificates")):
         return True
     return real_p.startswith(("/usr/lib/", "/usr/lib64/", "/lib/", "/lib64/", "/etc/ld.so"))
 
@@ -399,8 +411,17 @@ def _is_known_safe_pth_line(s):
     if s in (
         "import _distutils_hack; _distutils_hack.add_shim()",
         "import _virtualenv",
+        "import _cuda_bindings_redirector",
+        "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') == 'local'; enabled and __import__('_distutils_hack').add_shim();",
         "import sys; sys.__plen = len(sys.path)",
         "import sys; new = sys.path[sys.__plen:]; del sys.path[sys.__plen:]; p = getattr(sys, '__egginsert', 0); sys.path[p:p] = new; sys.__egginsert = p + len(new)",
+    ):
+        return True
+    # Standard coverage.py 7.x `a1_coverage.pth` startup shim (no-op unless COVERAGE_PROCESS_* is set):
+    if (
+        s == 'import sys; exec(\'import os\\n\\nif os.getenv("COVERAGE_PROCESS_START") or os.getenv("COVERAGE_PROCESS_CONFIG"):\\n try:\\n  import coverage\\n except:\\n  pass\\n else:\\n  coverage.process_startup(slug="pth")\')'
+        and not os.environ.get("COVERAGE_PROCESS_START")
+        and not os.environ.get("COVERAGE_PROCESS_CONFIG")
     ):
         return True
     # PEP 660 setuptools/hatchling/maturin single-statement editable finder shims:
@@ -492,62 +513,119 @@ import _pytest.fixtures
 MAX_FRAME = 4 * 1024 * 1024
 
 def read_exact(stream, size):
-    data = b""
-    while len(data) < size:
-        chunk = stream.read(size - len(data))
+    if size <= 0:
+        return b""
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
         if not chunk:
             return None
-        data += chunk
-    return data
+        buf.extend(chunk)
+    return bytes(buf)
+
+_FRAME_HEADER_STRUCT = struct.Struct(">I")
+
 
 def read_frame(stream):
     header = read_exact(stream, 4)
     if header is None:
         return None
-    size = struct.unpack(">I", header)[0]
-    if size > MAX_FRAME:
-        raise ValueError("zygote request frame too large")
+    size = _FRAME_HEADER_STRUCT.unpack(header)[0]
+    if size == 0 or size > MAX_FRAME:
+        raise ValueError("zygote request frame empty or too large")
     body = read_exact(stream, size)
     if body is None:
         raise EOFError("truncated zygote request")
     return json.loads(body.decode("utf-8"))
 
+
+def _sanitize_json_value(val, depth=0, seen=None):
+    if depth > 64:
+        return None
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8", errors="replace")
+    if isinstance(val, dict):
+        if seen is None:
+            seen = set()
+        oid = id(val)
+        if oid in seen:
+            return None
+        seen.add(oid)
+        try:
+            return {str(k): _sanitize_json_value(v, depth + 1, seen) for k, v in val.items()}
+        finally:
+            seen.discard(oid)
+    if isinstance(val, (list, tuple, set, frozenset)):
+        if seen is None:
+            seen = set()
+        oid = id(val)
+        if oid in seen:
+            return None
+        seen.add(oid)
+        try:
+            return [_sanitize_json_value(v, depth + 1, seen) for v in val]
+        finally:
+            seen.discard(oid)
+    return val
+
+
+def _encode_json_safe(value):
+    try:
+        raw = json.dumps(value, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        raw = json.dumps(
+            _sanitize_json_value(value),
+            separators=(",", ":"),
+            allow_nan=False,
+            default=str,
+        )
+    return raw.encode("utf-8", errors="replace")
+
 def _trim_json_str_to_budget(text, max_json_bytes):
     if max_json_bytes <= 2 or not text:
         return ""
-    encoded = json.dumps(text).encode("utf-8")
+    # Under ensure_ascii=True, non-BMP codepoints (U+10000..U+10FFFF) encode as 12-byte
+    # surrogate pairs (\uXXXX\uYYYY), so use 12 as the worst-case bytes-per-char bound.
+    if len(text) * 12 + 2 <= max_json_bytes:
+        return text
+    encoded = json.dumps(text).encode("utf-8", errors="replace")
     if len(encoded) <= max_json_bytes:
         return text
     lo, hi = 0, len(text)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if len(json.dumps(text[:mid]).encode("utf-8")) <= max_json_bytes:
+        if len(json.dumps(text[:mid]).encode("utf-8", errors="replace")) <= max_json_bytes:
             lo = mid
         else:
             hi = mid - 1
     return text[:lo]
 
 def write_frame(stream, value):
-    body = json.dumps(value, separators=(",", ":")).encode("utf-8")
+    body = _encode_json_safe(value)
     if len(body) > MAX_FRAME and isinstance(value, dict) and ("stdout" in value or "stderr" in value):
         trimmed = dict(value)
         orig_out = trimmed.get("stdout", "") or ""
         orig_err = trimmed.get("stderr", "") or ""
         trimmed["stdout"] = ""
         trimmed["stderr"] = ""
-        base_body = json.dumps(trimmed, separators=(",", ":")).encode("utf-8")
+        base_body = _encode_json_safe(trimmed)
         if len(base_body) + 64 < MAX_FRAME:
             budget = MAX_FRAME - len(base_body) - 64
             out_budget = budget // 2 if orig_err else budget
             err_budget = budget - out_budget
             trimmed["stdout"] = _trim_json_str_to_budget(orig_out, out_budget)
             trimmed["stderr"] = _trim_json_str_to_budget(orig_err, err_budget)
-            body = json.dumps(trimmed, separators=(",", ":")).encode("utf-8")
+            body = _encode_json_safe(trimmed)
     if len(body) > MAX_FRAME:
-        body = json.dumps({"error": "zygote response frame too large"}).encode("utf-8")
-    stream.write(struct.pack(">I", len(body)))
-    stream.write(body)
-    stream.flush()
+        body = b'{"error":"zygote response frame too large"}'
+    try:
+        stream.write(_FRAME_HEADER_STRUCT.pack(len(body)))
+        stream.write(body)
+        stream.flush()
+    except BrokenPipeError:
+        os._exit(0)
 
 def resolve_plugin(value):
     import importlib.metadata as _im
@@ -762,7 +840,12 @@ audit_current_node = None
 audit_current_file = None
 audit_in_test_phase = False
 audit_in_call = False
+audit_session_finished = False
 audit_by_node = {}
+_child_created_temp_dirs = set()
+_child_created_temp_files = set()
+_exempt_dir_fd_open_tls = threading.local()
+_mkstemp_open_tls = threading.local()
 _ext_mod_pre_stamps = None
 _ext_mod_pre_targets = None
 _ext_mod_observed_files = None
@@ -854,14 +937,37 @@ def _resolve_current_pytest_basetemp():
         _resolving_basetemp = False
     return _current_pytest_basetemp
 
+_BASE_LOCALE_PREFIX = (
+    os.path.realpath(getattr(sys, "base_prefix", sys.prefix))
+    + os.sep
+    + "share"
+    + os.sep
+    + "locale"
+    + os.sep
+)
+_IS_STDLIB_CACHE = {}
+
+
 def _is_stdlib_file(real_f):
-    norm_f = real_f.replace("\\", "/")
+    cached = _IS_STDLIB_CACHE.get(real_f)
+    if cached is not None:
+        return cached
+    norm_f = real_f.replace("\\", "/") if "\\" in real_f else real_f
     if "/site-packages/" in norm_f or "/dist-packages/" in norm_f:
-        return False
-    return any(real_f.startswith(d) for d in _STDLIB_DIRS)
+        res = False
+    elif any(real_f.startswith(d) for d in _STDLIB_DIRS):
+        res = True
+    elif real_f.startswith(_BASE_LOCALE_PREFIX):
+        res = True
+    else:
+        res = False
+    if len(_IS_STDLIB_CACHE) >= 8192:
+        _IS_STDLIB_CACHE.clear()
+    _IS_STDLIB_CACHE[real_f] = res
+    return res
 
 _DIRECT_OPEN_OS_EXEMPT_PREFIXES = (
-    "/dev/null", "/dev/zero",
+    "/dev/null", "/dev/zero", "/dev/urandom",
     "/etc/ld.so.conf.d/",
 )
 
@@ -899,6 +1005,55 @@ _MUTABLE_ETC_PATHS = frozenset({
     "/etc/os-release", "/etc/magic",
 })
 
+def _is_exempt_temp_path(real_norm):
+    if not real_norm:
+        return False
+    basetemp = _resolve_current_pytest_basetemp()
+    if basetemp is not None and (
+        real_norm == basetemp
+        or real_norm.startswith(basetemp + os.sep)
+    ):
+        return True
+    if _child_created_temp_dirs and any(
+        real_norm == td or real_norm.startswith(td + os.sep)
+        for td in _child_created_temp_dirs
+    ):
+        return True
+    if _child_created_temp_files and real_norm in _child_created_temp_files:
+        return True
+    return False
+
+def _is_exempt_temp_fd(fd):
+    if not isinstance(fd, int) or fd < 0:
+        return False
+    try:
+        fd_target = os.path.realpath(_startup_orig_readlink(f"/proc/self/fd/{fd}"))
+        return _is_exempt_temp_path(fd_target)
+    except Exception:
+        return False
+
+
+def _is_exempt_dir_fd_path(dir_fd, path):
+    if not isinstance(dir_fd, int) or dir_fd < 0:
+        return False
+    try:
+        raw = os.fsdecode(os.fspath(path))
+    except Exception:
+        return False
+    if not raw or os.path.isabs(raw):
+        return False
+    parts = raw.replace("\\", "/").split("/")
+    if any(part == ".." for part in parts):
+        return False
+    try:
+        fd_target = os.path.realpath(_startup_orig_readlink(f"/proc/self/fd/{dir_fd}"))
+        if not _is_exempt_temp_path(fd_target):
+            return False
+        resolved = os.path.realpath(os.path.join(fd_target, raw))
+        return _is_exempt_temp_path(resolved)
+    except Exception:
+        return False
+
 def _is_external_user_fixture_path(real_norm, allow_dirs=False, explicit_open=False, direct_user_open=False, lex_norm=None):
     # Any explicit user-code or plugin-fixture open/stat/listdir outside `workspace_root` that is
     # NOT an OS/interpreter runtime path or pytest `tmp_path` (e.g. `/tmp/shared-fixture.json`,
@@ -908,13 +1063,9 @@ def _is_external_user_fixture_path(real_norm, allow_dirs=False, explicit_open=Fa
     # symlinked to `/usr/lib/os-release`!) are also flagged.
     if not real_norm or not os.path.isabs(real_norm):
         return False
-    basetemp = _resolve_current_pytest_basetemp()
-    if basetemp is not None and (
-        real_norm == basetemp
-        or real_norm.startswith(basetemp + os.sep)
-    ):
-        # Exempt ONLY the verified current-run pytest `tmp_path` scratch directory, NOT
-        # persistent files under `/tmp/pytest-of-<user>/pytest-current/` from other runs!
+    if _is_exempt_temp_path(real_norm):
+        # Exempt ONLY the verified current-run pytest `tmp_path` or freshly created `tempfile`
+        # scratch directory/file from this child process, NOT persistent `/tmp/...` fixtures!
         return False
     if not allow_dirs and not explicit_open and real_norm.endswith((".py", ".pyc", ".pyo", ".so", ".dylib", ".dll")):
         return False
@@ -929,12 +1080,35 @@ def _is_external_user_fixture_path(real_norm, allow_dirs=False, explicit_open=Fa
         # (checked on BOTH lexical and resolved paths so `/etc/os-release -> /usr/lib/os-release`
         # is never exempted!) can never be safely cached.
         return True
+    if _is_stdlib_file(real_norm):
+        return False
     if (explicit_open or allow_dirs) and any(
         (p == pfx or p.startswith(pfx + "/"))
         for p in (real_norm, lex_norm)
         if p
         for pfx in ("/etc/ssl", "/etc/ca-certificates", "/etc/pki")
     ):
+        # Allow third-party library import-time `ssl.create_default_context()` probes (e.g.
+        # `aiohttp`/`httpx`/`urllib3`); user-code or test cert store reads still fail closed.
+        try:
+            _f = sys._getframe(2)
+            _saw_ssl = False
+            for _ in range(18):
+                if _f is None:
+                    break
+                _fn = _f.f_code.co_filename or ""
+                if _fn.endswith("/ssl.py") and _f.f_code.co_name in ("load_default_certs", "create_default_context", "get_default_verify_paths"):
+                    _saw_ssl = True
+                elif _saw_ssl and _fn and not _fn.startswith("<"):
+                    _rf = _cached_frame_realpath(_fn)
+                    if _rf.startswith(workspace_root + os.sep):
+                        break
+                    _ns = _rf.replace("\\", "/")
+                    if "/site-packages/" in _ns or "/dist-packages/" in _ns:
+                        return False
+                _f = _f.f_back
+        except Exception:
+            pass
         # User/plugin reads (direct or indirect via stdlib such as `configparser.read`) AND
         # directory enumerations under mutable certificate stores (`/etc/ssl`, `/etc/ca-certificates`,
         # `/etc/pki`) can never be safely cached.
@@ -950,6 +1124,8 @@ def _is_external_user_fixture_path(real_norm, allow_dirs=False, explicit_open=Fa
         return not any(real_norm.startswith(pfx) for pfx in _DIRECT_OPEN_OS_EXEMPT_PREFIXES)
     if real_norm in _SYSTEM_EXACT_EXEMPT:
         return False
+    if _is_stdlib_file(real_norm):
+        return False
     return not any(real_norm.startswith(pfx) for pfx in _SYSTEM_EXTERNAL_PREFIXES)
 
 _AUDIT_IGNORED_PARTS = (
@@ -959,7 +1135,7 @@ _AUDIT_IGNORED_PARTS = (
 
 _PATH_WRAPPER_BASENAMES = (
     "os.py", "posixpath.py", "ntpath.py", "genericpath.py",
-    "pathlib.py", "glob.py", "io.py", "codecs.py",
+    "pathlib.py", "_local.py", "_abc.py", "glob.py", "io.py", "codecs.py",
 )
 
 _FROZEN_PATH_WRAPPERS = (
@@ -981,6 +1157,46 @@ def _is_runner_internal_file(real_f):
                 return True
     return False
 
+_CALLER_CLASS_CACHE = {}
+
+
+def _classify_caller_filename(fname):
+    # Returns (kind, rel_f): 0=skip, 1=runner_boundary, 2=workspace, 3=plugin
+    # Never cache relative filenames because `os.chdir(...)` can change their resolution.
+    cacheable = not fname or fname.startswith("<") or os.path.isabs(fname)
+    if cacheable:
+        cached = _CALLER_CLASS_CACHE.get(fname)
+        if cached is not None:
+            return cached
+    if not fname or fname in _FROZEN_PATH_WRAPPERS:
+        res = (0, None)
+    elif any(fname.startswith(pfx) for pfx in _RUNNER_BOUNDARY_PREFIXES):
+        res = (1, None)
+    elif fname.startswith("<"):
+        res = (0, None)
+    else:
+        real_f = _cached_frame_realpath(fname)
+        res = None
+        if real_f.startswith(workspace_root + os.sep):
+            rel_f = os.path.relpath(real_f, workspace_root).replace("\\", "/")
+            if not any(part in _AUDIT_IGNORED_PARTS for part in rel_f.split("/")):
+                res = (2, rel_f)
+        # Sequential fallthrough: ignored workspace dirs (e.g. `.venv/lib/.../site-packages`)
+        # MUST still be checked against runner boundaries and external plugin classification.
+        if res is None:
+            if _is_runner_internal_file(real_f):
+                res = (1, None)
+            elif not _is_stdlib_file(real_f) and os.path.basename(real_f) not in _PATH_WRAPPER_BASENAMES:
+                res = (3, None)
+            else:
+                res = (0, None)
+    if cacheable:
+        if len(_CALLER_CLASS_CACHE) >= 8192:
+            _CALLER_CLASS_CACHE.clear()
+        _CALLER_CLASS_CACHE[fname] = res
+    return res
+
+
 def _caller_below_pytest(skip_frames=2):
     # Walk up frames through stdlib/3rd-party helpers (e.g. `shutil.which`, `pathlib`, `glob`)
     # until hitting either a workspace frame (user/project code) or a pytest/importlib runner
@@ -996,23 +1212,13 @@ def _caller_below_pytest(skip_frames=2):
             if not fname:
                 frame = frame.f_back
                 continue
-            if fname in _FROZEN_PATH_WRAPPERS:
-                frame = frame.f_back
-                continue
-            if any(fname.startswith(pfx) for pfx in _RUNNER_BOUNDARY_PREFIXES):
+            kind, rel_f = _classify_caller_filename(fname)
+            if kind == 1:
                 return (None, saw_plugin)
-            if not fname.startswith("<"):
-                real_f = _cached_frame_realpath(fname)
-                if real_f.startswith(workspace_root + os.sep):
-                    rel_f = os.path.relpath(real_f, workspace_root).replace("\\", "/")
-                    if not any(part in _AUDIT_IGNORED_PARTS for part in rel_f.split("/")):
-                        # Preserve `saw_plugin` so a workspace test calling into an external library
-                        # that reads mutable site-packages data still flags `is_plugin_data_open`.
-                        return (rel_f, saw_plugin)
-                if _is_runner_internal_file(real_f):
-                    return (None, saw_plugin)
-                if not _is_stdlib_file(real_f) and os.path.basename(real_f) not in _PATH_WRAPPER_BASENAMES:
-                    saw_plugin = True
+            if kind == 2:
+                return (rel_f, saw_plugin)
+            if kind == 3:
+                saw_plugin = True
             frame = frame.f_back
     except Exception:
         pass
@@ -1022,23 +1228,45 @@ def _has_workspace_caller_below_pytest(skip_frames=2):
     rel_f, _ = _caller_below_pytest(skip_frames + 1)
     return rel_f
 
-def _map_pyc_to_source(norm_path):
+def _map_pyc_to_source(norm_path, require_workspace=False):
     # Map PEP 3147 `__pycache__/foo.bar.cpython-312.pyc` via `importlib.util.source_from_cache`
-    # so dotted module names map to `foo.bar.py` instead of `foo.py`.
+    # so dotted module names map to `foo.bar.py` instead of `foo.py`, AND map pytest assertion-
+    # rewritten cache files (`__pycache__/test_foo.cpython-313-pytest-9.0.2.pyc`) whose version
+    # dots confuse `source_from_cache`.
+    def _validate_candidate(cand):
+        if not os.path.isfile(cand):
+            return None
+        real_cand = os.path.realpath(cand)
+        if require_workspace and not (real_cand == workspace_root or real_cand.startswith(workspace_root + os.sep)):
+            return None
+        return real_cand
+
     parent = os.path.dirname(norm_path)
     if os.path.basename(parent) == "__pycache__":
         try:
             candidate = _importlib_util.source_from_cache(norm_path)
-            if os.path.isfile(candidate):
-                return candidate
+            resolved = _validate_candidate(candidate)
+            if resolved is not None:
+                return resolved
         except Exception:
             pass
+        bn = os.path.basename(norm_path)
+        cache_tag = getattr(sys.implementation, "cache_tag", None)
+        if cache_tag:
+            marker = f".{cache_tag}-pytest-"
+            idx = bn.find(marker)
+            if idx > 0 and bn.endswith((".pyc", ".pyo")):
+                candidate = os.path.join(os.path.dirname(parent), bn[:idx] + ".py")
+                resolved = _validate_candidate(candidate)
+                if resolved is not None:
+                    return resolved
         return None
     for ext in (".pyc", ".pyo"):
         if norm_path.endswith(ext):
             candidate = norm_path[:-len(ext)] + ".py"
-            if os.path.isfile(candidate):
-                return candidate
+            resolved = _validate_candidate(candidate)
+            if resolved is not None:
+                return resolved
     return None
 
 def _is_audit_worker_thread():
@@ -1086,7 +1314,7 @@ def _is_stdlib_inspect_or_linecache(skip_frames=2):
                 if real_f.startswith(workspace_root + os.sep):
                     return False
                 bn = os.path.basename(real_f)
-                if bn in _PATH_WRAPPER_BASENAMES:
+                if bn in _PATH_WRAPPER_BASENAMES or (bn == "tokenize.py" and _is_stdlib_file(real_f)):
                     frame = frame.f_back
                     continue
                 if bn in ("inspect.py", "linecache.py") and _is_stdlib_file(real_f):
@@ -1110,13 +1338,18 @@ def _record_workspace_dep(rel, is_open, caller_rel=None):
                 if ws_caller is not None or is_plugin:
                     audit_incomplete = True
         return
-    if not rel.endswith((
+    _rel_bn = os.path.basename(rel)
+    _is_dotenv_rel = _rel_bn == ".env" or _rel_bn.startswith(".env.")
+    if not _is_dotenv_rel and not rel.endswith((
         ".py", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sql", ".rego", ".csv",
         ".snap", ".golden", ".proto", ".graphql", ".gql", ".txt",
         ".css", ".scss", ".sass", ".less", ".styl", ".stylus", ".svg", ".mdx", ".html",
     )):
         if is_open:
             audit_incomplete = True
+        return
+    if len(audit_paths) >= 16384:
+        audit_incomplete = True
         return
     audit_paths.add(rel)
     if audit_current_node is not None:
@@ -1152,55 +1385,61 @@ def _record_workspace_dep(rel, is_open, caller_rel=None):
     if is_shared and audit_shared_paths is not None:
         audit_shared_paths.add(rel)
 
+_AUDIT_INCOMPLETE_EVENTS = frozenset((
+    "subprocess.Popen",
+    "os.system",
+    "os.posix_spawn",
+    "os.fork",
+    "os.forkpty",
+    "os.exec",
+    "socket.bind",
+    "socket.connect",
+    "socket.sendmsg",
+    "socket.sendto",
+    "socket.sethostname",
+    "socket.getaddrinfo",
+    "socket.gethostbyname",
+    "socket.gethostbyaddr",
+    "socket.getnameinfo",
+    "http.client.connect",
+    "urllib.Request",
+    "ctypes.dlopen",
+    "ctypes.dlsym",
+    "ctypes.call_function",
+    "ctypes.call_cdeclfunction",
+    "ctypes.cdata",
+    "ctypes.string_at",
+    "ctypes.wstring_at",
+    "sqlite3.connect",
+))
+_AUDIT_DIR_EVENTS = frozenset(("os.listdir", "os.scandir", "glob.glob"))
+_AUDIT_RELEVANT_EVENTS = _AUDIT_INCOMPLETE_EVENTS | _AUDIT_DIR_EVENTS | frozenset(("open", "import"))
+
+
 def audit_hook(event, args):
     global audit_paths, audit_shared_paths, audit_module_paths, audit_incomplete, audit_current_node, audit_current_file, audit_in_test_phase, audit_in_call, audit_by_node
-    if audit_paths is None:
+    if event not in _AUDIT_RELEVANT_EVENTS:
         return
-    if event in (
-        "subprocess.Popen",
-        "os.system",
-        "os.posix_spawn",
-        "os.fork",
-        "os.forkpty",
-        "os.exec",
-        "socket.bind",
-        "socket.connect",
-        "socket.sendmsg",
-        "socket.sendto",
-        "socket.sethostname",
-        "socket.getaddrinfo",
-        "socket.gethostbyname",
-        "socket.gethostbyaddr",
-        "socket.getnameinfo",
-        "http.client.connect",
-        "urllib.Request",
-        "ctypes.dlopen",
-        "ctypes.dlsym",
-        "ctypes.call_function",
-        "ctypes.call_cdeclfunction",
-        "ctypes.cdata",
-        "ctypes.string_at",
-        "ctypes.wstring_at",
-    ):
-        # Child-process reads, network/service calls, and native ctypes FFI cannot be captured in the local file hash.
+    if audit_paths is None or audit_session_finished:
+        return
+    if event in _AUDIT_INCOMPLETE_EVENTS:
+        # Child-process reads, network/service calls, SQLite C reads, and native ctypes FFI
+        # cannot be captured in the local file hash.
         audit_incomplete = True
         return
-    if event == "sqlite3.connect":
-        # Native sqlite3 connections (including `:memory:`) can execute `ATTACH DATABASE` without
-        # emitting another `sqlite3.connect` audit event, and read SQLite/WAL files directly in C.
-        # Mark dependency capture incomplete so SQLite-backed tests are never replayed stale!
-        audit_incomplete = True
-        return
-    if event in ("os.listdir", "os.scandir", "glob.glob"):
+    if event in _AUDIT_DIR_EVENTS:
         # Track directory enumeration both during test phase AND during collection when triggered
         # by user/project code, pytest11 plugins, OR worker threads spawned during collection/test!
+        # Rely on `_caller_below_pytest(2)` so pure `importlib`/`_pytest` directory scans return
+        # early without blinding third-party pytest plugins!
         user_caller, is_plugin = _caller_below_pytest(2)
         is_worker_thread = _is_audit_worker_thread()
-        if not audit_in_test_phase and user_caller is None and not is_plugin and not is_worker_thread:
+        if user_caller is None and not is_plugin and not is_worker_thread:
             return
         dir_cand = args[0] if args else None
         if isinstance(dir_cand, int):
-            audit_incomplete = True
+            if not _is_exempt_temp_fd(dir_cand):
+                audit_incomplete = True
             return
         if dir_cand is None:
             # No-argument `os.listdir()` / `os.scandir()` enumerates `os.getcwd()`, which may
@@ -1227,18 +1466,27 @@ def audit_hook(event, args):
                 elif (user_caller is not None or is_plugin or is_worker_thread) and _is_external_user_fixture_path(norm_dir, allow_dirs=True, lex_norm=lex_dir):
                     audit_incomplete = True
             except Exception:
-                pass
+                audit_incomplete = True
         return
     candidate = None
     if event == "open" and args:
+        if getattr(_exempt_dir_fd_open_tls, "active", False):
+            return
         candidate = args[0]
-        # Ignore write-only opens so tests writing output files never invalidate themselves endlessly.
+        # Ignore write-only opens and Linux `O_TMPFILE` anonymous temp files (guaranteed brand-new
+        # empty files created by `tempfile.TemporaryFile()` / pytest `FDCapture`).
         mode = args[1] if len(args) > 1 else None
         flags = args[2] if len(args) > 2 else None
         if isinstance(mode, str) and mode and mode[0] in ("w", "a", "x") and "+" not in mode:
             return
-        if isinstance(flags, int) and (flags & os.O_WRONLY) != 0 and (flags & os.O_RDWR) == 0:
-            return
+        if isinstance(flags, int):
+            o_tmpfile = getattr(os, "O_TMPFILE", 0)
+            if o_tmpfile and (flags & o_tmpfile) == o_tmpfile:
+                return
+            if (flags & os.O_WRONLY) != 0 and (flags & os.O_RDWR) == 0:
+                return
+            if getattr(_mkstemp_open_tls, "active", False) and (flags & (os.O_CREAT | os.O_EXCL)) == (os.O_CREAT | os.O_EXCL):
+                return
     elif event == "import" and len(args) > 1:
         candidate = args[1]
     if not isinstance(candidate, (str, bytes, os.PathLike)):
@@ -1363,6 +1611,19 @@ def audit_hook(event, args):
                     and not real_norm.endswith((".so", ".dylib", ".dll"))
                 )
                 is_worker_non_import = is_worker_thread and not _is_importlib_or_runner_frame(2)
+                # Allow `linecache` / `inspect` reading stdlib or third-party `.py` source files
+                # (e.g. warning/traceback formatting) and `conftest.py` collection-time `/proc/meminfo`
+                # memory-gating probes (skipped tests are never cached by `store.rs`).
+                if real_norm.endswith(".py") and _is_stdlib_inspect_or_linecache(2):
+                    return
+                if (
+                    not audit_in_test_phase
+                    and not is_worker_thread
+                    and real_norm == "/proc/meminfo"
+                    and ws_caller is not None
+                    and (ws_caller == "conftest.py" or ws_caller.endswith("/conftest.py"))
+                ):
+                    return
                 if _is_external_user_fixture_path(
                     real_norm,
                     explicit_open=True,
@@ -1390,7 +1651,7 @@ def audit_hook(event, args):
             if user_caller is None and not is_plugin:
                 return
             caller_rel = user_caller
-        mapped = _map_pyc_to_source(normalized)
+        mapped = _map_pyc_to_source(normalized, require_workspace=True)
         if mapped is None:
             audit_incomplete = True
             return
@@ -1453,6 +1714,10 @@ for _core_mod in (
         importlib.import_module(_core_mod)
     except Exception:
         pass
+try:
+    tempfile.gettempdir()
+except Exception:
+    pass
 # Restore original `PYTEST_DISABLE_PLUGIN_AUTOLOAD` right after warmup so forked test children
 # and initial `conftest.py` files observe the exact unmodified environment of ordinary `pytest`.
 if _orig_disable_autoload is None:
@@ -1526,6 +1791,13 @@ class TctxReporter:
         _current_pytest_basetemp = None
         _resolve_current_pytest_basetemp()
 
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_sessionfinish(self, session, exitstatus):
+        # Stop dependency auditing once all tests have finished so post-test reporting plugins
+        # (e.g. HTML/JSON/Q&A summary writers pruning old reports) do not taint test results.
+        global audit_session_finished
+        audit_session_finished = True
+
     def pytest_unconfigure(self, config):
         global _current_pytest_config, _current_pytest_basetemp
         _current_pytest_config = None
@@ -1558,8 +1830,14 @@ class TctxReporter:
         self.longrepr_bytes += len(encoded)
         return encoded.decode("utf-8", "ignore")
 
+    MAX_REPORTS = 50000
+
     def pytest_runtest_logreport(self, report):
+        global audit_incomplete
         if report.when == "call" or (report.failed and report.when in ("setup", "teardown")) or (report.skipped and report.when == "setup"):
+            if len(self.reports) >= self.MAX_REPORTS and not report.failed:
+                audit_incomplete = True
+                return
             self.reports.append({
                 "nodeid": report.nodeid,
                 "path": self._path(report),
@@ -1619,8 +1897,25 @@ def close_unneeded_fds(keep):
                 except OSError:
                     pass
     except Exception:
-        pass
+        try:
+            soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+            max_fd = min(max(int(soft_limit), 256), 4096)
+        except Exception:
+            max_fd = 1024
+        for fd in range(3, max_fd):
+            if fd not in keep:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
+# Release startup symlink-probe cache before entering the fork loop.
+_STARTUP_ISLINK_CACHE.clear()
+_POLL_READ_MASK = (
+    (select.POLLIN | select.POLLHUP | select.POLLERR)
+    if hasattr(select, "poll")
+    else 0
+)
 _proc_task_checked = False
 while True:
     try:
@@ -1630,10 +1925,21 @@ while True:
         continue
     if req is None:
         break
+    if not isinstance(req, dict):
+        write_frame(proto_out, {"pre_start_error": "invalid request: expected JSON object", "error": "invalid request: expected JSON object"})
+        continue
 
-    args = req.get("args", [])
+    raw_args = req.get("args", [])
+    if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
+        write_frame(proto_out, {"pre_start_error": "invalid request: args must be list of strings", "error": "invalid request: args must be list of strings"})
+        continue
+    args = raw_args
     capture_dynamic_deps = bool(req.get("capture_dynamic_deps", False))
-    timeout_secs = float(req.get("timeout_secs", 300.0))
+    try:
+        _raw_timeout = float(req.get("timeout_secs", 300.0))
+        timeout_secs = min(86400.0, max(0.1, _raw_timeout)) if math.isfinite(_raw_timeout) else 300.0
+    except (TypeError, ValueError):
+        timeout_secs = 300.0
     started = time.perf_counter()
 
     # Always verify OS thread count before os.fork() so native C-extension threads cannot deadlock child.
@@ -1647,7 +1953,22 @@ while True:
     except Exception:
         pass
     if task_count is None:
-        task_count = len(os.listdir("/proc/self/task")) if os.path.isdir("/proc/self/task") else threading.active_count()
+        if os.path.isdir("/proc/self/task"):
+            try:
+                task_count = len(os.listdir("/proc/self/task"))
+            except Exception:
+                task_count = None
+    if task_count is None:
+        if sys.platform.startswith("linux"):
+            # Fail closed on Linux if neither /proc/self/status nor /proc/self/task can verify
+            # OS thread count (threading.active_count() cannot observe native C-extension threads).
+            write_frame(proto_out, {
+                "pre_start_error": "ZYGOTE_FORK_UNSAFE unreadable_proc_thread_count",
+                "error": "ZYGOTE_FORK_UNSAFE unreadable_proc_thread_count",
+                "unsafe_fork": True,
+            })
+            continue
+        task_count = threading.active_count()
     if task_count != 1:
         write_frame(proto_out, {
             "pre_start_error": f"ZYGOTE_FORK_UNSAFE active_threads={task_count}",
@@ -1723,6 +2044,7 @@ while True:
             audit_current_file = None
             audit_in_test_phase = False
             audit_in_call = False
+            audit_session_finished = False
             if capture_dynamic_deps:
                 # Instrument `os.stat`, `os.lstat`, and `os.access` inside the forked child so
                 # user-code or library-mediated probes (`Path.exists()`, `shutil.which()`,
@@ -1738,23 +2060,29 @@ while True:
                 def _is_realpath_frame():
                     try:
                         f = sys._getframe(2)
-                        if f is not None and f.f_code.co_name in ("_joinrealpath", "realpath", "resolve"):
-                            fn = f.f_code.co_filename or ""
-                            if fn in _FROZEN_PATH_WRAPPERS or os.path.basename(fn) in _PATH_WRAPPER_BASENAMES:
-                                return True
+                        for _ in range(4):
+                            if f is None:
+                                break
+                            if f.f_code.co_name in ("_joinrealpath", "realpath", "resolve"):
+                                fn = f.f_code.co_filename or ""
+                                if fn in _FROZEN_PATH_WRAPPERS or os.path.basename(fn) in _PATH_WRAPPER_BASENAMES:
+                                    return True
+                            f = f.f_back
                     except Exception:
                         pass
                     return False
-                def _observe_stat_path(path_arg, direct_user_open=False):
+                def _observe_stat_path(path_arg, direct_user_open=False, caller_rel=None):
                     global audit_incomplete
                     if isinstance(path_arg, int):
-                        audit_incomplete = True
+                        if not _is_exempt_temp_fd(path_arg):
+                            audit_incomplete = True
                         return
                     if not isinstance(path_arg, (str, bytes, os.PathLike)):
                         return
                     try:
                         raw_p = os.fsdecode(os.fspath(path_arg))
                     except Exception:
+                        audit_incomplete = True
                         return
                     norm_p = os.path.normpath(raw_p if os.path.isabs(raw_p) else os.path.join(os.getcwd(), raw_p))
                     if not norm_p.startswith(workspace_root + os.sep) and norm_p != workspace_root:
@@ -1768,14 +2096,27 @@ while True:
                             else:
                                 return
                         except Exception:
+                            audit_incomplete = True
                             return
                     if norm_p == workspace_root:
+                        # Allow `python-dotenv`'s `_walk_to_root` checking `workspace_root` while
+                        # locating `.env` (actual `.env` files are already tracked in `dep_hash`).
+                        try:
+                            _df = sys._getframe(2)
+                            for _ in range(10):
+                                if _df is None:
+                                    break
+                                if _df.f_code.co_name == "_walk_to_root" and "dotenv" in (_df.f_code.co_filename or ""):
+                                    return
+                                _df = _df.f_back
+                        except Exception:
+                            pass
                         audit_incomplete = True
                         return
                     if (
                         norm_p.endswith(".py")
                         and _orig_stat_is_regular_file(norm_p)
-                        and _is_stdlib_inspect_or_linecache(3)
+                        and (_is_stdlib_inspect_or_linecache(3) or _is_importlib_or_runner_frame(3))
                     ):
                         rel = os.path.relpath(norm_p, workspace_root).replace("\\", "/")
                         _record_workspace_dep(rel, is_open=False)
@@ -1790,6 +2131,30 @@ while True:
                             if _orig_stat_is_regular_file(norm_p):
                                 _record_workspace_dep(_rel_env, is_open=False)
                             return
+                    # Allow `conftest.py` / `__init__.py` collection-time `sys.path` / package bootstrap probes
+                    # (e.g. `if (ROOT / "lib").is_dir(): ...`, `if (ROOT / "scripts/__init__.py").exists(): ...`)
+                    # on non-ignored workspace directories and tracked `.py` files.
+                    if (
+                        not audit_in_test_phase
+                        and caller_rel is not None
+                        and (
+                            caller_rel == "conftest.py"
+                            or caller_rel.endswith("/conftest.py")
+                            or caller_rel == "__init__.py"
+                            or caller_rel.endswith("/__init__.py")
+                        )
+                    ):
+                        _rel_cf = os.path.relpath(norm_p, workspace_root).replace("\\", "/")
+                        if not any(part in _AUDIT_IGNORED_PARTS for part in _rel_cf.split("/")):
+                            try:
+                                _st_cf = _orig_stat(norm_p)
+                                if _stat_mod.S_ISDIR(_st_cf.st_mode):
+                                    return
+                                if norm_p.endswith(".py") and _stat_mod.S_ISREG(_st_cf.st_mode):
+                                    _record_workspace_dep(_rel_cf, is_open=False, caller_rel=caller_rel)
+                                    return
+                            except OSError:
+                                pass
                     # `_observe_stat_path` is only invoked for explicit user/library probes from
                     # workspace code (`_has_workspace_caller_below_pytest`), so even ignored-dir
                     # probes (e.g. `Path("node_modules/pkg/data.json").exists()`) mark incomplete.
@@ -1802,24 +2167,27 @@ while True:
                         return False
                 def _wrapped_stat(path, *a, **kw):
                     global audit_incomplete
-                    if not getattr(_stat_tls, "active", False):
+                    if not audit_session_finished and not getattr(_stat_tls, "active", False):
                         _stat_tls.active = True
                         try:
+                            is_rp = _is_realpath_frame()
                             caller_rel, is_plugin = _caller_below_pytest(2)
                             is_worker = _is_audit_worker_thread() and not _is_importlib_or_runner_frame(2)
-                            has_dir_fd = kw.get("dir_fd") is not None
-                            if caller_rel is not None or is_plugin or is_worker:
+                            dir_fd = kw.get("dir_fd")
+                            has_dir_fd = dir_fd is not None
+                            if (caller_rel is not None or is_plugin or is_worker) and not is_rp:
                                 if has_dir_fd:
-                                    audit_incomplete = True
+                                    if not _is_exempt_dir_fd_path(dir_fd, path):
+                                        audit_incomplete = True
                                 else:
                                     direct_ws = is_worker or (caller_rel is not None and _is_direct_workspace_open(2))
-                                    _observe_stat_path(path, direct_user_open=direct_ws)
+                                    _observe_stat_path(path, direct_user_open=direct_ws, caller_rel=caller_rel)
                         finally:
                             _stat_tls.active = False
                     return _orig_stat(path, *a, **kw)
                 def _wrapped_lstat(path, *a, **kw):
                     global audit_incomplete
-                    if getattr(_stat_tls, "active", False):
+                    if audit_session_finished or getattr(_stat_tls, "active", False):
                         return _orig_lstat(path, *a, **kw)
                     _stat_tls.active = True
                     try:
@@ -1827,14 +2195,16 @@ while True:
                         caller_rel, is_plugin = _caller_below_pytest(2)
                         is_worker = _is_audit_worker_thread()
                         is_tracked_caller = caller_rel is not None or is_plugin or is_worker
-                        has_dir_fd = kw.get("dir_fd") is not None
+                        dir_fd = kw.get("dir_fd")
+                        has_dir_fd = dir_fd is not None
                         direct_ws = is_worker or (caller_rel is not None and _is_direct_workspace_open(2))
                         try:
                             res = _orig_lstat(path, *a, **kw)
                         except OSError:
                             if is_tracked_caller:
                                 if has_dir_fd:
-                                    audit_incomplete = True
+                                    if not _is_exempt_dir_fd_path(dir_fd, path):
+                                        audit_incomplete = True
                                 else:
                                     _observe_stat_path(path, direct_user_open=direct_ws)
                             raise
@@ -1842,7 +2212,8 @@ while True:
                         # without disabling caching, while still flagging symlinks and direct lstat.
                         if is_tracked_caller and (not is_rp or _stat_mod.S_ISLNK(res.st_mode)):
                             if has_dir_fd:
-                                audit_incomplete = True
+                                if not _is_exempt_dir_fd_path(dir_fd, path):
+                                    audit_incomplete = True
                             else:
                                 _observe_stat_path(path, direct_user_open=direct_ws)
                         return res
@@ -1850,15 +2221,17 @@ while True:
                         _stat_tls.active = False
                 def _wrapped_access(path, mode, *a, **kw):
                     global audit_incomplete
-                    if not getattr(_stat_tls, "active", False):
+                    if not audit_session_finished and not getattr(_stat_tls, "active", False):
                         _stat_tls.active = True
                         try:
                             caller_rel, is_plugin = _caller_below_pytest(2)
                             is_worker = _is_audit_worker_thread()
-                            has_dir_fd = kw.get("dir_fd") is not None
+                            dir_fd = kw.get("dir_fd")
+                            has_dir_fd = dir_fd is not None
                             if caller_rel is not None or is_plugin or is_worker:
                                 if has_dir_fd:
-                                    audit_incomplete = True
+                                    if not _is_exempt_dir_fd_path(dir_fd, path):
+                                        audit_incomplete = True
                                 else:
                                     direct_ws = is_worker or (caller_rel is not None and _is_direct_workspace_open(2))
                                     _observe_stat_path(path, direct_user_open=direct_ws)
@@ -1867,26 +2240,39 @@ while True:
                     return _orig_access(path, mode, *a, **kw)
                 def _wrapped_open(path, flags, *a, **kw):
                     global audit_incomplete
-                    if not getattr(_stat_tls, "active", False) and kw.get("dir_fd") is not None:
+                    dir_fd = kw.get("dir_fd")
+                    exempt_dir_open = False
+                    if not audit_session_finished and not getattr(_stat_tls, "active", False) and dir_fd is not None:
                         _stat_tls.active = True
                         try:
                             is_wronly = isinstance(flags, int) and (flags & os.O_WRONLY) != 0 and (flags & os.O_RDWR) == 0
                             caller_rel, is_plugin = _caller_below_pytest(2)
-                            if not is_wronly and (caller_rel is not None or is_plugin or _is_audit_worker_thread()):
+                            if _is_exempt_dir_fd_path(dir_fd, path):
+                                exempt_dir_open = True
+                            elif not is_wronly and (caller_rel is not None or is_plugin or _is_audit_worker_thread()):
                                 audit_incomplete = True
                         finally:
                             _stat_tls.active = False
+                    if exempt_dir_open:
+                        prev_exempt = getattr(_exempt_dir_fd_open_tls, "active", False)
+                        _exempt_dir_fd_open_tls.active = True
+                        try:
+                            return _orig_open(path, flags, *a, **kw)
+                        finally:
+                            _exempt_dir_fd_open_tls.active = prev_exempt
                     return _orig_open(path, flags, *a, **kw)
                 def _wrapped_readlink(path, *a, **kw):
                     global audit_incomplete
-                    if not getattr(_stat_tls, "active", False):
+                    if not audit_session_finished and not getattr(_stat_tls, "active", False):
                         _stat_tls.active = True
                         try:
                             caller_rel, is_plugin = _caller_below_pytest(2)
                             is_worker = _is_audit_worker_thread()
+                            dir_fd = kw.get("dir_fd")
                             if caller_rel is not None or is_plugin or is_worker:
-                                if kw.get("dir_fd") is not None:
-                                    audit_incomplete = True
+                                if dir_fd is not None:
+                                    if not _is_exempt_dir_fd_path(dir_fd, path):
+                                        audit_incomplete = True
                                 else:
                                     direct_ws = is_worker or (caller_rel is not None and _is_direct_workspace_open(2))
                                     _observe_stat_path(path, direct_user_open=direct_ws)
@@ -1895,22 +2281,13 @@ while True:
                     return _orig_readlink(path, *a, **kw)
                 def _wrapped_fstat(fd, *a, **kw):
                     global audit_incomplete
-                    if not getattr(_stat_tls, "active", False):
+                    if not audit_session_finished and not getattr(_stat_tls, "active", False):
                         _stat_tls.active = True
                         try:
                             caller_rel, is_plugin = _caller_below_pytest(2)
                             is_worker = _is_audit_worker_thread()
                             if caller_rel is not None or is_plugin or is_worker:
-                                exempt_tmp = False
-                                try:
-                                    basetemp = _resolve_current_pytest_basetemp()
-                                    if basetemp is not None and isinstance(fd, int):
-                                        fd_target = os.path.realpath(_orig_readlink(f"/proc/self/fd/{fd}"))
-                                        if fd_target == basetemp or fd_target.startswith(basetemp + os.sep):
-                                            exempt_tmp = True
-                                except Exception:
-                                    exempt_tmp = False
-                                if not exempt_tmp:
+                                if not _is_exempt_temp_fd(fd):
                                     audit_incomplete = True
                         finally:
                             _stat_tls.active = False
@@ -1921,12 +2298,78 @@ while True:
                 os.access = functools.partial(_wrapped_access)
                 os.open = functools.partial(_wrapped_open)
                 os.readlink = functools.partial(_wrapped_readlink)
+                _orig_mkdtemp = tempfile.mkdtemp
+                _orig_mkstemp_inner = getattr(tempfile, "_mkstemp_inner", None)
+                def _wrapped_mkdtemp(*a, **kw):
+                    created = _orig_mkdtemp(*a, **kw)
+                    try:
+                        _prev_t = getattr(_stat_tls, "active", False)
+                        _stat_tls.active = True
+                        try:
+                            _child_created_temp_dirs.add(os.path.realpath(os.fsdecode(created)))
+                        finally:
+                            _stat_tls.active = _prev_t
+                    except Exception:
+                        pass
+                    return created
+                tempfile.mkdtemp = _wrapped_mkdtemp
+                if callable(_orig_mkstemp_inner):
+                    def _wrapped_mkstemp_inner(*a, **kw):
+                        prev_mk = getattr(_mkstemp_open_tls, "active", False)
+                        _mkstemp_open_tls.active = True
+                        try:
+                            fd, created = _orig_mkstemp_inner(*a, **kw)
+                        finally:
+                            _mkstemp_open_tls.active = prev_mk
+                        try:
+                            _prev_t = getattr(_stat_tls, "active", False)
+                            _stat_tls.active = True
+                            try:
+                                _child_created_temp_files.add(os.path.realpath(os.fsdecode(created)))
+                            finally:
+                                _stat_tls.active = _prev_t
+                        except Exception:
+                            pass
+                        return fd, created
+                    tempfile._mkstemp_inner = _wrapped_mkstemp_inner
                 try:
                     import ssl as _tctx_ssl
-                    def _wrap_ssl_cert_loader(_orig_fn):
+                    # Allow `ssl.create_default_context()` / `load_default_certs()` called during
+                    # third-party library import initialization (e.g. `aiohttp`, `httpx`, `urllib3`),
+                    # while keeping explicit user-code/test cert loads and all network calls fail-closed.
+                    def _is_stdlib_ssl_default_certs_frame(skip_frames=2):
+                        try:
+                            f = sys._getframe(skip_frames)
+                            saw_ssl = False
+                            for _ in range(18):
+                                if f is None:
+                                    break
+                                fn = f.f_code.co_filename or ""
+                                if fn.endswith("/ssl.py") and f.f_code.co_name in ("load_default_certs", "create_default_context", "get_default_verify_paths", "load_verify_locations"):
+                                    saw_ssl = True
+                                elif fn and not fn.startswith("<"):
+                                    rf = _cached_frame_realpath(fn)
+                                    if rf.startswith(workspace_root + os.sep):
+                                        return False
+                                    ns = rf.replace("\\", "/")
+                                    if "/site-packages/" in ns or "/dist-packages/" in ns:
+                                        if saw_ssl or f.f_code.co_name in ("_make_ssl_context", "create_default_context", "<module>"):
+                                            return True
+                                f = f.f_back
+                        except Exception:
+                            pass
+                        return False
+                    def _wrap_ssl_cert_loader(_orig_fn, _method_name=""):
                         def _wrapped_ssl_fn(self, *a, **kw):
                             global audit_incomplete
                             if audit_paths is not None:
+                                if (
+                                    not audit_in_test_phase
+                                    and not _is_audit_worker_thread()
+                                    and _method_name in ("load_default_certs", "set_default_verify_paths")
+                                    and _is_stdlib_ssl_default_certs_frame(1)
+                                ):
+                                    return _orig_fn(self, *a, **kw)
                                 if audit_in_test_phase or _is_audit_worker_thread():
                                     # During the test execution phase (including ThreadPoolExecutor
                                     # worker threads whose stack contains only stdlib frames!), ANY
@@ -1949,7 +2392,7 @@ while True:
                     ):
                         _orig_ssl_m = getattr(_tctx_ssl.SSLContext, _ssl_m, None)
                         if callable(_orig_ssl_m):
-                            setattr(_tctx_ssl.SSLContext, _ssl_m, _wrap_ssl_cert_loader(_orig_ssl_m))
+                            setattr(_tctx_ssl.SSLContext, _ssl_m, _wrap_ssl_cert_loader(_orig_ssl_m, _ssl_m))
                 except Exception:
                     pass
             def _config_disables_autoload():
@@ -2242,137 +2685,222 @@ while True:
         stdout_chunks = []
         stderr_chunks = []
         retained = {r_fd: 0, out_r: 0, err_r: 0}
+        truncated_bytes = {out_r: 0, err_r: 0}
         result_done = False
         open_fds = {r_fd: result_chunks, out_r: stdout_chunks, err_r: stderr_chunks}
         proto_in_fd = proto_in.fileno()
         parent_dead = False
         deadline = time.monotonic() + timeout_secs
-        while open_fds and not result_done and time.monotonic() < deadline:
-            watch_fds = list(open_fds) + [proto_in_fd]
-            ready, _, _ = select.select(watch_fds, [], [], max(0.0, deadline - time.monotonic()))
-            if not ready:
-                break
-            if proto_in_fd in ready:
-                # ZygoteManager serializes requests one at a time; readability on proto_in during
-                # an active child run means the owning daemon closed the pipe (exited/crashed).
-                parent_dead = True
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except Exception:
-                        pass
-                break
-            for fd in ready:
-                try:
-                    chunk = os.read(fd, 65536)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    if fd == r_fd:
-                        result_done = True
-                    open_fds.pop(fd, None)
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    continue
-                target = open_fds[fd]
-                limit = MAX_FRAME if fd == r_fd else 2 * 1024 * 1024
-                available = limit - retained[fd]
-                if available > 0:
-                    saved = chunk[:available]
-                    target.append(saved)
-                    retained[fd] += len(saved)
-        wait_status = 0
-        waited = False
-        raw_result_bytes = b"".join(result_chunks)
-        if not result_done or not raw_result_bytes:
-            # Reap child FIRST so a killed child closing `w_fd` with 0 bytes is classified as
-            # `cancelled` instead of a malformed-JSON error that would poison the circuit breaker.
-            try:
-                done_pid, wait_status = os.waitpid(pid, os.WNOHANG)
-                if done_pid == pid:
-                    waited = True
-                elif result_done and not raw_result_bytes:
-                    time.sleep(0.005)
-                    done_pid, wait_status = os.waitpid(pid, os.WNOHANG)
-                    if done_pid == pid:
-                        waited = True
-                    else:
-                        _, wait_status = os.waitpid(pid, 0)
-                        waited = True
-            except Exception:
-                waited = False
-            if waited:
-                was_sig = os.WIFSIGNALED(wait_status) and os.WTERMSIG(wait_status) in (signal.SIGKILL, signal.SIGTERM)
-                if was_sig:
-                    child_result = {"exit_code": 130, "reports": [], "dynamic_deps": []}
-                elif result_done and not raw_result_bytes:
-                    child_result = {"error": "invalid zygote result: empty payload"}
-                else:
-                    child_result = {"exit_code": 130, "reports": [], "dynamic_deps": []}
-            else:
-                timed_out = True
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except Exception:
-                        pass
-                child_result = {"exit_code": 124, "reports": [], "dynamic_deps": []}
-        else:
-            try:
-                child_result = json.loads(raw_result_bytes.decode("utf-8"))
-            except Exception as exc:
-                child_result = {"error": f"invalid zygote result: {exc}"}
-        if not waited:
-            try:
-                done_pid, wait_status = os.waitpid(pid, os.WNOHANG)
-                if done_pid == pid:
-                    waited = True
-                else:
-                    time.sleep(0.005)
-                    done_pid, wait_status = os.waitpid(pid, os.WNOHANG)
-                    if done_pid == pid:
-                        waited = True
-                    else:
-                        _, wait_status = os.waitpid(pid, 0)
-            except Exception:
-                pass
+        use_poll = hasattr(select, "poll")
+        poller = None
+        if use_poll:
+            poller = select.poll()
+            for wfd in open_fds:
+                poller.register(wfd, _POLL_READ_MASK)
+            poller.register(proto_in_fd, _POLL_READ_MASK)
         try:
-            os.killpg(pid, signal.SIGKILL)
-        except Exception:
-            pass
-        # Drain any output written between result delivery and process exit.
-        for fd, target in list(open_fds.items()):
-            while True:
+            while open_fds and not result_done and time.monotonic() < deadline:
+                rem_sec = max(0.0, deadline - time.monotonic())
+                if use_poll:
+                    events = poller.poll(max(1, int(rem_sec * 1000)))
+                    if not events:
+                        break
+                    proto_ev = None
+                    ready = []
+                    for fd, ev_mask in events:
+                        if fd == proto_in_fd:
+                            proto_ev = ev_mask
+                        else:
+                            ready.append(fd)
+                    if proto_ev is not None:
+                        # ZygoteManager serializes requests one at a time; EOF/HUP/ERR or
+                        # unexpected input on proto_in during an active child run means the
+                        # owning daemon closed/broke the pipe.
+                        parent_dead = True
+                        try:
+                            os.killpg(pid, signal.SIGKILL)
+                        except Exception:
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except Exception:
+                                pass
+                        break
+                else:
+                    watch_fds = list(open_fds) + [proto_in_fd]
+                    ready, _, _ = select.select(watch_fds, [], [], rem_sec)
+                    if not ready:
+                        break
+                    if proto_in_fd in ready:
+                        parent_dead = True
+                        try:
+                            os.killpg(pid, signal.SIGKILL)
+                        except Exception:
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except Exception:
+                                pass
+                        break
+                for fd in ready:
+                    if fd not in open_fds:
+                        continue
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        if fd == r_fd:
+                            result_done = True
+                        open_fds.pop(fd, None)
+                        if poller is not None:
+                            try:
+                                poller.unregister(fd)
+                            except (KeyError, OSError, ValueError):
+                                pass
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        continue
+                    target = open_fds[fd]
+                    limit = MAX_FRAME if fd == r_fd else 2 * 1024 * 1024
+                    available = limit - retained[fd]
+                    if available > 0:
+                        saved = chunk[:available]
+                        target.append(saved)
+                        retained[fd] += len(saved)
+                        if len(chunk) > available and fd in truncated_bytes:
+                            truncated_bytes[fd] += len(chunk) - available
+                    elif fd in truncated_bytes:
+                        truncated_bytes[fd] += len(chunk)
+            wait_status = 0
+            waited = False
+            raw_result_bytes = b"".join(result_chunks)
+
+            def _waitpid_bounded(target_pid, max_secs):
+                w_deadline = time.monotonic() + max(0.0, float(max_secs))
+                sleep_s = 0.002
+                while True:
+                    try:
+                        dpid, wst = os.waitpid(target_pid, os.WNOHANG)
+                    except ChildProcessError:
+                        return True, 0
+                    except Exception:
+                        return False, 0
+                    if dpid == target_pid:
+                        return True, wst
+                    if time.monotonic() >= w_deadline:
+                        return False, 0
+                    time.sleep(min(sleep_s, max(0.001, w_deadline - time.monotonic())))
+                    sleep_s = min(sleep_s * 2.0, 0.025)
+
+            if not result_done or not raw_result_bytes:
+                # Reap child FIRST so a killed child closing `w_fd` with 0 bytes is classified as
+                # `cancelled` instead of a malformed-JSON error that would poison the circuit breaker.
+                waited, wait_status = _waitpid_bounded(pid, 0.5 if (result_done and not raw_result_bytes) else 0.05)
+                if waited:
+                    was_sig = os.WIFSIGNALED(wait_status) and os.WTERMSIG(wait_status) in (signal.SIGKILL, signal.SIGTERM)
+                    if was_sig:
+                        child_result = {"exit_code": 130, "reports": [], "dynamic_deps": []}
+                    elif result_done and not raw_result_bytes:
+                        child_result = {"error": "invalid zygote result: empty payload"}
+                    else:
+                        child_result = {"exit_code": 130, "reports": [], "dynamic_deps": []}
+                else:
+                    timed_out = True
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except Exception:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except Exception:
+                            pass
+                    child_result = {"exit_code": 124, "reports": [], "dynamic_deps": []}
+            else:
                 try:
-                    chunk = os.read(fd, 65536)
-                except BlockingIOError:
-                    break
-                if not chunk:
-                    break
-                available = 2 * 1024 * 1024 - retained[fd]
-                if available > 0:
-                    saved = chunk[:available]
-                    target.append(saved)
-                    retained[fd] += len(saved)
+                    decoded_child = json.loads(raw_result_bytes.decode("utf-8"))
+                    child_result = (
+                        decoded_child
+                        if isinstance(decoded_child, dict)
+                        else {"error": "invalid zygote result: expected JSON object"}
+                    )
+                except Exception as exc:
+                    child_result = {"error": f"invalid zygote result: {exc}"}
+            if not waited:
+                waited, wait_status = _waitpid_bounded(pid, 0.25)
+                if not waited:
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except Exception:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except Exception:
+                            pass
+                    waited, wait_status = _waitpid_bounded(pid, 1.5)
             try:
-                os.close(fd)
-            except OSError:
+                os.killpg(pid, signal.SIGKILL)
+            except Exception:
                 pass
+            # Drain any output written between result delivery and process exit.
+            for fd, target in list(open_fds.items()):
+                while True:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except (BlockingIOError, OSError):
+                        break
+                    if not chunk:
+                        break
+                    available = 2 * 1024 * 1024 - retained[fd]
+                    if available > 0:
+                        saved = chunk[:available]
+                        target.append(saved)
+                        retained[fd] += len(saved)
+                        if len(chunk) > available and fd in truncated_bytes:
+                            truncated_bytes[fd] += len(chunk) - available
+                    elif fd in truncated_bytes:
+                        truncated_bytes[fd] += len(chunk)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                open_fds.pop(fd, None)
+        finally:
+            if poller is not None:
+                for fd in list(open_fds):
+                    try:
+                        poller.unregister(fd)
+                    except (KeyError, OSError, ValueError):
+                        pass
+                try:
+                    poller.unregister(proto_in_fd)
+                except (KeyError, OSError, ValueError):
+                    pass
+            for fd in list(open_fds):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            open_fds.clear()
         cancelled = (not raw_result_bytes) and (not timed_out) and os.WIFSIGNALED(wait_status) and os.WTERMSIG(wait_status) in (signal.SIGKILL, signal.SIGTERM)
-        stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
-        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace") if stdout_chunks else ""
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace") if stderr_chunks else ""
+        if truncated_bytes[out_r] > 0:
+            stdout_text += f"\n... [tctx: stdout truncated; {truncated_bytes[out_r]} bytes omitted]\n"
+        if truncated_bytes[err_r] > 0:
+            stderr_text += f"\n... [tctx: stderr truncated; {truncated_bytes[err_r]} bytes omitted]\n"
 
         duration_ms = max(1, int(round((time.perf_counter() - started) * 1000.0)))
         if parent_dead:
             os._exit(0)
+        _raw_ec = child_result.get("exit_code", 1)
+        try:
+            _ec = int(_raw_ec) if _raw_ec is not None else 1
+        except (TypeError, ValueError):
+            _ec = 1
+        _exit_code = 0 if _ec == 0 else ((_ec & 0xFF) or 1)
         write_frame(proto_out, {
-            "exit_code": int(child_result.get("exit_code", 1)),
+            "exit_code": _exit_code,
             "reports": child_result.get("reports", []),
             "collected_counts": child_result.get("collected_counts", {}),
             "dynamic_deps": child_result.get("dynamic_deps", []),

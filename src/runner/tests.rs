@@ -819,3 +819,365 @@ fn rust_unit_tests_are_background_eligible_and_main_bin_is_resolved() {
     assert!(background_eligible(&spec, &graph, "src/calc.rs"));
     assert!(!background_eligible(&spec, &graph, "tests/int_test.rs"));
 }
+
+#[test]
+fn non_python_workspace_with_helper_py_skips_eager_ruff_and_python_probe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_home = tmp.path().join("state");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("scripts")).unwrap();
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(super::add(1, 2), 3); } }\n",
+    )
+    .unwrap();
+    // Helper script (not a test, no pytest.ini / conftest.py)
+    std::fs::write(
+        tmp.path().join("scripts/helper.py"),
+        "import os\nprint('helper')\n",
+    )
+    .unwrap();
+
+    let spec = Spec {
+        root: tmp.path().to_path_buf(),
+        scopes: vec![".".to_string()],
+        globs: Vec::new(),
+        excludes: vec!["state".to_string()],
+        default_excludes: true,
+        pytest_cmd: Vec::new(),
+        policy: crate::policy::MemoryPolicy {
+            background_enabled: false,
+            ..Default::default()
+        },
+        allow_worktrees: false,
+        managed_parent: None,
+    };
+    let managed = ManagedRoot::load(spec).unwrap();
+    let guard = managed.lock_state();
+    assert!(
+        !has_python_test_context(&guard.spec, &guard.graph),
+        "standalone helper .py script without pytest tests/config should not trigger Python test context"
+    );
+    assert!(
+        guard.last_py_env_check.is_none(),
+        "Python runtime probe should be skipped on load when there is no Python test context"
+    );
+    assert!(
+        guard.pending_ruff_files.is_empty(),
+        "clean helper .py files should not be eagerly queued for ruff on load"
+    );
+    assert!(is_explicitly_non_python_target(
+        &guard.spec.root,
+        &guard.graph,
+        "src/lib.rs"
+    ));
+    assert!(is_explicitly_non_python_target(
+        &guard.spec.root,
+        &guard.graph,
+        "Cargo.toml"
+    ));
+    assert!(!is_explicitly_non_python_target(
+        &guard.spec.root,
+        &guard.graph,
+        "scripts/helper.py"
+    ));
+    assert!(is_non_python_only_directory(
+        &guard.spec.root,
+        &guard.graph,
+        "src"
+    ));
+    assert!(!is_non_python_only_directory(
+        &guard.spec.root,
+        &guard.graph,
+        "scripts"
+    ));
+    drop(guard);
+    let _ = state_home;
+}
+
+#[test]
+fn probe_scope_and_lint_cache_invalidation_are_ecosystem_scoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("web")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"poly\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        "pub fn v() -> i32 { 1 }\n#[cfg(test)]\nmod t { #[test] fn ok() { assert_eq!(super::v(), 1); } }\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("package.json"), "{\"name\":\"web\"}\n").unwrap();
+    std::fs::write(tmp.path().join("web/app.ts"), "export const x = 1;\n").unwrap();
+    std::fs::write(
+        tmp.path().join("tests/test_py.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    let spec = Spec {
+        root: tmp.path().to_path_buf(),
+        scopes: vec![".".to_string()],
+        globs: Vec::new(),
+        excludes: Vec::new(),
+        default_excludes: true,
+        pytest_cmd: Vec::new(),
+        policy: crate::policy::MemoryPolicy {
+            background_enabled: false,
+            ..Default::default()
+        },
+        allow_worktrees: false,
+        managed_parent: None,
+    };
+    let managed = ManagedRoot::load(spec).unwrap();
+    let mut guard = managed.lock_state();
+    assert!(has_python_test_context(&guard.spec, &guard.graph));
+
+    // Request-scoped probing only probes the targeted ecosystem.
+    let rs_scope = ProbeScope::for_request(
+        &guard.spec.root,
+        &guard.graph,
+        &["src/lib.rs".to_string()],
+        None,
+        None,
+    );
+    assert_eq!(
+        rs_scope,
+        ProbeScope {
+            python: false,
+            rust: true,
+            frontend: false,
+        }
+    );
+    let fe_scope = ProbeScope::for_request(
+        &guard.spec.root,
+        &guard.graph,
+        &["web/app.ts".to_string()],
+        None,
+        None,
+    );
+    assert_eq!(
+        fe_scope,
+        ProbeScope {
+            python: false,
+            rust: false,
+            frontend: true,
+        }
+    );
+    let lang_scope = ProbeScope::for_request(
+        &guard.spec.root,
+        &guard.graph,
+        &[],
+        Some("rust"),
+        None,
+    );
+    assert_eq!(lang_scope, ProbeScope::rust_only());
+
+    // Seed lint cache entries for all three ecosystems and verify config invalidation is isolated.
+    for path in ["src/lib.rs", "web/app.ts", "tests/test_py.py"] {
+        guard.ruff_cache.insert(
+            path.to_string(),
+            RuffCacheEntry {
+                sha256: "sha".to_string(),
+                diagnostics: Vec::new(),
+                access_tick: 1,
+            },
+        );
+    }
+    ManagedRoot::invalidate_ruff_for_changed_locked(&mut guard, &["Cargo.toml".to_string()]);
+    assert!(!guard.ruff_cache.contains_key("src/lib.rs"));
+    assert!(guard.ruff_cache.contains_key("web/app.ts"));
+    assert!(guard.ruff_cache.contains_key("tests/test_py.py"));
+    assert_eq!(guard.ruff_rs_config_gen, 1);
+    assert_eq!(guard.ruff_py_config_gen, 0);
+    assert_eq!(guard.ruff_fe_config_gen, 0);
+
+    ManagedRoot::invalidate_ruff_for_changed_locked(&mut guard, &["tsconfig.json".to_string()]);
+    assert!(!guard.ruff_cache.contains_key("web/app.ts"));
+    assert!(guard.ruff_cache.contains_key("tests/test_py.py"));
+    assert_eq!(guard.ruff_fe_config_gen, 1);
+    assert_eq!(guard.ruff_py_config_gen, 0);
+
+    ManagedRoot::invalidate_ruff_for_changed_locked(&mut guard, &["pyproject.toml".to_string()]);
+    assert!(!guard.ruff_cache.contains_key("tests/test_py.py"));
+    assert_eq!(guard.ruff_py_config_gen, 1);
+}
+
+#[test]
+fn lint_and_runner_labels_match_active_ecosystem() {
+    let mk = |file: &str, code: &str| RuffDiagnostic {
+        file: file.to_string(),
+        row: 1,
+        column: 1,
+        code: code.to_string(),
+        message: "msg".to_string(),
+        fixable: false,
+        fix_message: None,
+    };
+    assert_eq!(
+        orchestrator::lint_label_for_diagnostics(&[mk("src/lib.rs", "clippy::needless_return")]),
+        "clippy"
+    );
+    assert_eq!(
+        orchestrator::lint_label_for_diagnostics(&[mk("web/app.ts", "no-unused-vars")]),
+        "eslint"
+    );
+    assert_eq!(
+        orchestrator::lint_label_for_diagnostics(&[mk("web/app.ts", "lint/style/useConst")]),
+        "biome"
+    );
+    assert_eq!(
+        orchestrator::lint_label_for_diagnostics(&[mk("tests/test_a.py", "F401")]),
+        "ruff"
+    );
+    assert_eq!(
+        orchestrator::lint_label_for_diagnostics(&[
+            mk("src/lib.rs", "clippy::needless_return"),
+            mk("tests/test_a.py", "F401"),
+        ]),
+        "lint"
+    );
+    assert_eq!(
+        orchestrator::runner_label_for_targets(&["src/lib.rs".to_string()]),
+        "cargo test"
+    );
+    assert_eq!(
+        orchestrator::runner_label_for_targets(&["web/app.test.ts".to_string()]),
+        "frontend tests"
+    );
+    assert_eq!(
+        orchestrator::runner_label_for_targets(&["tests/test_a.py".to_string()]),
+        "pytest"
+    );
+    assert_eq!(
+        orchestrator::runner_label_for_targets(&[
+            "src/lib.rs".to_string(),
+            "tests/test_a.py".to_string()
+        ]),
+        "tests"
+    );
+    assert!(orchestrator::same_lint_ecosystem("src/lib.rs", "src/helper.rs"));
+    assert!(!orchestrator::same_lint_ecosystem(
+        "src/lib.rs",
+        "src/zygote/zygote_worker.py"
+    ));
+    assert!(!orchestrator::same_lint_ecosystem("web/app.test.ts", "api/views.py"));
+    assert!(orchestrator::same_lint_ecosystem("tests/test_a.py", "src/a.py"));
+}
+
+#[test]
+fn status_and_activity_metadata_remain_non_blocking_when_state_is_held() {
+    let (_tmp, root) = watcher_fixture(64);
+    let initial = root.status();
+    assert_eq!(initial["state_busy"], serde_json::json!(false));
+    assert!(initial["adaptive"]["pressure_level"].is_string());
+    assert!(initial["adaptive"]["fg_cargo_jobs"].as_u64().unwrap_or(0) >= 1);
+
+    let _held = root.lock_state();
+    // All daemon/maintenance metadata probes AND status snapshot fallback must return immediately
+    // without deadlocking even while the state mutex is held by a heavy operation.
+    let _idle = root.last_activity_elapsed();
+    let _files = root.indexed_file_count();
+    let _evictable = root.is_evictable();
+    let busy_status = root.status();
+    assert_eq!(busy_status["state_busy"], serde_json::json!(true));
+    assert!(busy_status["adaptive"]["pressure_level"].is_string());
+    drop(_held);
+    root.shutdown();
+}
+
+#[test]
+fn junit_xml_unescapes_numeric_entities_and_clamps_non_finite_durations() {
+    assert_eq!(
+        unescape_xml_entities("a &lt; b &amp; &#65; &#x42; &quot;ok&quot;"),
+        "a < b & A B \"ok\""
+    );
+    let mut known = BTreeMap::new();
+    known.insert("tests/test_sample.py".to_string(), "h".to_string());
+    let xml = r#"<testsuite><testcase file="tests/test_sample.py" classname="tests.test_sample" name="test_inf" time="NaN" /><testcase file="tests/test_sample.py" classname="tests.test_sample" name="test_big" time="999999999" /></testsuite>"#;
+    let parsed = parse_junit_xml_per_file(xml, &known);
+    let stats = parsed.get("tests/test_sample.py").expect("parsed file stats");
+    assert_eq!(stats.passed, 2);
+    assert!(stats.duration_ms <= 86_400_000);
+
+    // Round 4: linter boundary-safe suffix resolution rejects partial-segment & ambiguous matches.
+    let ws = tempfile::tempdir().unwrap();
+    let known_files = vec![
+        "pkg/foo_bar.py".to_string(),
+        "a/mod.py".to_string(),
+        "packages/longer_dir/mod.py".to_string(),
+    ];
+    let ruff_json = br#"[
+        {"filename": "bar.py", "code": "F401", "message": "unused", "location": {"row": 1, "column": 1}},
+        {"filename": "mod.py", "code": "F401", "message": "ambiguous", "location": {"row": 2, "column": 1}}
+    ]"#;
+    let parsed_ruff = parse_ruff_json_output(ruff_json, ws.path(), &known_files);
+    assert!(
+        !parsed_ruff.contains_key("pkg/foo_bar.py"),
+        "partial basename suffix must never collide with foo_bar.py"
+    );
+    assert!(
+        !parsed_ruff.contains_key("a/mod.py") && !parsed_ruff.contains_key("packages/longer_dir/mod.py"),
+        "ambiguous multi-root suffix of unequal full path lengths must not silently bind to the longer path"
+    );
+
+    // Round 5: demux_cargo_lib_output indexed attribution + reporting bounds + Vitest/Jest huge message cap.
+    let lib_files = vec![
+        "src/lib.rs".to_string(),
+        "src/engine/mod.rs".to_string(),
+        "src/engine/parser.rs".to_string(),
+    ];
+    let cargo_out = "test engine::parser::tests::t1 ... ok\ntest engine::tests::t2 ... ok\ntest root_t3 ... FAILED\n";
+    let demuxed = demux_cargo_lib_output(cargo_out, &lib_files, 30, false);
+    assert_eq!(demuxed["src/engine/parser.rs"].passed, 1);
+    assert_eq!(demuxed["src/engine/mod.rs"].passed, 1);
+    assert_eq!(demuxed["src/lib.rs"].failed, 1);
+
+    let many_ids: Vec<String> = (0..120).map(|i| format!("tests/t.py::test_{i}")).collect();
+    let structured = extract_structured_failures("tests/t.py", &many_ids, &format!("src/app.py:10: {}\n", "x".repeat(600)));
+    assert_eq!(structured.len(), 64);
+    assert!(structured[0].user_frames[0].len() <= 260);
+
+    let mut fe_known = BTreeMap::new();
+    fe_known.insert("src/a.test.ts".to_string(), "h".to_string());
+    let huge_msg = "M".repeat(5000);
+    let fe_json = serde_json::json!({
+        "testResults": [{
+            "name": "src/a.test.ts",
+            "status": "failed",
+            "assertionResults": [{
+                "title": "boom",
+                "fullName": "suite boom",
+                "status": "failed",
+                "duration": 1e30,
+                "failureMessages": [huge_msg, huge_msg]
+            }]
+        }]
+    });
+    let fe_stats = parse_vitest_jest_json_output(fe_json.to_string().as_bytes(), &fe_known);
+    let a_stats = &fe_stats["src/a.test.ts"];
+    assert_eq!(a_stats.failed, 1);
+    assert!(a_stats.duration_ms <= 86_400_000);
+    assert!(a_stats.node_results["src/a.test.ts::boom"].output_snippet.len() <= 2048);
+
+    // Round 6: skip_rust_raw_string 255-hash limit, split_pytest_shlex token cap + fail-closed flag,
+    // and clean_path_or_target NUL/embedded-newline rejection while trimming trailing newline.
+    let too_many_hashes = format!("r{}\"x\"{}", "#".repeat(300), "#".repeat(300));
+    assert!(cargo_mods::skip_rust_raw_string(too_many_hashes.as_bytes(), 0).is_none());
+    let huge_addopts = "a ".repeat(6000);
+    let (toks, truncated) = exec_pytest_probe::split_pytest_shlex_checked(&huge_addopts);
+    assert_eq!(toks.len(), 4096);
+    assert!(truncated);
+    assert_eq!(clean_path_or_target("tests/a.py\0evil"), "");
+    assert_eq!(clean_path_or_target("tests/a.py\nevil"), "");
+    assert_eq!(clean_path_or_target("tests/a.py\n"), "tests/a.py");
+}

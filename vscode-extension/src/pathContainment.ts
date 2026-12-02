@@ -9,6 +9,7 @@ export const REMOTE_URI_RE =
 export const MD_LINK_RE = /^\[[^\]]*\]\((.+)\)$/u;
 export const COLON_LINE_RE = /^(.+?\.[^/:]+):(\d+)(?::\d+)?(?:-(\d+)(?::\d+)?)?(?::\s+.*|\s+.*)?$/u;
 export const WSL_REMOTE_URI_RE = /^vscode-remote:\/\/wsl(?:\+|%2B)([^/]+)(\/.*)$/iu;
+const DOTDOT_SEG_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/u;
 
 export class RootResolutionError extends Error {
   public readonly suggestedRegistrationDir: string | undefined;
@@ -105,7 +106,8 @@ export function isExistingFile(pathStr: string): boolean {
 
 
 export function allContainingRoots(roots: readonly string[], candidate: string): string[] {
-  return roots.filter((root) => contains(root, candidate));
+  const canonCand = canonicalizePathIfExists(candidate);
+  return roots.filter((root) => containsLexical(canonicalizePathIfExists(root), canonCand));
 }
 
 export function canonicalizePosixPathIfPossible(
@@ -151,13 +153,26 @@ export function allContainingPosixRoots(
   candidate: string,
   wslDistribution?: string,
 ): string[] {
-  return roots.filter((root) => containsPosix(root, candidate, wslDistribution));
+  const canonCand = canonicalizePosixPathIfPossible(candidate, wslDistribution);
+  return roots.filter((root) => {
+    const canonRoot = canonicalizePosixPathIfPossible(root, wslDistribution);
+    const child = posix.relative(canonRoot, canonCand);
+    return child === '' || (!child.startsWith('../') && child !== '..' && !posix.isAbsolute(child));
+  });
 }
 
 export function bestContainingRoot(roots: readonly string[], candidate: string): string | undefined {
-  return roots
-    .filter((root) => contains(root, candidate))
-    .sort((left, right) => right.length - left.length)[0];
+  const canonCand = canonicalizePathIfExists(candidate);
+  let best: string | undefined;
+  for (const root of roots) {
+    if (
+      containsLexical(canonicalizePathIfExists(root), canonCand) &&
+      (best === undefined || root.length > best.length)
+    ) {
+      best = root;
+    }
+  }
+  return best;
 }
 
 export function bestContainingPosixRoot(
@@ -165,9 +180,19 @@ export function bestContainingPosixRoot(
   candidate: string,
   wslDistribution?: string,
 ): string | undefined {
-  return roots
-    .filter((root) => containsPosix(root, candidate, wslDistribution))
-    .sort((left, right) => right.length - left.length)[0];
+  const canonCand = canonicalizePosixPathIfPossible(candidate, wslDistribution);
+  let best: string | undefined;
+  for (const root of roots) {
+    const canonRoot = canonicalizePosixPathIfPossible(root, wslDistribution);
+    const child = posix.relative(canonRoot, canonCand);
+    if (
+      (child === '' || (!child.startsWith('../') && child !== '..' && !posix.isAbsolute(child))) &&
+      (best === undefined || root.length > best.length)
+    ) {
+      best = root;
+    }
+  }
+  return best;
 }
 
 export function containsPosix(root: string, candidate: string, wslDistribution?: string): boolean {
@@ -178,11 +203,18 @@ export function containsPosix(root: string, candidate: string, wslDistribution?:
 }
 
 export function canonicalizePathStrictDotDot(rawPath: string): string | undefined {
-  if (!isAbsolute(rawPath)) {
+  if (!isAbsolute(rawPath) || rawPath.includes('\0')) {
     return undefined;
   }
   const realpathNative = (p: string): string =>
     typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
+  if (!DOTDOT_SEG_RE.test(rawPath)) {
+    try {
+      return realpathNative(rawPath);
+    } catch {
+      // fall through to component-by-component canonicalization for missing leaf paths
+    }
+  }
   const isWinUnc = rawPath.startsWith('\\\\');
   const driveHead = /^([A-Za-z]:[\\/])(.*)$/u.exec(rawPath);
   const isWinPath = isWinUnc || Boolean(driveHead?.[1]) || process.platform === 'win32';
@@ -246,7 +278,7 @@ export function canonicalizePathIfExists(rawPath: string): string {
     // fast path when `rawPath` contains no `..` segments; otherwise walk left-to-right resolving
     // every existing symlink component BEFORE applying `..` (matching OS/kernel path lookup for
     // paths like `/dev/fd/..` -> `/proc/<pid>`, NOT `/dev`)!
-    const hasDotDot = /(?:^|[\\/])\.\.(?:$|[\\/])/u.test(rawPath);
+    const hasDotDot = DOTDOT_SEG_RE.test(rawPath);
     if (!hasDotDot) {
       try {
         return realpathNative(rawPath);

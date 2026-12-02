@@ -12,10 +12,11 @@ pub(super) struct GitignoreMatcher {
 }
 
 
-pub(super) fn compile_root_gitignore(root: &Path, enabled: bool) -> GitignoreMatcher {
-    use std::os::unix::fs::OpenOptionsExt;
+const MAX_GITIGNORE_BYTES: usize = 256 * 1024;
+const MAX_GITIGNORE_RULES: usize = 4096;
 
-    let empty = || GitignoreMatcher {
+fn empty_gitignore_matcher_val() -> GitignoreMatcher {
+    GitignoreMatcher {
         ignore: GlobSetBuilder::new().build().unwrap_or_default(),
         ignore_ranks: Vec::new(),
         dir_only_ignore: GlobSetBuilder::new().build().unwrap_or_default(),
@@ -23,14 +24,26 @@ pub(super) fn compile_root_gitignore(root: &Path, enabled: bool) -> GitignoreMat
         allow: GlobSetBuilder::new().build().unwrap_or_default(),
         allow_ranks: Vec::new(),
         allow_ancestors: BTreeSet::new(),
-    };
+    }
+}
+
+fn empty_gitignore_matcher_arc() -> std::sync::Arc<GitignoreMatcher> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<GitignoreMatcher>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(empty_gitignore_matcher_val())))
+}
+
+pub(super) fn compile_root_gitignore(root: &Path, enabled: bool) -> std::sync::Arc<GitignoreMatcher> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     if !enabled {
-        return empty();
+        return empty_gitignore_matcher_arc();
     }
     type GitignoreCacheKey = (PathBuf, Option<crate::ast_graph::FileStamp>);
-    static GITIGNORE_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, (GitignoreCacheKey, GitignoreMatcher)>>,
-    > = std::sync::OnceLock::new();
+    type GitignoreCacheMap =
+        std::collections::HashMap<PathBuf, (GitignoreCacheKey, std::sync::Arc<GitignoreMatcher>)>;
+    static GITIGNORE_CACHE: std::sync::OnceLock<std::sync::Mutex<GitignoreCacheMap>> =
+        std::sync::OnceLock::new();
     let path = root.join(".gitignore");
     let stamp = crate::ast_graph::file_stamp(&path);
     let key = (path.clone(), stamp);
@@ -42,7 +55,7 @@ pub(super) fn compile_root_gitignore(root: &Path, enabled: bool) -> GitignoreMat
         .get(root)
         && *cached_key == key
     {
-        return matcher.clone();
+        return std::sync::Arc::clone(matcher);
     }
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -51,29 +64,39 @@ pub(super) fn compile_root_gitignore(root: &Path, enabled: bool) -> GitignoreMat
     {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let m = empty();
+            let m = empty_gitignore_matcher_arc();
             let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
             if guard.len() > 256 {
                 guard.clear();
             }
-            guard.insert(root.to_path_buf(), (key, m.clone()));
+            guard.insert(root.to_path_buf(), (key, std::sync::Arc::clone(&m)));
             return m;
         }
         Err(_) => {
             // Do not cache transient open errors (e.g., EACCES/EMFILE) as an empty matcher
-            return empty();
+            return empty_gitignore_matcher_arc();
         }
     };
-    let mut raw_bytes = Vec::new();
-    if file.take(256 * 1024).read_to_end(&mut raw_bytes).is_err() {
-        return empty();
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return empty_gitignore_matcher_arc();
     }
-    let compiled = compile_root_gitignore_from_bytes(&raw_bytes, empty);
+    let mut raw_bytes = Vec::new();
+    if file
+        .take((MAX_GITIGNORE_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
+        .is_err()
+        || raw_bytes.len() > MAX_GITIGNORE_BYTES
+    {
+        // Fail closed on read error or oversized `.gitignore` (>256 KiB) instead of compiling truncated rules.
+        return empty_gitignore_matcher_arc();
+    }
+    let compiled =
+        std::sync::Arc::new(compile_root_gitignore_from_bytes(&raw_bytes, empty_gitignore_matcher_val));
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     if guard.len() > 256 {
         guard.clear();
     }
-    guard.insert(root.to_path_buf(), (key, compiled.clone()));
+    guard.insert(root.to_path_buf(), (key, std::sync::Arc::clone(&compiled)));
     compiled
 }
 
@@ -82,19 +105,27 @@ pub(super) fn compile_root_gitignore_from_bytes(
     empty: fn() -> GitignoreMatcher,
 ) -> GitignoreMatcher {
     let text = String::from_utf8_lossy(raw_bytes);
+    let est_rules = (raw_bytes.len() / 24).min(1024);
     let mut ignore_builder = GlobSetBuilder::new();
-    let mut ignore_ranks = Vec::new();
+    let mut ignore_ranks = Vec::with_capacity(est_rules);
     let mut dir_only_builder = GlobSetBuilder::new();
-    let mut dir_only_ranks = Vec::new();
+    let mut dir_only_ranks = Vec::with_capacity(est_rules / 2);
     let mut allow_builder = GlobSetBuilder::new();
-    let mut allow_ranks = Vec::new();
+    let mut allow_ranks = Vec::with_capacity(est_rules / 4);
     let mut allow_ancestors = BTreeSet::new();
 
+    let mut active_rules = 0usize;
     for (line_idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim_end_matches('\r');
         let trimmed_start = line.trim_start();
         if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
             continue;
+        }
+        active_rules += 1;
+        if active_rules > MAX_GITIGNORE_RULES {
+            // Fail closed on pathological `.gitignore` files with >4096 active rules to avoid
+            // excessive GlobSet DFA compilation cost and truncation mismatches.
+            return empty();
         }
         let (negated, rest) = if let Some(after_bang) = line.strip_prefix('!') {
             (true, after_bang)

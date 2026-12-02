@@ -103,11 +103,13 @@ export function activate(context: vscode.ExtensionContext): void {
     applyStatusBarUsage(status, usage);
   };
 
+  let activeRefreshSource: vscode.CancellationTokenSource | undefined;
+  let extensionDisposed = false;
   const refreshDaemonSnapshot = async (
     explicitRoot?: string | null,
     force = false,
   ): Promise<void> => {
-    if (!vscode.workspace.isTrusted || !client) {
+    if (extensionDisposed || !vscode.workspace.isTrusted || !client) {
       return;
     }
     if (!force && Date.now() - lastDaemonRefreshAt < FOCUS_STATUS_THROTTLE_MS) {
@@ -118,6 +120,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const task = (async (): Promise<void> => {
       const source = new vscode.CancellationTokenSource();
+      activeRefreshSource = source;
       try {
         let targetRoot: string | null =
           explicitRoot !== undefined ? explicitRoot : (usage.lastRoot ?? null);
@@ -133,7 +136,7 @@ export function activate(context: vscode.ExtensionContext): void {
         // When no explicit root was known (e.g. Windows WSL Agents window before first call)
         // and the daemon already has a loaded root, pull its non-blocking cached status too.
         if (targetRoot === null && snap && !snap.workspace && snap.loadedRoots.length > 0) {
-          const firstLoaded = snap.loadedRoots[0];
+          const firstLoaded = snap.mostRecentRoot ?? snap.loadedRoots[0];
           if (firstLoaded) {
             try {
               const loadedRaw = await bridge.queryDaemonStatus(firstLoaded, source.token);
@@ -148,6 +151,9 @@ export function activate(context: vscode.ExtensionContext): void {
       } catch {
         // Never overwrite an active status indicator on a passive background status poll.
       } finally {
+        if (activeRefreshSource === source) {
+          activeRefreshSource = undefined;
+        }
         source.dispose();
       }
     })().finally(() => {
@@ -157,16 +163,23 @@ export function activate(context: vscode.ExtensionContext): void {
     return task;
   };
 
+  let pendingForceDaemonRefresh = false;
   scheduleDaemonRefresh = (force = false): void => {
     if (!vscode.workspace.isTrusted || !client) {
       return;
     }
+    if (!force && daemonRefreshing) {
+      return;
+    }
+    pendingForceDaemonRefresh = pendingForceDaemonRefresh || force;
     if (daemonRefreshTimer) {
       clearTimeout(daemonRefreshTimer);
     }
     daemonRefreshTimer = setTimeout(() => {
+      const shouldForce = pendingForceDaemonRefresh;
+      pendingForceDaemonRefresh = false;
       daemonRefreshTimer = undefined;
-      void refreshDaemonSnapshot(undefined, force);
+      void refreshDaemonSnapshot(undefined, shouldForce);
     }, 500);
     daemonRefreshTimer.unref?.();
   };
@@ -188,13 +201,25 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   periodicStatusTimer = setInterval(() => {
-    if (vscode.workspace.isTrusted && vscode.window.state?.focused !== false && client) {
+    if (
+      !extensionDisposed &&
+      !daemonRefreshing &&
+      vscode.workspace.isTrusted &&
+      vscode.window.state?.focused !== false &&
+      client
+    ) {
       void refreshDaemonSnapshot(undefined, false);
     }
   }, PERIODIC_STATUS_REFRESH_MS);
   periodicStatusTimer.unref?.();
 
   context.subscriptions.push(
+    {
+      dispose: () => {
+        extensionDisposed = true;
+        activeRefreshSource?.cancel();
+      },
+    },
     output,
     status,
     bridge,
@@ -283,10 +308,12 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('testContextNative')) {
+        activeRefreshSource?.cancel();
         client?.reset();
         bridge.invalidateRegistry();
         usage.clearLastRoot();
         usage.clearDaemonStatus();
+        lastDaemonRefreshAt = 0;
         void probe();
       }
     }),
@@ -356,7 +383,7 @@ export function activate(context: vscode.ExtensionContext): void {
   if (vscode.workspace.isTrusted) {
     // Defer startup daemon probe briefly so extension activation stays zero-IPC on startup
     const startupProbeTimer = setTimeout(() => {
-      if (vscode.workspace.isTrusted && client) {
+      if (!extensionDisposed && vscode.workspace.isTrusted && client) {
         void probe();
       }
     }, 1_500);

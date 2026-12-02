@@ -28,7 +28,8 @@ pub fn rust_crate_dir(rel_path: &str) -> String {
 pub(super) struct RustModuleIndex {
     pub(super) crate_to_src_dirs: BTreeMap<String, BTreeSet<String>>,
     pub(super) pyo3_module_to_lib_rs: BTreeMap<String, BTreeSet<String>>,
-    pub(super) reexports: BTreeMap<(String, String), BTreeSet<String>>,
+    pub(super) reexports:
+        std::collections::HashMap<String, std::collections::HashMap<String, BTreeSet<String>>>,
 }
 
 impl RustModuleIndex {
@@ -97,6 +98,8 @@ impl RustModuleIndex {
             }
         }
 
+        // Pre-index all `src/lib.rs` paths once so maturin/PyO3 fallback never rescans all files per config.
+        let mut all_lib_rs: Option<Vec<String>> = None;
         // Also link pyproject.toml `[tool.maturin]` modules to matching crate `src/lib.rs`
         for (path, node) in files {
             if path == "pyproject.toml" || path.ends_with("/pyproject.toml") {
@@ -114,7 +117,7 @@ impl RustModuleIndex {
                     .parent()
                     .map(normalize_rel_str)
                     .unwrap_or_default();
-                let mut candidate_libs = Vec::new();
+                let mut candidate_libs = Vec::with_capacity(4);
                 let direct_lib = if py_dir.is_empty() {
                     "src/lib.rs".to_string()
                 } else {
@@ -124,11 +127,14 @@ impl RustModuleIndex {
                     candidate_libs.push(direct_lib);
                 }
                 if candidate_libs.is_empty() {
-                    for k in files.keys() {
-                        if k == "src/lib.rs" || k.ends_with("/src/lib.rs") {
-                            candidate_libs.push(k.clone());
-                        }
-                    }
+                    let cached_libs = all_lib_rs.get_or_insert_with(|| {
+                        files
+                            .keys()
+                            .filter(|k| *k == "src/lib.rs" || k.ends_with("/src/lib.rs"))
+                            .cloned()
+                            .collect()
+                    });
+                    candidate_libs.extend(cached_libs.iter().cloned());
                 }
                 for sym in &node.parsed.defined_symbols {
                     if let Some(pyo3_name) = sym.strip_prefix("pyo3:") {
@@ -159,55 +165,80 @@ impl RustModuleIndex {
         let mut index = Self {
             crate_to_src_dirs,
             pyo3_module_to_lib_rs,
-            reexports: BTreeMap::new(),
+            reexports: std::collections::HashMap::new(),
         };
 
-        // Resolve `pub use` re-exports in Rust barrel modules (`lib.rs`, `mod.rs`)
+        // Resolve `pub use` re-exports in Rust barrel modules (`lib.rs`, `mod.rs`),
+        // forwarding 2-hop barrel chains (`lib.rs -> sub/mod.rs -> sub/inner.rs`) in pass 2.
+        let is_rust_barrel = |p: &str| {
+            p.ends_with("/mod.rs") || p == "mod.rs" || p.ends_with("/lib.rs") || p == "lib.rs"
+        };
         let barrel_files: Vec<(&String, &FileNode)> = files
             .iter()
-            .filter(|(path, _)| {
-                path.ends_with("/mod.rs")
-                    || *path == "mod.rs"
-                    || path.ends_with("/lib.rs")
-                    || *path == "src/lib.rs"
-            })
+            .filter(|(path, _)| is_rust_barrel(path))
             .collect();
-        for _ in 0..2 {
-            let mut next_reexports = index.reexports.clone();
-            for &(path, node) in &barrel_files {
-                let cdir = rust_crate_dir(path);
-                let src_dir = if cdir.is_empty() {
-                    "src".to_string()
-                } else {
-                    format!("{cdir}/src")
-                };
-                for sym_def in &node.parsed.defined_symbols {
-                    if let Some(rest) = sym_def.strip_prefix("rs_reexport:")
-                        && let Some((exported_sym, target_part)) = rest.split_once("->")
-                        && let Some((lvl_str, mod_and_orig)) = target_part.split_once(':')
-                        && let Some((mod_str, orig_sym)) = mod_and_orig.rsplit_once(':')
-                    {
-                        let level = lvl_str.parse::<usize>().unwrap_or(0);
-                        let spec = ImportSpec {
-                            level,
-                            module: mod_str.to_string(),
-                            symbols: vec![orig_sym.to_string()],
-                        };
-                        let targets = index.resolve_rust_use_spec_raw(
-                            path, node, &src_dir, &spec, files,
-                        );
-                        for t in targets {
-                            if t != *path {
-                                next_reexports
-                                    .entry((path.clone(), exported_sym.to_string()))
+        if !barrel_files.is_empty() {
+            for _ in 0..2 {
+                let mut next_reexports: std::collections::HashMap<
+                    String,
+                    std::collections::HashMap<String, BTreeSet<String>>,
+                > = std::collections::HashMap::with_capacity(barrel_files.len());
+                for &(path, node) in &barrel_files {
+                    let cdir = rust_crate_dir(path);
+                    let src_dir = if cdir.is_empty() {
+                        "src".to_string()
+                    } else {
+                        format!("{cdir}/src")
+                    };
+                    for sym_def in &node.parsed.defined_symbols {
+                        if let Some(rest) = sym_def.strip_prefix("rs_reexport:")
+                            && let Some((exported_sym, target_part)) = rest.split_once("->")
+                            && let Some((lvl_str, mod_and_orig)) = target_part.split_once(':')
+                            && let Some((mod_str, orig_sym)) = mod_and_orig.rsplit_once(':')
+                        {
+                            let level = lvl_str.parse::<usize>().unwrap_or(0);
+                            let spec = ImportSpec {
+                                level,
+                                module: mod_str.to_string(),
+                                symbols: vec![orig_sym.to_string()],
+                            };
+                            let targets = index.resolve_rust_use_spec_raw(
+                                path, node, &src_dir, &spec, files,
+                            );
+                            for t in targets {
+                                if t == *path {
+                                    continue;
+                                }
+                                let entry = next_reexports
+                                    .entry(path.clone())
                                     .or_default()
-                                    .insert(t);
+                                    .entry(exported_sym.to_string())
+                                    .or_default();
+                                if is_rust_barrel(&t)
+                                    && let Some(forwarded) = index
+                                        .reexports
+                                        .get(t.as_str())
+                                        .and_then(|m| m.get(orig_sym))
+                                {
+                                    let mut added_forwarded = false;
+                                    for f in forwarded {
+                                        if f.as_str() != path.as_str() {
+                                            entry.insert(f.clone());
+                                            added_forwarded = true;
+                                        }
+                                    }
+                                    if !added_forwarded {
+                                        entry.insert(t);
+                                    }
+                                } else {
+                                    entry.insert(t);
+                                }
                             }
                         }
                     }
                 }
+                index.reexports = next_reexports;
             }
-            index.reexports = next_reexports;
         }
 
         index
@@ -389,10 +420,15 @@ impl RustModuleIndex {
         }
         let mut resolved = BTreeSet::new();
         for target in &raw {
-            if target.ends_with("/mod.rs") || target == "mod.rs" || target.ends_with("/lib.rs") {
+            if target.ends_with("/mod.rs")
+                || target == "mod.rs"
+                || target.ends_with("/lib.rs")
+                || target == "lib.rs"
+            {
+                let target_reexports = self.reexports.get(target.as_str());
                 let mut accounted = true;
                 for sym in &spec.symbols {
-                    if let Some(reexp) = self.reexports.get(&(target.clone(), sym.clone())) {
+                    if let Some(reexp) = target_reexports.and_then(|m| m.get(sym.as_str())) {
                         resolved.extend(reexp.iter().cloned());
                     } else {
                         accounted = false;
@@ -601,6 +637,8 @@ pub(super) fn resolve_rust_mod_decl(
         base_dirs.push(sub);
         base_dirs.push(parent_str);
     }
+    let mut seen_found: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(base_dirs.len() * 2);
     for base in base_dirs {
         for cand in [
             if base.is_empty() {
@@ -614,7 +652,7 @@ pub(super) fn resolve_rust_mod_decl(
                 format!("{base}/{}/mod.rs", decl.name)
             },
         ] {
-            if files.contains_key(&cand) && !found.contains(&cand) {
+            if files.contains_key(&cand) && seen_found.insert(cand.clone()) {
                 found.push(cand);
             }
         }

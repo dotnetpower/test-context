@@ -22,8 +22,10 @@ import {
   buildRunArguments,
   extractInputPathHints,
   extractRawRootInput,
+  extractSubdirPrefixFromRawRoot,
   extractWslUncDistribution,
   findCommonRootForInputHints,
+  rebaseTargetFromSubdir,
   resolveRegisteredRootAfterRefresh,
   resolveWslDirForRegistration,
   resolveWslRoot,
@@ -60,6 +62,7 @@ interface TestStatusInput extends RootInput {
 
 interface TestRunInput extends RootInput {
   targets?: string[];
+  language_filter?: string;
   k?: string;
   mark?: string;
   rerun_failed?: boolean;
@@ -289,11 +292,27 @@ export class NativeToolBridge implements vscode.Disposable {
     if (trace.success && trace.daemon !== null && trace.daemon !== undefined) {
       return;
     }
-    void this.client.request(request(null, 'test_trace', trace), token).catch((error: unknown) => {
-      this.output.appendLine(
-        `[warning] trace_report_failed id=${trace.trace_id} message=${String(error)}`,
-      );
-    });
+    // Use an independent bounded cancellation token when the caller token is already cancelled
+    // so best-effort telemetry for cancelled tool calls is not immediately aborted.
+    const traceCts = token.isCancellationRequested
+      ? new vscode.CancellationTokenSource()
+      : undefined;
+    const effectiveToken = traceCts ? traceCts.token : token;
+    const timer = traceCts ? setTimeout(() => traceCts.cancel(), 3_000) : undefined;
+    timer?.unref?.();
+    void this.client
+      .request(request(null, 'test_trace', trace), effectiveToken)
+      .catch((error: unknown) => {
+        this.output.appendLine(
+          `[warning] trace_report_failed id=${trace.trace_id} message=${String(error)}`,
+        );
+      })
+      .finally(() => {
+        if (timer) {
+          clearTimeout(timer);
+        }
+        traceCts?.dispose();
+      });
   }
 
   public async queryDaemonStatus(
@@ -327,11 +346,27 @@ export class NativeToolBridge implements vscode.Disposable {
       expectedGen,
       expectedRootGen,
     );
+    const hasSubdirExplicit = Boolean(
+      explicit && extractSubdirPrefixFromRawRoot(explicit, resolved, this.client.wslDistribution),
+    );
+    const effectiveHints = hasSubdirExplicit
+      ? inputHints.map((h) => {
+          const trimmed = h.trim();
+          const isRel =
+            !trimmed.startsWith('/') &&
+            !trimmed.startsWith('\\\\') &&
+            !/^[a-zA-Z]:[\\/]/u.test(trimmed) &&
+            !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(trimmed);
+          return isRel
+            ? rebaseTargetFromSubdir(resolved, explicit, h, this.client.wslDistribution, true)
+            : h;
+        })
+      : inputHints;
     // Validate EVERY absolute target against the final selected root (even when `root` was
     // passed explicitly) so a cross-workspace target is never silently dropped by the daemon.
     assertTargetsInsideRoot(
       resolved,
-      inputHints,
+      effectiveHints,
       this.client.usesWslBridge,
       this.client.wslDistribution,
     );
@@ -684,14 +719,84 @@ class NativeTool<T> implements vscode.LanguageModelTool<T> {
   }
 }
 
+type TargetEcosystem = 'python' | 'rust' | 'frontend' | 'polyglot';
+
+const FRONTEND_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|sass|less)$/iu;
+
+function classifyTargetPath(raw: string): TargetEcosystem | undefined {
+  const clean = raw
+    .split('::')[0]
+    ?.trim()
+    .replace(/\\/gu, '/')
+    .replace(/^\.\//u, '');
+  if (!clean) {
+    return undefined;
+  }
+  const lower = clean.toLowerCase();
+  if (lower.endsWith('.rs') || lower === 'cargo.toml' || lower.endsWith('/cargo.toml')) {
+    return 'rust';
+  }
+  if (FRONTEND_EXT_RE.test(lower) || lower === 'package.json' || lower.endsWith('/package.json')) {
+    return 'frontend';
+  }
+  if (lower.endsWith('.py') || lower === 'pytest.ini' || lower.endsWith('/pytest.ini')) {
+    return 'python';
+  }
+  return undefined;
+}
+
+function detectTargetEcosystem(
+  paths?: readonly string[],
+  languageFilter?: string,
+): TargetEcosystem {
+  if (languageFilter) {
+    const norm = languageFilter.trim().toLowerCase();
+    if (norm === 'rust') {
+      return 'rust';
+    }
+    if (norm === 'python') {
+      return 'python';
+    }
+    if (norm === 'frontend' || norm === 'vitest' || norm === 'jest' || norm === 'node') {
+      return 'frontend';
+    }
+  }
+  if (!paths || paths.length === 0) {
+    return 'polyglot';
+  }
+  let detected: TargetEcosystem | undefined;
+  for (const p of paths) {
+    const eco = classifyTargetPath(p);
+    if (!eco) {
+      return 'polyglot';
+    }
+    if (detected === undefined) {
+      detected = eco;
+    } else if (detected !== eco) {
+      return 'polyglot';
+    }
+  }
+  return detected ?? 'polyglot';
+}
+
 const testRunDefinition: ToolDefinition<TestRunInput> = {
   name: 'test-context-native_testRun',
   operation: 'test_run',
   needsRoot: true,
-  invocationMessage: (input) =>
-    input.targets && input.targets.length > 0
-      ? `Running incremental pytest via Test Context for ${input.targets.join(', ')}`
-      : 'Running incremental pytest via Test Context',
+  invocationMessage: (input) => {
+    const eco = detectTargetEcosystem(input.targets, input.language_filter);
+    const runnerLabel =
+      eco === 'rust'
+        ? 'cargo test'
+        : eco === 'frontend'
+          ? 'frontend tests'
+          : eco === 'python'
+            ? 'pytest'
+            : 'tests';
+    return input.targets && input.targets.length > 0
+      ? `Running incremental ${runnerLabel} via Test Context for ${input.targets.join(', ')}`
+      : `Running incremental ${runnerLabel} via Test Context`;
+  },
   arguments: (input, root, wslDistro) => buildRunArguments(input, root, wslDistro),
 };
 
@@ -699,7 +804,18 @@ const testAffectedDefinition: ToolDefinition<TestAffectedInput> = {
   name: 'test-context-native_testAffected',
   operation: 'test_affected',
   needsRoot: true,
-  invocationMessage: () => 'Finding affected pytest tests via AST reverse dependency graph',
+  invocationMessage: (input) => {
+    const eco = detectTargetEcosystem(input.files);
+    const scopeLabel =
+      eco === 'rust'
+        ? 'Rust tests'
+        : eco === 'frontend'
+          ? 'frontend tests'
+          : eco === 'python'
+            ? 'Python tests'
+            : 'tests';
+    return `Finding affected ${scopeLabel} via AST reverse dependency graph`;
+  },
   arguments: (input, root, wslDistro) => buildAffectedArguments(input, root, wslDistro),
 };
 
@@ -707,7 +823,18 @@ const testGraphDefinition: ToolDefinition<TestGraphInput> = {
   name: 'test-context-native_testGraph',
   operation: 'test_graph',
   needsRoot: true,
-  invocationMessage: (input) => `Inspecting Python AST dependency graph for ${input.file}`,
+  invocationMessage: (input) => {
+    const eco = detectTargetEcosystem([input.file]);
+    const langLabel =
+      eco === 'rust'
+        ? 'Rust '
+        : eco === 'frontend'
+          ? 'Frontend '
+          : eco === 'python'
+            ? 'Python '
+            : '';
+    return `Inspecting ${langLabel}AST dependency graph for ${input.file}`;
+  },
   arguments: (input, root, wslDistro) => buildGraphArguments(input, root, wslDistro),
 };
 
@@ -723,7 +850,7 @@ const testSyncDefinition: ToolDefinition<TestSyncInput> = {
   name: 'test-context-native_testSync',
   operation: 'test_sync',
   needsRoot: true,
-  invocationMessage: () => 'Synchronizing Python AST graph and background test queue',
+  invocationMessage: () => 'Synchronizing AST dependency graph and background test queue',
   arguments: (input) => ({
     wait: input.wait ?? false,
   }),

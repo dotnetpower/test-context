@@ -89,7 +89,11 @@ pub(super) fn resolve_rust_file_mod_prefixes(
     let mut visited: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
     let mut stack: Vec<(String, Vec<String>, bool)> = vec![(norm_root.clone(), Vec::new(), true)];
     while let Some((cur_file, cur_prefix, is_crate_root)) = stack.pop() {
-        if !visited.insert((cur_file.clone(), cur_prefix.clone())) || visited.len() > 256 {
+        if visited.len() >= 256 {
+            dynamic = true;
+            continue;
+        }
+        if !visited.insert((cur_file.clone(), cur_prefix.clone())) {
             continue;
         }
         let Ok(bytes) = std::fs::read(crate_root.join(&cur_file)) else {
@@ -1214,6 +1218,8 @@ pub(super) fn parse_cargo_test_executables_workspace_json(
     let canon_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut manifest_dir_cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     let text = String::from_utf8_lossy(stdout);
     for line in text.lines() {
         let trimmed = line.trim();
@@ -1247,25 +1253,21 @@ pub(super) fn parse_cargo_test_executables_workspace_json(
         let Some(manifest_dir) = Path::new(manifest_str).parent() else {
             continue;
         };
-        let crate_dir = manifest_dir
-            .strip_prefix(workspace_root)
-            .ok()
-            .or_else(|| {
-                manifest_dir
-                    .canonicalize()
-                    .ok()
-                    .and_then(|c| c.strip_prefix(&canon_root).ok().map(Path::to_path_buf))
-                    .as_deref()
-                    .map(|_| Path::new(""))
-            });
-        let resolved_crate_dir = if let Ok(rel) = manifest_dir.strip_prefix(workspace_root) {
-            normalize_rel_str(rel)
-        } else if let Ok(canon_dir) = manifest_dir.canonicalize()
-            && let Ok(rel) = canon_dir.strip_prefix(&canon_root)
-        {
-            normalize_rel_str(rel)
-        } else {
-            let _ = crate_dir;
+        let resolved_opt = manifest_dir_cache
+            .entry(manifest_str.to_string())
+            .or_insert_with(|| {
+                if let Ok(rel) = manifest_dir.strip_prefix(workspace_root) {
+                    Some(normalize_rel_str(rel))
+                } else if let Ok(canon_dir) = manifest_dir.canonicalize()
+                    && let Ok(rel) = canon_dir.strip_prefix(&canon_root)
+                {
+                    Some(normalize_rel_str(rel))
+                } else {
+                    None
+                }
+            })
+            .clone();
+        let Some(resolved_crate_dir) = resolved_opt else {
             continue;
         };
         let Some(target) = val.get("target") else {

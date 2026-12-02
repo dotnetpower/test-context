@@ -35,6 +35,7 @@ pub struct PytestZygote {
     pub(super) python_bin: PathBuf,
     pub(super) pythonpath: std::ffi::OsString,
     pub(super) preload_modules: BTreeSet<String>,
+    pub(super) preload_fallback: bool,
     pub(super) pytest_plugins: String,
     pub(super) environment_hash: String,
     pub(super) root: PathBuf,
@@ -178,6 +179,113 @@ pub(super) fn preloaded_modules_shadowed_by_workspace(
     false
 }
 
+const ZYGOTE_BOOTSTRAP: &str = "import os\n_p=os.environ.pop('TCTX_ZYGOTE_SCRIPT_PATH')\nwith open(_p,'rb') as _f: _c=compile(_f.read(),'<string>','exec')\nexec(_c,{'__name__':'__main__'})\n";
+
+fn is_valid_owned_script(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != ZYGOTE_SCRIPT.len() as u64
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != unsafe { libc::geteuid() } || (meta.permissions().mode() & 0o077) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn prune_stale_zygote_scripts(base_dir: &Path, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return;
+    };
+    let mut stale: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten().take(256) {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name == keep_name || !name.starts_with("worker.") || !name.ends_with(".py") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+        {
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            stale.push((mtime, path));
+        }
+    }
+    if stale.len() <= 4 {
+        return;
+    }
+    stale.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in stale.into_iter().skip(4) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn materialize_zygote_script_path() -> Result<PathBuf> {
+    static SHORT_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let short_hash = SHORT_HASH
+        .get_or_init(|| crate::ast_graph::sha256_hex(ZYGOTE_SCRIPT.as_bytes())[..16].to_string());
+    // Store the read-only content-addressed worker script in a process-stable per-UID directory
+    // independent of transient `TCTX_HOME` overrides (e.g. parallel tests or ephemeral CLI homes)
+    // so an unrelated tempdir cleanup can never delete the script while Python is starting up.
+    #[cfg(unix)]
+    let base_dir = std::env::temp_dir().join(format!("tctx-zygote-{}", unsafe { libc::geteuid() }));
+    #[cfg(not(unix))]
+    let base_dir = std::env::temp_dir().join("tctx-zygote");
+    crate::catalog::private_dir(&base_dir)?;
+    let file_name = format!("worker.{short_hash}.py");
+    let script_path = base_dir.join(&file_name);
+    if is_valid_owned_script(&script_path) {
+        return Ok(script_path);
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = base_dir.join(format!(
+        ".worker.{short_hash}.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    }
+    if let Err(err) = f.write_all(ZYGOTE_SCRIPT.as_bytes()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(f);
+    if let Err(err) = std::fs::rename(&tmp_path, &script_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if !is_valid_owned_script(&script_path) {
+            return Err(err.into());
+        }
+    }
+    prune_stale_zygote_scripts(&base_dir, &file_name);
+    Ok(script_path)
+}
+
 impl PytestZygote {
     pub fn spawn(
         spec: &Spec,
@@ -209,12 +317,14 @@ impl PytestZygote {
         if let Some(aug_path) = crate::catalog::augmented_user_path() {
             cmd.env("PATH", aug_path);
         }
+        let script_path = materialize_zygote_script_path()?;
         cmd.current_dir(&spec.root)
             .env("PYTHONPATH", &pythonpath)
             .env("TCTX_PRELOAD_MODULES", &preload_str)
             .env("TCTX_PYTEST_PLUGINS", &plugin_str)
+            .env("TCTX_ZYGOTE_SCRIPT_PATH", &script_path)
             .arg("-c")
-            .arg(ZYGOTE_SCRIPT)
+            .arg(ZYGOTE_BOOTSTRAP)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -339,6 +449,7 @@ impl PytestZygote {
             python_bin,
             pythonpath,
             preload_modules: preload_modules.iter().cloned().collect(),
+            preload_fallback: false,
             pytest_plugins: plugin_str,
             environment_hash: environment_hash.to_string(),
             root: spec.root.clone(),
@@ -380,9 +491,10 @@ impl PytestZygote {
                     &resolve_python_bin_for_root(&spec.root, &spec.effective_pytest_cmd()),
                     &spec.root,
                 )
-            && preload_modules
-                .iter()
-                .all(|module| self.preload_modules.contains(module))
+            && (self.preload_fallback
+                || preload_modules
+                    .iter()
+                    .all(|module| self.preload_modules.contains(module)))
             && !preloaded_modules_shadowed_by_workspace(
                 &spec.root,
                 pythonpath,
@@ -405,7 +517,6 @@ impl PytestZygote {
         parallel_pgids: Option<&Mutex<BTreeSet<i32>>>,
     ) -> Result<BoundedOutput> {
         let started = Instant::now();
-        self.runs = self.runs.saturating_add(1);
         let req = ZygoteRequest {
             args,
             timeout_secs,
@@ -424,6 +535,7 @@ impl PytestZygote {
         self.stdin
             .flush()
             .map_err(|e| invalid(format!("ZYGOTE_PRE_START: stdin flush failed: {e}")))?;
+        self.runs = self.runs.saturating_add(1);
 
         let mut started_length = [0_u8; 4];
         let start_deadline = Instant::now() + ZYGOTE_STARTUP_TIMEOUT;
@@ -436,8 +548,8 @@ impl PytestZygote {
             "zygote child-start frame",
         )?;
         let length = u32::from_be_bytes(started_length) as usize;
-        if length > MAX_ZYGOTE_FRAME {
-            return Err(invalid("zygote response too large").into());
+        if length == 0 || length > MAX_ZYGOTE_FRAME {
+            return Err(invalid("zygote response frame empty or too large").into());
         }
         let mut reply_bytes = vec![0_u8; length];
         read_exact_with_deadline(
@@ -453,7 +565,9 @@ impl PytestZygote {
         let pid = started_frame["started_pid"]
             .as_i64()
             .and_then(|value| i32::try_from(value).ok())
-            .ok_or_else(|| invalid("zygote did not return a child pid"))?;
+            // Require pid > 1 so `kill(-pid, SIGKILL)` can NEVER pass `-1` (all user processes).
+            .filter(|&value| value > 1)
+            .ok_or_else(|| invalid("zygote did not return a valid child pid (> 1)"))?;
         active_pgid.store(pid, Ordering::Release);
         let _active_guard = ActivePgidGuard(active_pgid);
         let mut already_cancelled = false;
@@ -487,12 +601,21 @@ impl PytestZygote {
             response_deadline,
             "zygote test-result frame",
         ) {
-            let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+            unsafe {
+                if libc::kill(-pid, libc::SIGKILL) != 0 {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
             return Err(error);
         }
         let length = u32::from_be_bytes(final_length) as usize;
-        if length > MAX_ZYGOTE_FRAME {
-            return Err(invalid("zygote response too large").into());
+        if length == 0 || length > MAX_ZYGOTE_FRAME {
+            unsafe {
+                if libc::kill(-pid, libc::SIGKILL) != 0 {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            return Err(invalid("zygote response frame empty or too large").into());
         }
         let mut reply_bytes = vec![0_u8; length];
         if let Err(error) = read_exact_with_deadline(
@@ -501,7 +624,11 @@ impl PytestZygote {
             response_deadline,
             "zygote test-result payload",
         ) {
-            let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+            unsafe {
+                if libc::kill(-pid, libc::SIGKILL) != 0 {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
             return Err(error);
         }
         let reply: ZygoteReply = serde_json::from_slice(&reply_bytes)?;
@@ -515,15 +642,28 @@ impl PytestZygote {
                 .unwrap_or(1)
                 .max(1)
         });
-        let structured = Some(serde_json::to_vec(&serde_json::json!({
-            "reports": reply.reports.unwrap_or_else(|| serde_json::json!([])),
-            "collected_counts": reply.collected_counts.unwrap_or_default(),
-            "dynamic_deps": reply.dynamic_deps.unwrap_or_default(),
-            "shared_dynamic_deps": reply.shared_dynamic_deps.unwrap_or_default(),
-            "module_dynamic_deps": reply.module_dynamic_deps.unwrap_or_default(),
-            "dynamic_deps_incomplete": reply.dynamic_deps_incomplete.unwrap_or(false),
-            "external_module_entries": reply.external_module_entries.unwrap_or_default(),
-        }))?);
+        #[derive(Serialize)]
+        struct ZygoteStructuredRef<'a> {
+            reports: &'a serde_json::Value,
+            collected_counts: &'a std::collections::BTreeMap<String, usize>,
+            dynamic_deps: &'a [String],
+            shared_dynamic_deps: &'a [String],
+            module_dynamic_deps: &'a std::collections::BTreeMap<String, Vec<String>>,
+            dynamic_deps_incomplete: bool,
+            external_module_entries: &'a [serde_json::Value],
+        }
+        let empty_reports = serde_json::Value::Array(Vec::new());
+        let empty_counts = std::collections::BTreeMap::new();
+        let empty_mod_deps = std::collections::BTreeMap::new();
+        let structured = Some(serde_json::to_vec(&ZygoteStructuredRef {
+            reports: reply.reports.as_ref().unwrap_or(&empty_reports),
+            collected_counts: reply.collected_counts.as_ref().unwrap_or(&empty_counts),
+            dynamic_deps: reply.dynamic_deps.as_deref().unwrap_or(&[]),
+            shared_dynamic_deps: reply.shared_dynamic_deps.as_deref().unwrap_or(&[]),
+            module_dynamic_deps: reply.module_dynamic_deps.as_ref().unwrap_or(&empty_mod_deps),
+            dynamic_deps_incomplete: reply.dynamic_deps_incomplete.unwrap_or(false),
+            external_module_entries: reply.external_module_entries.as_deref().unwrap_or(&[]),
+        })?);
         self.plugin_errors = reply.plugin_errors.unwrap_or_default();
         Ok(BoundedOutput {
             status,
@@ -537,8 +677,29 @@ impl PytestZygote {
     }
 
     pub fn shutdown(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        if let Ok(pgid) = i32::try_from(self.child.id())
+            && pgid > 0
+        {
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
     }
 
     pub fn pid(&self) -> u32 {
@@ -613,15 +774,42 @@ impl ZygoteManager {
             )
         });
         if needs_spawn {
-            match PytestZygote::spawn_with_env(
+            let spawn_res = PytestZygote::spawn_with_env(
                 spec,
-                pythonpath,
+                pythonpath.clone(),
                 preload_modules,
                 pytest_plugins,
                 environment_hash,
-            ) {
+            );
+            let spawn_res = match spawn_res {
+                Ok(parent) => Ok(parent),
+                Err(err)
+                    if !preload_modules.is_empty()
+                        && err
+                            .to_string()
+                            .contains("untrackable or concurrently modified zygote startup state") =>
+                {
+                    // A speculatively preloaded 3rd-party module (e.g. torch/grpc/aiohttp)
+                    // performed untrackable startup I/O or spawned threads; retry cleanly without
+                    // speculative preloads so Zygote auditing and test caching stay active.
+                    PytestZygote::spawn_with_env(
+                        spec,
+                        pythonpath,
+                        &[],
+                        pytest_plugins,
+                        environment_hash,
+                    )
+                    .map(|mut parent| {
+                        parent.preload_fallback = true;
+                        parent
+                    })
+                }
+                Err(err) => Err(err),
+            };
+            match spawn_res {
                 Ok(parent) => {
                     self.zygote = Some(parent);
+                    self.last_error = None;
                 }
                 Err(err) => {
                     // Track startup failures in the circuit breaker too so incompatible startup

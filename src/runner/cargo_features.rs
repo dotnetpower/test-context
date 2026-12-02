@@ -1,3 +1,4 @@
+//! Layer: L6 | Domain: auto_healed
 use super::*;
 
 /// Checks whether a Rust test file `test_file` (workspace-relative) belongs to an explicit Cargo
@@ -92,18 +93,47 @@ pub fn collect_rust_target_tree_files(
     root_rel: &str,
     test_bearing_only: bool,
 ) -> Vec<String> {
+    if root_rel.trim().is_empty() || root_rel.contains('\0') || Path::new(root_rel).components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
+        return Vec::new();
+    }
+    use std::io::Read;
+    const MAX_TREE_FILES: usize = 4096;
+    const MAX_TREE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    let canon_crate_root = crate_root.canonicalize().ok();
     let norm_root = root_rel.trim_start_matches("./").replace('\\', "/");
     let mut owned: BTreeSet<String> = BTreeSet::new();
     let mut stack: Vec<(String, bool, usize)> = vec![(norm_root.clone(), true, 0)];
-    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     while let Some((cur_rel, is_crate_root, depth)) = stack.pop() {
-        if depth > 64 || !visited.insert(cur_rel.clone()) {
+        if depth > 64 || visited.len() >= MAX_TREE_FILES || !visited.insert(cur_rel.clone()) {
             continue;
         }
         let full = crate_root.join(&cur_rel);
-        let Ok(bytes) = std::fs::read(&full) else {
+        if let Some(ref croot) = canon_crate_root {
+            let Ok(cfull) = full.canonicalize() else {
+                continue;
+            };
+            if !cfull.starts_with(croot) {
+                continue;
+            }
+        }
+        let Ok(file) = std::fs::File::open(&full) else {
             continue;
         };
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= MAX_TREE_FILE_BYTES)
+        {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if std::io::Read::take(file, MAX_TREE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_TREE_FILE_BYTES
+        {
+            continue;
+        }
         let source = String::from_utf8_lossy(&bytes);
         if !test_bearing_only
             || !crate::ast_graph::parse_rust_source_for_path(&cur_rel, &source)
@@ -116,7 +146,14 @@ pub fn collect_rust_target_tree_files(
         let cur_path = Path::new(&cur_rel);
         let cur_dir = cur_path
             .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .map(|p| {
+                let s = p.to_string_lossy();
+                if s.contains('\\') {
+                    s.replace('\\', "/")
+                } else {
+                    s.into_owned()
+                }
+            })
             .unwrap_or_default();
         let cur_stem = cur_path
             .file_stem()
@@ -141,13 +178,19 @@ pub fn collect_rust_target_tree_files(
             for (anc_name, anc_paths, anc_cond) in &m.inline_ancestors {
                 let mut next_dirs = Vec::new();
                 for bd in &base_dirs {
+                    if next_dirs.len() >= 64 {
+                        break;
+                    }
                     if anc_paths.is_empty() {
                         next_dirs.push(join_dir(bd, anc_name));
                     } else {
                         for ap in anc_paths {
+                            if next_dirs.len() >= 64 {
+                                break;
+                            }
                             next_dirs.push(join_dir(bd, ap));
                         }
-                        if *anc_cond {
+                        if *anc_cond && next_dirs.len() < 64 {
                             next_dirs.push(join_dir(bd, anc_name));
                         }
                     }
@@ -1525,16 +1568,58 @@ pub fn cargo_file_url_to_path(src_url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
-/// Checks whether a Cargo target's `required-features` are all satisfied under `extra_args`.
-/// Queries Cargo's resolved feature graph (`cargo metadata --format-version 1`) for an active
-/// dependency's resolved features when a target declares `required-features = ["dep/feat"]` that
-/// may be satisfied via `dep`'s OWN `default` features!
-pub(super) fn cargo_metadata_dep_feature_enabled(
+type CargoMetadataDepFeatures = std::collections::HashMap<String, Vec<String>>;
+type CargoMetadataCacheKey = (PathBuf, Vec<String>);
+type CargoMetadataCacheEntry = (
+    Instant,
+    Vec<(PathBuf, Option<crate::ast_graph::FileStamp>)>,
+    std::sync::Arc<CargoMetadataDepFeatures>,
+);
+type CargoMetadataCacheMap = std::collections::HashMap<CargoMetadataCacheKey, CargoMetadataCacheEntry>;
+
+fn resolve_cargo_metadata_dep_features(
     crate_root: &Path,
-    dep_name: &str,
-    dep_feat: &str,
     extra_args: &[String],
-) -> Option<bool> {
+) -> Option<std::sync::Arc<CargoMetadataDepFeatures>> {
+    static META_CACHE: OnceLock<Mutex<CargoMetadataCacheMap>> = OnceLock::new();
+    let mut relevant_args: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < extra_args.len() && extra_args[i] != "--" {
+        let a = extra_args[i].as_str();
+        if matches!(
+            a,
+            "--all-features" | "--no-default-features" | "--offline" | "--locked" | "--frozen"
+        ) {
+            relevant_args.push(a.to_string());
+        } else if matches!(a, "-F" | "--features") {
+            relevant_args.push(a.to_string());
+            if let Some(v) = extra_args.get(i + 1) {
+                relevant_args.push(v.clone());
+                i += 1;
+            }
+        } else if a.starts_with("--features=")
+            || a.starts_with("-F=")
+            || (a.starts_with("-F") && a.len() > 2)
+        {
+            relevant_args.push(a.to_string());
+        }
+        i += 1;
+    }
+    let key: CargoMetadataCacheKey = (crate_root.to_path_buf(), relevant_args.clone());
+    let cache = META_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some((ts, tracked_stamps, cached)) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .cloned()
+        && ts.elapsed() < Duration::from_secs(30)
+        && tracked_stamps
+            .iter()
+            .all(|(p, expected)| file_stamp(p) == *expected)
+    {
+        return Some(cached);
+    }
+
     let cargo_cmd = crate::catalog::detect_cargo_cmd(crate_root);
     let (prog, base_args) = cargo_cmd.split_first()?;
     let mut cmd = Command::new(prog);
@@ -1547,39 +1632,15 @@ pub(super) fn cargo_metadata_dep_feature_enabled(
         "--manifest-path",
         &crate_root.join("Cargo.toml").to_string_lossy(),
     ]);
-    let mut i = 0usize;
-    while i < extra_args.len() && extra_args[i] != "--" {
-        let a = extra_args[i].as_str();
-        if matches!(a, "--all-features" | "--no-default-features" | "--offline" | "--locked" | "--frozen") {
-            cmd.arg(a);
-        } else if matches!(a, "-F" | "--features") {
-            cmd.arg(a);
-            if let Some(v) = extra_args.get(i + 1) {
-                cmd.arg(v);
-                i += 1;
-            }
-        } else if a.starts_with("--features=")
-            || a.starts_with("-F=")
-            || (a.starts_with("-F") && a.len() > 2)
-        {
-            cmd.arg(a);
-        }
-        i += 1;
-    }
+    cmd.args(&relevant_args);
     let out = run_command_with_timeout(&mut cmd, Duration::from_secs(15), 8 * 1024 * 1024).ok()?;
     if !out.status.success() {
         return None;
     }
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let target_manifest_canon = crate_root
-        .join("Cargo.toml")
-        .canonicalize()
-        .ok();
+    let target_manifest_canon = crate_root.join("Cargo.toml").canonicalize().ok();
     let pkg_name = cargo_manifest_package_name(crate_root);
     let packages = val.get("packages")?.as_array()?;
-    // Match the package by canonical `manifest_path` FIRST (so a crate depending on an older
-    // version of itself under an alias never resolves the wrong package ID!), falling back to
-    // package name only when manifest canonicalization is unavailable.
     let root_id = target_manifest_canon
         .as_ref()
         .and_then(|canon_mp| {
@@ -1604,31 +1665,86 @@ pub(super) fn cargo_metadata_dep_feature_enabled(
             })
         })?;
     let nodes = val.get("resolve")?.get("nodes")?.as_array()?;
-    let root_node = nodes
+    let node_by_id: std::collections::HashMap<&str, &serde_json::Value> = nodes
         .iter()
-        .find(|n| n.get("id").and_then(serde_json::Value::as_str) == Some(root_id.as_str()))?;
+        .filter_map(|n| n.get("id").and_then(serde_json::Value::as_str).map(|id| (id, n)))
+        .collect();
+    let root_node = node_by_id.get(root_id.as_str())?;
     let deps_arr = root_node.get("deps")?.as_array()?;
-    // Distinguish "optional dependency genuinely absent from resolved graph" (`Some(false)`) from
-    // metadata execution/parsing failure (`None`) so disabled optional deps are NEVER forced on!
-    let Some(dep_pkg_id) = deps_arr.iter().find_map(|d| {
-        let d_name = d.get("name")?.as_str()?;
-        if d_name == dep_name || d_name.replace('-', "_") == dep_name.replace('-', "_") {
-            d.get("pkg")?.as_str().map(str::to_string)
-        } else {
-            None
+    let mut dep_features: CargoMetadataDepFeatures =
+        std::collections::HashMap::with_capacity(deps_arr.len());
+    for d in deps_arr {
+        let Some(d_name) = d.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(pkg_id) = d.get("pkg").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let feats: Vec<String> = node_by_id
+            .get(pkg_id)
+            .and_then(|dn| dn.get("features"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        dep_features
+            .entry(d_name.replace('-', "_"))
+            .or_default()
+            .extend(feats);
+    }
+    // Track crate, workspace root, and all local path-dep manifest stamps so any manifest/lock
+    // edit invalidates this cache entry immediately.
+    let mut tracked_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    tracked_paths.insert(crate_root.join("Cargo.toml"));
+    tracked_paths.insert(crate_root.join("Cargo.lock"));
+    if let Some(ws_root) = val.get("workspace_root").and_then(serde_json::Value::as_str) {
+        let ws = PathBuf::from(ws_root);
+        tracked_paths.insert(ws.join("Cargo.toml"));
+        tracked_paths.insert(ws.join("Cargo.lock"));
+    }
+    for p in packages {
+        if p.get("source").is_none_or(serde_json::Value::is_null)
+            && let Some(mp) = p.get("manifest_path").and_then(serde_json::Value::as_str)
+        {
+            tracked_paths.insert(PathBuf::from(mp));
         }
-    }) else {
+    }
+    let tracked_stamps: Vec<(PathBuf, Option<crate::ast_graph::FileStamp>)> = tracked_paths
+        .into_iter()
+        .map(|p| {
+            let st = file_stamp(&p);
+            (p, st)
+        })
+        .collect();
+    let arc = std::sync::Arc::new(dep_features);
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    guard.insert(key, (Instant::now(), tracked_stamps, std::sync::Arc::clone(&arc)));
+    Some(arc)
+}
+
+/// Checks whether a Cargo target's `required-features` are all satisfied under `extra_args`.
+/// Queries Cargo's resolved feature graph (`cargo metadata --format-version 1`) for an active
+/// dependency's resolved features when a target declares `required-features = ["dep/feat"]` that
+/// may be satisfied via `dep`'s OWN `default` features!
+pub(super) fn cargo_metadata_dep_feature_enabled(
+    crate_root: &Path,
+    dep_name: &str,
+    dep_feat: &str,
+    extra_args: &[String],
+) -> Option<bool> {
+    let dep_features = resolve_cargo_metadata_dep_features(crate_root, extra_args)?;
+    let norm_dep = dep_name.replace('-', "_");
+    let Some(feats) = dep_features.get(&norm_dep) else {
         return Some(false);
     };
-    let dep_node = nodes
-        .iter()
-        .find(|n| n.get("id").and_then(serde_json::Value::as_str) == Some(dep_pkg_id.as_str()))?;
-    let dep_feats = dep_node.get("features")?.as_array()?;
-    Some(
-        dep_feats
-            .iter()
-            .any(|f| f.as_str() == Some(dep_feat)),
-    )
+    Some(feats.iter().any(|f| f == dep_feat))
 }
 
 pub fn cargo_required_features_satisfied(
@@ -1686,6 +1802,17 @@ pub fn cargo_test_target_features_satisfied(
 /// config path to a different file inside the member directory!
 pub fn normalize_cargo_config_args(origin_dir: &Path, extra_args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(extra_args.len());
+    let mut canon_cache: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut resolve_rel = |val: &str| -> String {
+        if let Some(cached) = canon_cache.get(val) {
+            return cached.clone();
+        }
+        let abs = origin_dir.join(val);
+        let resolved = abs.canonicalize().unwrap_or(abs).to_string_lossy().into_owned();
+        canon_cache.insert(val.to_string(), resolved.clone());
+        resolved
+    };
     let mut i = 0usize;
     let mut after_sep = false;
     while i < extra_args.len() {
@@ -1714,9 +1841,7 @@ pub fn normalize_cargo_config_args(origin_dir: &Path, extra_args: &[String]) -> 
                 _ => false,
             };
             if should_abs {
-                let abs = origin_dir.join(val);
-                let resolved = abs.canonicalize().unwrap_or(abs);
-                out.push(resolved.to_string_lossy().into_owned());
+                out.push(resolve_rel(val));
                 i += 2;
                 continue;
             }
@@ -1729,9 +1854,7 @@ pub fn normalize_cargo_config_args(origin_dir: &Path, extra_args: &[String]) -> 
                 && !val.contains('=')
                 && !Path::new(val).is_absolute()
             {
-                let abs = origin_dir.join(val);
-                let resolved = abs.canonicalize().unwrap_or(abs);
-                out.push(format!("--config={}", resolved.to_string_lossy()));
+                out.push(format!("--config={}", resolve_rel(val)));
                 i += 1;
                 continue;
             }
@@ -1739,9 +1862,7 @@ pub fn normalize_cargo_config_args(origin_dir: &Path, extra_args: &[String]) -> 
                 && !val.is_empty()
                 && !Path::new(val).is_absolute()
             {
-                let abs = origin_dir.join(val);
-                let resolved = abs.canonicalize().unwrap_or(abs);
-                out.push(format!("--target-dir={}", resolved.to_string_lossy()));
+                out.push(format!("--target-dir={}", resolve_rel(val)));
                 i += 1;
                 continue;
             }
@@ -1749,9 +1870,7 @@ pub fn normalize_cargo_config_args(origin_dir: &Path, extra_args: &[String]) -> 
                 && !Path::new(val).is_absolute()
                 && (val.ends_with(".json") || val.contains('/') || val.contains('\\'))
             {
-                let abs = origin_dir.join(val);
-                let resolved = abs.canonicalize().unwrap_or(abs);
-                out.push(format!("--target={}", resolved.to_string_lossy()));
+                out.push(format!("--target={}", resolve_rel(val)));
                 i += 1;
                 continue;
             }
@@ -1763,3 +1882,15 @@ pub fn normalize_cargo_config_args(origin_dir: &Path, extra_args: &[String]) -> 
 }
 
 
+
+#[cfg(test)]
+mod bori_nl_oracle_mod_467b8f22 {
+    #[allow(unused_imports)]
+    use super::*;
+
+    #[test]
+    fn bori_nl_oracle_case_467b8f22() {
+        assert_eq!({ let base = std::env::temp_dir().join(format!("tctx_r8_bori_{}", std::process::id())); let crate_dir = base.join("crate_a"); let outside = base.join("outside.rs"); let _ = std::fs::create_dir_all(&crate_dir); let _ = std::fs::write(&outside, "pub fn x() {}\n"); let got = crate::runner::collect_rust_target_tree_files(&crate_dir, outside.to_str().unwrap(), false).len(); let _ = std::fs::remove_dir_all(&base); got.to_string() }, "0");
+        assert_eq!({ let base = std::env::temp_dir().join(format!("tctx_r8_bori_ok_{}", std::process::id())); let _ = std::fs::create_dir_all(base.join("src")); let _ = std::fs::write(base.join("src/lib.rs"), "pub fn ok() {}\n"); let got = crate::runner::collect_rust_target_tree_files(&base, "src/lib.rs", false).len(); let _ = std::fs::remove_dir_all(&base); got.to_string() }, "1");
+    }
+}

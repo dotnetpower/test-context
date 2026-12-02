@@ -178,3 +178,22 @@ fn oversized_reports_fail_explicitly_and_allow_parent_recovery() {
     manager.ensure(&spec, root.path().into(), &[], &[]).unwrap();
     assert_eq!(manager.status()["ready"], true);
 }
+
+#[test]
+fn stale_zygote_scripts_are_pruned_keeping_current_and_four_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..8 {
+        std::fs::write(dir.path().join(format!("worker.000000000000000{i}.py")), "# old\n").unwrap();
+    }
+    std::fs::write(dir.path().join("worker.current000000000.py"), "# keep\n").unwrap();
+    std::fs::write(dir.path().join("unrelated.txt"), "keep").unwrap();
+    process::prune_stale_zygote_scripts(dir.path(), "worker.current000000000.py");
+    assert!(dir.path().join("worker.current000000000.py").is_file());
+    assert!(dir.path().join("unrelated.txt").is_file());
+    let remaining_workers = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("worker."))
+        .count();
+    assert_eq!(remaining_workers, 5);
+}

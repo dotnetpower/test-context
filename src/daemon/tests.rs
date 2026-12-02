@@ -120,3 +120,120 @@ fn daemon_hub_recovers_from_poisoned_load_gate_and_roots_mutex() {
         "unexpected poisoned error: {err}"
     );
 }
+
+#[test]
+fn daemon_metrics_hydrates_from_metrics_jsonl_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("metrics.jsonl.1"),
+        concat!(
+            "{\"op\":\"test_run\",\"status\":\"passed\",\"cached_files\":3,\"executed_files\":1,\"saved_ms\":4200}\n",
+            "not-valid-json\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("metrics.jsonl"),
+        concat!(
+            "{\"op\":\"test_run\",\"status\":\"passed\",\"cached_files\":2,\"executed_files\":4,\"saved_ms\":1800}\n",
+            "{\"op\":\"test_affected\",\"ok\":true}\n",
+            "{\"op\":\"test_run\",\"ok\":false,\"error\":\"boom\"}\n",
+        ),
+    )
+    .unwrap();
+
+    let metrics = DaemonMetrics::hydrate_from_dir(dir.path());
+    assert_eq!(metrics.total_requests, 4);
+    assert_eq!(metrics.error_requests, 1);
+    assert_eq!(metrics.test_runs, 2);
+    assert_eq!(metrics.total_cached_files, 5);
+    assert_eq!(metrics.total_executed_files, 5);
+    assert_eq!(metrics.total_saved_ms, 6_000);
+}
+
+#[test]
+fn canonicalize_requested_root_reports_clear_missing_path_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist-root");
+    let err = hub::canonicalize_requested_root(&missing)
+        .expect_err("missing root should return clear error");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("workspace root does not exist") && msg.contains("does-not-exist-root"),
+        "unexpected missing-root error: {msg}"
+    );
+}
+
+#[test]
+fn daemon_rebases_targets_from_subdir_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().canonicalize().unwrap();
+    let sub = ws.join("desktop");
+    std::fs::create_dir_all(sub.join("src")).unwrap();
+    std::fs::write(sub.join("src/App.session.test.tsx"), "").unwrap();
+
+    let rebased = crate::runner::rebase_targets_from_subdir(
+        &ws,
+        &sub,
+        &[
+            "src/App.session.test.tsx".to_string(),
+            "desktop/src/App.session.test.tsx".to_string(),
+            ".".to_string(),
+        ],
+    );
+    assert_eq!(
+        rebased,
+        vec![
+            "desktop/src/App.session.test.tsx".to_string(),
+            "desktop/src/App.session.test.tsx".to_string(),
+            "desktop".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn memory_policy_rejects_excessive_limits_and_metrics_preserves_valid_prefix() {
+    let bad = crate::policy::MemoryPolicy {
+        max_files: usize::MAX,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("metrics.jsonl"),
+        format!(
+            "{{\"op\":\"test\\u005frun\",\"ok\":true,\"saved_ms\":42,\"cached_files\":2,\"executed_files\":1}}\n{{\"op\":\"test_run\",\"ok\":true,\"pad\":\"{}\"}}\n{{corrupt_tail",
+            "x".repeat(70_000)
+        ),
+    )
+    .unwrap();
+    let hydrated = metrics::DaemonMetrics::hydrate_from_dir(dir.path());
+    assert_eq!(hydrated.total_requests, 1);
+    assert_eq!(hydrated.test_runs, 1);
+    assert_eq!(hydrated.total_saved_ms, 42);
+
+    // Round 4: catalog::is_executable_file requires executable permission bits on Unix.
+    let non_exec = dir.path().join("fake_cargo");
+    std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!crate::catalog::is_executable_file(&non_exec));
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(crate::catalog::is_executable_file(&non_exec));
+    }
+
+    // Round 5: Bori's secondary MemoryPolicy bounds reject excessive batch & path-byte ceilings.
+    let bad_batch = crate::policy::MemoryPolicy {
+        background_batch_size: 512,
+        ..Default::default()
+    };
+    assert!(bad_batch.validate().is_err());
+    let bad_paths = crate::policy::MemoryPolicy {
+        max_total_path_bytes: usize::MAX,
+        ..Default::default()
+    };
+    assert!(bad_paths.validate().is_err());
+}

@@ -15,7 +15,7 @@ pub(super) fn skip_rust_ws_and_comments(bytes: &[u8], mut idx: usize) -> usize {
             let mut cdepth = 1usize;
             while idx + 1 < len && cdepth > 0 {
                 if bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
-                    cdepth += 1;
+                    cdepth = cdepth.saturating_add(1).min(512);
                     idx += 2;
                 } else if bytes[idx] == b'*' && bytes[idx + 1] == b'/' {
                     cdepth -= 1;
@@ -46,6 +46,10 @@ pub(super) fn skip_rust_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
     let mut p = r_pos + 1;
     while p < len && bytes[p] == b'#' {
         p += 1;
+        // Rust specification limits raw string delimiters to at most 255 `#` characters.
+        if p - (r_pos + 1) > 255 {
+            return None;
+        }
     }
     if p >= len || bytes[p] != b'"' {
         return None;
@@ -65,6 +69,9 @@ pub(super) fn skip_rust_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
 }
 
 pub(super) fn text_has_rust_path_attr(text: &str) -> bool {
+    if !text.contains('#') || !text.contains("path") {
+        return false;
+    }
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -864,7 +871,10 @@ pub(super) fn resolve_rust_mod_prefixes_from_root(
         false,
         vec![norm_root],
     )];
-    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut visited: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::with_capacity(32);
+    let mut source_cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::with_capacity(32);
     while let Some((cur_rel, cur_pfx, is_crate_root, depth, inherited_amb, chain)) = stack.pop() {
         if depth > 64 {
             // Pathologically deep module chain (>64 levels): fail closed rather than guessing.
@@ -874,11 +884,18 @@ pub(super) fn resolve_rust_mod_prefixes_from_root(
         if !visited.insert((cur_rel.clone(), cur_pfx.clone())) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(crate_root.join(&cur_rel)) else {
+        let Some(source) = source_cache
+            .entry(cur_rel.clone())
+            .or_insert_with(|| {
+                std::fs::read(crate_root.join(&cur_rel))
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .as_deref()
+        else {
             continue;
         };
-        let source = String::from_utf8_lossy(&bytes);
-        let (ext_mods, inline_prefixes) = extract_rust_external_mods_with_ancestry(&source);
+        let (ext_mods, inline_prefixes) = extract_rust_external_mods_with_ancestry(source);
         let cur_path = Path::new(&cur_rel);
         let cur_dir = cur_path
             .parent()

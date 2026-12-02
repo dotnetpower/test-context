@@ -219,10 +219,16 @@ impl RootCache {
 
     /// Exports portable cache records for CI/CD cache sharing (`tctx cache-export`).
     pub fn export_bundle(&self) -> serde_json::Value {
-        let records: Vec<&CachedTestRecord> = self.history_by_key.values().collect();
+        const MAX_EXPORT_RECORDS: usize = 50_000;
+        let records: Vec<&CachedTestRecord> = self
+            .history_by_key
+            .values()
+            .take(MAX_EXPORT_RECORDS)
+            .collect();
         serde_json::json!({
             "schema": self.schema,
             "records_count": records.len(),
+            "truncated": self.history_by_key.len() > MAX_EXPORT_RECORDS,
             "quarantined_keys": self.quarantined_keys,
             "records": records,
         })
@@ -230,12 +236,47 @@ impl RootCache {
 
     /// Imports portable cache records from a bundle (`tctx cache-import`) and returns the number of imported records.
     pub fn import_bundle(&mut self, bundle: &serde_json::Value, policy: &MemoryPolicy) -> usize {
+        const MAX_IMPORT_RECORDS: usize = 100_000;
+        const MAX_IMPORT_PATH_LEN: usize = 2048;
+        const MAX_IMPORT_HASH_LEN: usize = 256;
+        let is_valid_rel_test_path = |p: &str| -> bool {
+            if p.is_empty()
+                || p.len() > MAX_IMPORT_PATH_LEN
+                || p.contains('\0')
+                || p.contains('\\')
+                || p.starts_with('/')
+            {
+                return false;
+            }
+            let b = p.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return false;
+            }
+            !Path::new(p).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                        | std::path::Component::CurDir
+                )
+            })
+        };
+        let is_valid_dep_hash = |h: &str| -> bool {
+            !h.is_empty() && h.len() <= MAX_IMPORT_HASH_LEN && !h.contains('\0')
+        };
         let Some(arr) = bundle.get("records").and_then(serde_json::Value::as_array) else {
             return 0;
         };
+        if arr.len() > MAX_IMPORT_RECORDS {
+            return 0;
+        }
         let mut count = 0usize;
         for item in arr {
-            if let Ok(rec) = serde_json::from_value::<CachedTestRecord>(item.clone()) {
+            if let Ok(rec) = CachedTestRecord::deserialize(item) {
+                if !is_valid_rel_test_path(&rec.test_file) || !is_valid_dep_hash(&rec.dep_hash) {
+                    continue;
+                }
                 self.insert(rec, policy);
                 count += 1;
             }
@@ -244,13 +285,36 @@ impl RootCache {
             .get("quarantined_keys")
             .and_then(serde_json::Value::as_array)
         {
-            for q in q_arr.iter().filter_map(serde_json::Value::as_str) {
-                if self.quarantined_keys.insert(q.to_string()) {
+            for q in q_arr
+                .iter()
+                .take(MAX_IMPORT_RECORDS)
+                .filter_map(serde_json::Value::as_str)
+            {
+                let Some((tf, dh)) = q.rsplit_once('@') else {
+                    continue;
+                };
+                if !is_valid_rel_test_path(tf)
+                    || !is_valid_dep_hash(dh)
+                    || !self.history_by_key.contains_key(q)
+                {
+                    continue;
+                }
+                if self.quarantined_keys.insert(q.to_string()) && !self.is_fail_closed() {
                     self.pending_events.push(CacheWalEvent::Quarantine {
                         key: q.to_string(),
                     });
                 }
             }
+        }
+        self.cached_memory_bytes = None;
+        let current_bytes = self.estimated_bytes();
+        if self.history_by_key.len() > policy.max_cached_results
+            || current_bytes > policy.max_cache_bytes
+        {
+            let evicted = self.evict_to_bounds(current_bytes, policy, !self.is_fail_closed());
+            self.cached_memory_bytes = Some(evicted);
+        } else {
+            self.cached_memory_bytes = Some(current_bytes);
         }
         count
     }
@@ -262,8 +326,15 @@ impl RootCache {
         }
         truncate_utf8(&mut record.output_snippet, 8 * 1024);
         record.failed_nodeids.truncate(10_000);
-        record.dynamic_dependencies.sort();
-        record.dynamic_dependencies.dedup();
+        // Skip sorting/deduping when already strictly sorted (common on WAL replay / canonical inserts).
+        let already_strictly_sorted = record
+            .dynamic_dependencies
+            .windows(2)
+            .all(|w| w[0] < w[1]);
+        if !already_strictly_sorted {
+            record.dynamic_dependencies.sort_unstable();
+            record.dynamic_dependencies.dedup();
+        }
         if record.dynamic_dependencies.len() > 4_096 {
             // Never silently truncate dynamic_dependencies while storing a dep_hash computed from
             // all of them (which would become unmatchable after restart); mark incomplete and skip caching.
@@ -332,11 +403,12 @@ impl RootCache {
         {
             return current_bytes;
         }
-        let mut by_age: Vec<(u64, String)> = self
-            .history_by_key
-            .iter()
-            .map(|(k, r)| (r.updated_unix_ms, k.clone()))
-            .collect();
+        let mut by_age: Vec<(u64, String)> = Vec::with_capacity(self.history_by_key.len());
+        by_age.extend(
+            self.history_by_key
+                .iter()
+                .map(|(k, r)| (r.updated_unix_ms, k.clone())),
+        );
         let excess_count = self
             .history_by_key
             .len()
@@ -388,7 +460,7 @@ impl RootCache {
         let prefix = format!("{test_file}@");
         let keys: Vec<String> = self
             .history_by_key
-            .range(prefix.clone()..)
+            .range::<str, _>((std::ops::Bound::Included(prefix.as_str()), std::ops::Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(&prefix))
             .map(|(k, _)| k.clone())
             .collect();
@@ -399,7 +471,7 @@ impl RootCache {
         }
         let q_keys: Vec<String> = self
             .quarantined_keys
-            .range(prefix.clone()..)
+            .range::<str, _>((std::ops::Bound::Included(prefix.as_str()), std::ops::Bound::Unbounded))
             .take_while(|k| k.starts_with(&prefix))
             .cloned()
             .collect();
@@ -423,13 +495,34 @@ impl RootCache {
     }
 
     pub fn record_invocation(&mut self, test_files: &[String]) {
+        const MAX_PATH_LEN: usize = 2048;
+        const MAX_TOTAL_BYTES: usize = 128 * 1024;
         if test_files.is_empty() || test_files.len() > 256 {
             return;
         }
-        let mut files = test_files.to_vec();
-        files.sort();
+        let mut total_bytes = 0usize;
+        let mut files: Vec<String> = Vec::with_capacity(test_files.len());
+        for path in test_files {
+            if path.len() > MAX_PATH_LEN {
+                return;
+            }
+            total_bytes = total_bytes.saturating_add(path.len());
+            if total_bytes > MAX_TOTAL_BYTES {
+                return;
+            }
+            files.push(path.clone());
+        }
+        files.sort_unstable();
         files.dedup();
-        let key = sha256_hex(files.join("\0").as_bytes());
+        // Stream length-prefixed paths directly into SHA-256 to avoid intermediate allocation
+        // and eliminate delimiter-collision ambiguity.
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for f in &files {
+            hasher.update((f.len() as u64).to_le_bytes());
+            hasher.update(f.as_bytes());
+        }
+        let key = format!("{:x}", hasher.finalize());
         let is_new = !self.invocation_patterns.contains_key(&key);
         let added_bytes = if is_new {
             key.len() + files.iter().map(String::len).sum::<usize>() + 32
@@ -504,22 +597,23 @@ impl RootCache {
         if affected.is_empty() || self.invocation_patterns.is_empty() {
             return Vec::new();
         }
-        let affected: BTreeSet<&str> = affected.iter().map(String::as_str).collect();
-        let mut scores: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let affected: std::collections::HashSet<&str> = affected.iter().map(String::as_str).collect();
+        let mut scores: std::collections::HashMap<&str, (u64, u64)> =
+            std::collections::HashMap::with_capacity(affected.len().min(64));
         for pattern in self.invocation_patterns.values() {
             for test_file in &pattern.test_files {
                 if affected.contains(test_file.as_str()) {
-                    let entry = scores.entry(test_file.clone()).or_insert((0, 0));
+                    let entry = scores.entry(test_file.as_str()).or_insert((0, 0));
                     entry.0 = entry.0.saturating_add(pattern.frequency);
                     entry.1 = entry.1.max(pattern.last_used_unix_ms);
                 }
             }
         }
-        let mut ranked: Vec<_> = scores.into_iter().collect();
-        ranked.sort_by_key(|(_, (frequency, last_used))| {
-            (std::cmp::Reverse(*frequency), std::cmp::Reverse(*last_used))
+        let mut ranked: Vec<(&str, (u64, u64))> = scores.into_iter().collect();
+        ranked.sort_by(|(k1, (f1, l1)), (k2, (f2, l2))| {
+            f2.cmp(f1).then_with(|| l2.cmp(l1)).then_with(|| k1.cmp(k2))
         });
-        ranked.into_iter().map(|(test_file, _)| test_file).collect()
+        ranked.into_iter().map(|(test_file, _)| test_file.to_string()).collect()
     }
 
     pub fn was_invoked(&self, test_file: &str) -> bool {
@@ -529,17 +623,17 @@ impl RootCache {
     }
 
     pub(super) fn storage_path(root: &Path) -> Result<PathBuf> {
-        let root_hash = sha256_hex(root.to_string_lossy().as_bytes());
+        let root_hash = sha256_hex(root.as_os_str().as_encoded_bytes());
         Ok(catalog::cache_dir()?.join(format!("{root_hash}.json")))
     }
 
     pub(super) fn lock_path(root: &Path) -> Result<PathBuf> {
-        let root_hash = sha256_hex(root.to_string_lossy().as_bytes());
+        let root_hash = sha256_hex(root.as_os_str().as_encoded_bytes());
         Ok(catalog::cache_dir()?.join(format!("{root_hash}.lock")))
     }
 
     pub(super) fn wal_path(root: &Path) -> Result<PathBuf> {
-        let root_hash = sha256_hex(root.to_string_lossy().as_bytes());
+        let root_hash = sha256_hex(root.as_os_str().as_encoded_bytes());
         Ok(
             catalog::cache_dir()?
                 .join(format!("{root_hash}.v{}.wal.jsonl", current_cache_schema())),
@@ -1143,12 +1237,22 @@ impl RootCache {
         let max_snapshot_bytes = Self::snapshot_read_cap_bytes(max_bytes);
         let path = Self::storage_path(&self.root)?;
         let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        struct TempGuard(Option<PathBuf>);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut tmp_guard = TempGuard(Some(tmp_path.clone()));
         let write_res: Result<()> = (|| {
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp_path)?;
             let mut writer = BufWriter::with_capacity(64 * 1024, file);
             serde_json::to_writer(&mut writer, self)?;
@@ -1163,19 +1267,24 @@ impl RootCache {
             }
             file.sync_all()?;
             std::fs::rename(&tmp_path, &path)?;
+            tmp_guard.0 = None;
             Ok(())
         })();
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        std::fs::File::open(catalog::cache_dir()?)?.sync_all()?;
+        write_res?;
+        let cache_dir = catalog::cache_dir()?;
+        std::fs::File::open(&cache_dir)?.sync_all()?;
         let wal = std::fs::OpenOptions::new()
+            .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
             .open(wal_path)?;
         wal.sync_all()?;
+        if let Some(wal_parent) = wal_path.parent()
+            && let Ok(dir) = std::fs::File::open(wal_parent)
+        {
+            let _ = dir.sync_all();
+        }
         self.wal_valid_bytes = 0;
         self.wal_read_capped = false;
         self.last_snapshot_stamp = Self::snapshot_stamp(&self.root);
@@ -1222,22 +1331,23 @@ pub fn gc_cache_dir(
             "removed_orphan_files": 0,
         }));
     }
-    let active_hashes: BTreeSet<String> = registered_roots
-        .iter()
-        .filter(|root| root.exists())
-        .map(|root| sha256_hex(root.to_string_lossy().as_bytes()))
-        .collect();
+    let mut active_hashes: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(registered_roots.len());
+    for root in registered_roots {
+        if root.exists() {
+            active_hashes.insert(sha256_hex(root.as_os_str().as_encoded_bytes()));
+        }
+    }
     let active_wal_suffix = format!(".v{}.wal.jsonl", current_cache_schema());
+    let active_ast_suffix = format!(".v{}.ast.bin", crate::ast_graph::AST_SNAPSHOT_SCHEMA);
+    let current_uid = unsafe { libc::geteuid() };
     let mut removed_files = 0usize;
     let mut reclaimed_bytes = 0u64;
     let mut removed_legacy_files = 0usize;
     let mut removed_orphan_files = 0usize;
     let mut candidate_orphan_hashes = BTreeSet::new();
 
-    let entries: Vec<_> = std::fs::read_dir(&cache_dir)?
-        .filter_map(|e| e.ok())
-        .collect();
-    for entry in &entries {
+    for entry in std::fs::read_dir(&cache_dir)?.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -1245,7 +1355,7 @@ pub fn gc_cache_dir(
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_file() {
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != current_uid {
             continue;
         }
         let age = meta
@@ -1274,7 +1384,7 @@ pub fn gc_cache_dir(
             continue;
         }
 
-        if name.ends_with(".ast.bin") && !name.ends_with(".v4.ast.bin") {
+        if name.ends_with(".ast.bin") && !name.ends_with(&active_ast_suffix) {
             reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
             removed_files += 1;
             removed_legacy_files += 1;
@@ -1335,7 +1445,7 @@ pub fn gc_cache_dir(
 
     for hash in candidate_orphan_hashes {
         let wal_file = cache_dir.join(format!("{hash}{active_wal_suffix}"));
-        let ast_file = cache_dir.join(format!("{hash}.v4.ast.bin"));
+        let ast_file = cache_dir.join(format!("{hash}{active_ast_suffix}"));
         let json_file = cache_dir.join(format!("{hash}.json"));
         let lock_file = cache_dir.join(format!("{hash}.lock"));
         // Unconditionally create & lock the lock file BEFORE checking ages or deleting so a
@@ -1370,7 +1480,11 @@ pub fn gc_cache_dir(
         // Never unlink `.lock` files: unlinking a lock file while another writer waits on its
         // inode lets a third writer open a new inode and corrupt the WAL concurrently.
         for target in [&wal_file, &ast_file, &json_file] {
-            if let Ok(meta) = std::fs::symlink_metadata(target) {
+            if let Ok(meta) = std::fs::symlink_metadata(target)
+                && meta.is_file()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == current_uid
+            {
                 reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
                 removed_files += 1;
                 removed_orphan_files += 1;
@@ -1431,17 +1545,23 @@ impl RootCache {
 }
 
 pub(super) fn record_estimated_bytes(record: &CachedTestRecord) -> usize {
+    const MAP_NODE_OVERHEAD: usize = 32;
+    const STRING_SLOT_OVERHEAD: usize = std::mem::size_of::<String>();
     record.test_file.len()
         + record.dep_hash.len()
         + record.output_snippet.len()
         + record.environment_hash.len()
         + record.tctx_version.len()
         + record.runner_mode.len()
-        + record.failed_nodeids.iter().map(String::len).sum::<usize>()
+        + record
+            .failed_nodeids
+            .iter()
+            .map(|s| s.len() + STRING_SLOT_OVERHEAD)
+            .sum::<usize>()
         + record
             .dynamic_dependencies
             .iter()
-            .map(String::len)
+            .map(|s| s.len() + STRING_SLOT_OVERHEAD)
             .sum::<usize>()
         + record
             .node_results
@@ -1450,12 +1570,18 @@ pub(super) fn record_estimated_bytes(record: &CachedTestRecord) -> usize {
                 node.nodeid.len()
                     + node.output_snippet.len()
                     + std::mem::size_of::<CachedNodeResult>()
+                    + MAP_NODE_OVERHEAD
             })
             .sum::<usize>()
         + record
             .external_module_stamps
             .iter()
-            .map(|(k, v)| k.len() + v.resolved_path.len() + std::mem::size_of::<ExternalModuleStamp>())
+            .map(|(k, v)| {
+                k.len()
+                    + v.resolved_path.len()
+                    + std::mem::size_of::<ExternalModuleStamp>()
+                    + MAP_NODE_OVERHEAD
+            })
             .sum::<usize>()
         + std::mem::size_of::<CachedTestRecord>()
 }

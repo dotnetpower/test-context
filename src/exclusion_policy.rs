@@ -37,15 +37,43 @@ pub const UNIVERSAL_EXCLUDED_DIRS: &[&str] = &[
     "site-packages",
 ];
 
+#[inline]
 pub fn is_excluded_dir_name(name: &str) -> bool {
-    if name.starts_with('.') && name != "." {
-        return true;
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first == b'.' {
+        return bytes.len() > 1;
     }
-    if name.ends_with(".egg-info") || name.starts_with("bazel-") || name.starts_with("cmake-build-")
+    if bytes.len() < 3 {
+        return false;
+    }
+    if name.ends_with(".egg-info")
+        || name.starts_with("bazel-")
+        || name.starts_with("cmake-build-")
     {
         return true;
     }
-    UNIVERSAL_EXCLUDED_DIRS.contains(&name)
+    matches!(
+        name,
+        "node_modules"
+            | "bower_components"
+            | "target"
+            | "dist"
+            | "build"
+            | "out"
+            | "coverage"
+            | "htmlcov"
+            | "__pycache__"
+            | "__pypackages__"
+            | "venv"
+            | "env"
+            | "storybook-static"
+            | "playwright-report"
+            | "test-results"
+            | "site-packages"
+    )
 }
 
 pub fn is_excluded_rel_path(rel_path: &Path) -> bool {

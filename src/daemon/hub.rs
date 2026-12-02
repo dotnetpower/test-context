@@ -3,7 +3,8 @@ use super::*;
 pub(super) struct DaemonHub {
     pub(super) roots: Mutex<BTreeMap<PathBuf, Arc<ManagedRoot>>>,
     pub(super) load_gate: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
-    pub(super) pending_cancels: Mutex<std::collections::BTreeSet<(PathBuf, String)>>,
+    pub(super) pending_cancels: Mutex<BTreeMap<(PathBuf, String), u64>>,
+    pub(super) pending_cancel_seq: std::sync::atomic::AtomicU64,
     pub(super) in_flight_loads: AtomicUsize,
     pub(super) traces: Mutex<VecDeque<Value>>,
     pub(super) metrics: Mutex<DaemonMetrics>,
@@ -26,20 +27,19 @@ impl DaemonHub {
     }
 
     pub(super) fn with_mode(local_oneshot: bool) -> Self {
+        let initial_metrics = if local_oneshot {
+            DaemonMetrics::zero()
+        } else {
+            DaemonMetrics::hydrate_from_state_dir()
+        };
         Self {
             roots: Mutex::new(BTreeMap::new()),
             load_gate: Mutex::new(BTreeMap::new()),
-            pending_cancels: Mutex::new(std::collections::BTreeSet::new()),
+            pending_cancels: Mutex::new(BTreeMap::new()),
+            pending_cancel_seq: std::sync::atomic::AtomicU64::new(1),
             in_flight_loads: AtomicUsize::new(0),
             traces: Mutex::new(VecDeque::new()),
-            metrics: Mutex::new(DaemonMetrics {
-                total_requests: 0,
-                error_requests: 0,
-                test_runs: 0,
-                total_saved_ms: 0,
-                total_cached_files: 0,
-                total_executed_files: 0,
-            }),
+            metrics: Mutex::new(initial_metrics),
             started_at: Instant::now(),
             local_oneshot,
             shutting_down: AtomicBool::new(false),
@@ -90,6 +90,16 @@ impl DaemonHub {
         }
     }
 
+    pub(super) fn remove_unused_load_gate(&self, key: &Path) {
+        let mut gates = self
+            .load_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if gates.get(key).is_some_and(|g| Arc::strong_count(g) == 1) {
+            gates.remove(key);
+        }
+    }
+
     pub(super) fn gc_load_gates(&self) {
         let mut gates = self
             .load_gate
@@ -127,11 +137,11 @@ impl DaemonHub {
     }
 
     pub(super) fn evict_excess_roots_for_admission(&self, reserved_slots: usize) {
-        let max_resident = configured_max_resident_roots();
+        let max_resident =
+            crate::pressure::effective_max_resident_roots(configured_max_resident_roots());
         let max_mem = configured_max_daemon_rss_bytes();
-        let current_mem = daemon_rss_bytes();
         let mut candidates = self.collect_eviction_candidates();
-        let mut evicted = Vec::new();
+        let mut evicted: Vec<(PathBuf, Arc<ManagedRoot>)> = Vec::new();
         {
             let mut guard = self.lock_roots();
             while guard.len().saturating_add(reserved_slots) > max_resident {
@@ -146,10 +156,10 @@ impl DaemonHub {
                 };
                 let (key, _, _, _) = candidates.swap_remove(idx);
                 if let Some(old) = Self::try_evict_key_if_still_evictable(&mut guard, &key) {
-                    evicted.push(old);
+                    evicted.push((key, old));
                 }
             }
-            if guard.len() > 1 && current_mem.is_some_and(|rss| rss > max_mem) {
+            if guard.len() > 1 && daemon_rss_bytes().is_some_and(|rss| rss > max_mem) {
                 let oldest_idx = candidates
                     .iter()
                     .enumerate()
@@ -159,18 +169,18 @@ impl DaemonHub {
                 if let Some(idx) = oldest_idx {
                     let (key, _, _, _) = candidates.swap_remove(idx);
                     if let Some(old) = Self::try_evict_key_if_still_evictable(&mut guard, &key) {
-                        evicted.push(old);
+                        evicted.push((key, old));
                     }
                 }
             }
         }
         let evicted_count = evicted.len();
-        for root in evicted {
+        for (key, root) in evicted {
             root.shutdown();
             drop(root);
+            self.remove_unused_load_gate(&key);
         }
         if evicted_count > 0 {
-            self.gc_load_gates();
             if !self.local_oneshot {
                 eprintln!("[tctx-daemon] event=roots_evicted count={evicted_count}");
             }
@@ -186,12 +196,13 @@ impl DaemonHub {
             root.flush_pending_cache();
         }
         let mut candidates = self.collect_eviction_candidates();
-        let max_resident = configured_max_resident_roots();
+        let max_resident =
+            crate::pressure::effective_max_resident_roots(configured_max_resident_roots());
         let max_mem = configured_max_daemon_rss_bytes();
         let mut current_mem = daemon_rss_bytes();
         {
             let mut guard = self.lock_roots();
-            let idle_keys: Vec<PathBuf> = candidates
+            let idle_keys: std::collections::HashSet<PathBuf> = candidates
                 .iter()
                 .filter(|(_, evictable, idle, files)| *evictable && *idle >= root_idle_timeout(*files))
                 .map(|(path, _, _, _)| path.clone())
@@ -228,9 +239,13 @@ impl DaemonHub {
             trim_allocator();
             current_mem = daemon_rss_bytes();
         }
-        // Under sustained memory pressure, evict additional idle roots until under budget
+        // Under sustained memory pressure or Critical adaptive system pressure, evict additional
+        // idle roots until under budget (always keeping at least the most active root).
         let mut pressure_evicted = 0usize;
-        while current_mem.is_some_and(|rss| rss > max_mem) {
+        let critical_pressure = crate::pressure::adaptive_enabled()
+            && crate::pressure::current_pressure_level() == crate::pressure::PressureLevel::Critical;
+        while current_mem.is_some_and(|rss| rss > max_mem) || critical_pressure {
+            let rss_over_budget = current_mem.is_some_and(|rss| rss > max_mem);
             let next_old = {
                 let mut guard = self.lock_roots();
                 if guard.len() <= 1 {
@@ -239,7 +254,11 @@ impl DaemonHub {
                     let oldest_idx = candidates
                         .iter()
                         .enumerate()
-                        .filter(|(_, (path, evictable, _, _))| *evictable && guard.contains_key(path))
+                        .filter(|(_, (path, evictable, idle, _))| {
+                            *evictable
+                                && guard.contains_key(path)
+                                && (rss_over_budget || *idle >= Duration::from_secs(120))
+                        })
                         .max_by_key(|(_, (_, _, idle, _))| *idle)
                         .map(|(idx, _)| idx);
                     oldest_idx.and_then(|idx| {
@@ -256,6 +275,9 @@ impl DaemonHub {
             pressure_evicted += 1;
             trim_allocator();
             current_mem = daemon_rss_bytes();
+            if !current_mem.is_some_and(|rss| rss > max_mem) && pressure_evicted >= 2 {
+                break;
+            }
         }
         if pressure_evicted > 0 && !self.local_oneshot {
             eprintln!("[tctx-daemon] event=roots_evicted_pressure count={pressure_evicted}");
@@ -272,7 +294,7 @@ impl DaemonHub {
     }
 
     pub(super) fn get_or_load_root(&self, requested_root: &Path) -> Result<crate::runner::RootLease> {
-        let canonical = requested_root.canonicalize()?;
+        let canonical = canonicalize_requested_root(requested_root)?;
         // Resolve the most-specific registered root first (from zero-clone Arc cache)
         // so a loaded parent repo never shadows a registered nested child repo.
         let specs = catalog::load_arc()?;
@@ -346,7 +368,7 @@ impl DaemonHub {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let matched: Vec<(PathBuf, String)> = pending
-                .iter()
+                .keys()
                 .filter(|(r, _)| r == &spec.root || r.starts_with(&spec.root))
                 .cloned()
                 .collect();
@@ -367,7 +389,7 @@ impl DaemonHub {
     }
 
     pub(super) fn loaded_root(&self, requested_root: &Path) -> Result<Option<crate::runner::RootLease>> {
-        let requested = requested_root.canonicalize()?;
+        let requested = canonicalize_requested_root(requested_root)?;
         let guard = self.lock_roots();
         Ok(guard
             .iter()
@@ -380,6 +402,10 @@ impl DaemonHub {
         if let Some(obj) = trace.as_object_mut() {
             obj.remove("arguments");
             obj.remove("value");
+        }
+        const MAX_TRACE_BYTES: usize = 16 * 1024;
+        if serde_json::to_string(&trace).is_ok_and(|s| s.len() > MAX_TRACE_BYTES) {
+            return;
         }
         let mut guard = self.lock_traces();
         if guard.len() >= 64 {
@@ -583,7 +609,19 @@ impl DaemonHub {
                     None
                 };
                 let registered = catalog::load_arc()?;
-                let loaded_roots: Vec<PathBuf> = self.lock_roots().keys().cloned().collect();
+                let (loaded_roots, most_recent_root) = {
+                    let guard = self.lock_roots();
+                    let mut roots_vec = Vec::with_capacity(guard.len());
+                    let mut best: Option<(Duration, &PathBuf)> = None;
+                    for (k, managed) in guard.iter() {
+                        roots_vec.push(k.clone());
+                        let elapsed = managed.last_activity_elapsed();
+                        if best.is_none_or(|(best_elapsed, _)| elapsed < best_elapsed) {
+                            best = Some((elapsed, k));
+                        }
+                    }
+                    (roots_vec, best.map(|(_, k)| k.clone()))
+                };
                 let metrics = self
                     .metrics
                     .lock()
@@ -597,6 +635,10 @@ impl DaemonHub {
                         "uptime_secs": self.started_at.elapsed().as_secs(),
                         "registered_roots": registered.len(),
                         "loaded_roots": loaded_roots,
+                        "most_recent_root": most_recent_root,
+                        "pressure": crate::pressure::daemon_pressure_json(
+                            crate::runner::active_foreground_runs(),
+                        ),
                         "metrics": metrics,
                     },
                     "capabilities": Self::capabilities(),
@@ -627,12 +669,15 @@ impl DaemonHub {
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
+                            .take(4096)
                             .filter_map(Value::as_str)
                             .map(ToOwned::to_owned)
                             .collect()
                     })
                     .unwrap_or_default();
                 let managed = self.get_or_load_root(root_path)?;
+                let workspace_root = managed.workspace_root();
+                let files = rebase_list_for_requested_root(&workspace_root, root_path, files, true);
                 managed.invalidate(&files)
             }
             "test_cancel" => {
@@ -641,23 +686,35 @@ impl DaemonHub {
                     .as_deref()
                     .ok_or_else(|| invalid("test_cancel requires a workspace root"))?;
                 let cancel_id = req.arguments.get("cancel_id").and_then(Value::as_str);
-                let spec_root = catalog::resolve_spec(root_path).map(|s| s.root).ok();
-                let canonical = std::fs::canonicalize(root_path).unwrap_or_else(|_| PathBuf::from(root_path));
-                // Check `roots` and record `pending_cancels` atomically under `roots` lock so a
-                // concurrently completing `get_or_load_root` always observes the cancellation.
-                let loaded_opt = {
+                let canonical =
+                    std::fs::canonicalize(root_path).unwrap_or_else(|_| PathBuf::from(root_path));
+                // Fast path: check exact already-loaded root before catalog resolution.
+                // Never prefix-match an ancestor here because a more-specific nested registered
+                // workspace may currently be loading and must receive the pending cancellation.
+                let fast_loaded = {
                     let guard = self.lock_roots();
-                    let matched = spec_root
-                        .as_ref()
-                        .and_then(|sr| guard.get(sr).cloned())
-                        .or_else(|| guard.get(&canonical).cloned())
-                        .or_else(|| {
+                    guard.get(&canonical).cloned()
+                };
+                let loaded_opt = if fast_loaded.is_some() {
+                    fast_loaded
+                } else {
+                    let spec_root = catalog::resolve_spec(root_path).map(|s| s.root).ok();
+                    // Check `roots` and record `pending_cancels` atomically under `roots` lock so a
+                    // concurrently completing `get_or_load_root` always observes the cancellation.
+                    let guard = self.lock_roots();
+                    let matched = if let Some(sr) = spec_root.as_ref() {
+                        // A specific registered workspace matched: only cancel that exact root
+                        // (never fall back to a loaded ancestor root).
+                        guard.get(sr).cloned()
+                    } else {
+                        guard.get(&canonical).cloned().or_else(|| {
                             guard
                                 .iter()
                                 .filter(|(root, _)| canonical.starts_with(root))
                                 .max_by_key(|(root, _)| root.components().count())
                                 .map(|(_, m)| Arc::clone(m))
-                        });
+                        })
+                    };
                     if matched.is_none()
                         && let Some(cid) = cancel_id
                     {
@@ -667,13 +724,24 @@ impl DaemonHub {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
                         if pending.len() >= 256 {
-                            pending.clear();
+                            // Evict the oldest half by monotonic sequence instead of wiping all 256.
+                            let mut by_seq: Vec<((PathBuf, String), u64)> = pending
+                                .iter()
+                                .map(|(k, &seq)| (k.clone(), seq))
+                                .collect();
+                            by_seq.sort_unstable_by_key(|(_, seq)| *seq);
+                            let drop_count = by_seq.len() / 2;
+                            for (k, _) in by_seq.into_iter().take(drop_count) {
+                                pending.remove(&k);
+                            }
                         }
-                        pending.insert((key_root, cid.to_string()));
+                        let seq = self.pending_cancel_seq.fetch_add(1, Ordering::Relaxed);
+                        pending.insert((key_root, cid.to_string()), seq);
                     }
                     matched
                 };
-                let cancelled = loaded_opt.is_some_and(|managed| managed.cancel_active_scoped(cancel_id));
+                let cancelled =
+                    loaded_opt.is_some_and(|managed| managed.cancel_active_scoped(cancel_id));
                 Ok(json!({"cancelled": cancelled}))
             }
             "test_graph" => {
@@ -685,9 +753,17 @@ impl DaemonHub {
                     .arguments
                     .get("file")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| invalid("test_graph requires 'file' argument"))?;
+                    .unwrap_or("");
+                if file.contains('\0') {
+                    return Err(invalid("test_graph 'file' argument must not contain NUL bytes").into());
+                }
                 let managed = self.get_or_load_root(root_path)?;
-                let info = managed.graph_info(file)?;
+                let workspace_root = managed.workspace_root();
+                let rebased_file = rebase_single_for_requested_root(&workspace_root, root_path, file);
+                if rebased_file.trim().is_empty() {
+                    return Err(invalid("test_graph requires 'file' argument").into());
+                }
+                let info = managed.graph_info(&rebased_file)?;
                 Ok(serde_json::to_value(info)?)
             }
             "test_affected" => {
@@ -701,6 +777,7 @@ impl DaemonHub {
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
+                            .take(4096)
                             .filter_map(Value::as_str)
                             .map(ToOwned::to_owned)
                             .collect()
@@ -712,6 +789,8 @@ impl DaemonHub {
                     .and_then(Value::as_bool)
                     .unwrap_or(files.is_empty());
                 let managed = self.get_or_load_root(root_path)?;
+                let workspace_root = managed.workspace_root();
+                let files = rebase_list_for_requested_root(&workspace_root, root_path, files, false);
                 managed.affected(&files, git_diff)
             }
             "test_run" => {
@@ -727,7 +806,7 @@ impl DaemonHub {
                         obj.remove("_tctx_caller_env")
                     })
                     .and_then(|v| serde_json::from_value(v).ok());
-                let run_req: TestRunRequest = if args.is_null() {
+                let mut run_req: TestRunRequest = if args.is_null() {
                     TestRunRequest::default()
                 } else {
                     serde_json::from_value(args)?
@@ -760,10 +839,10 @@ impl DaemonHub {
                         .pending_cancels
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    let already = pending.remove(&(canon_req.clone(), cid.to_string()))
-                        || canon_root
-                            .as_ref()
-                            .is_some_and(|c| pending.remove(&(c.clone(), cid.to_string())));
+                    let already = pending.remove(&(canon_req.clone(), cid.to_string())).is_some()
+                        || canon_root.as_ref().is_some_and(|c| {
+                            pending.remove(&(c.clone(), cid.to_string())).is_some()
+                        });
                     if already {
                         return Err(invalid(
                             "TEST_CANCELLED: test_run cancelled while workspace was loading",
@@ -777,10 +856,10 @@ impl DaemonHub {
                         .pending_cancels
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    let already = pending.remove(&(canon_req, cid.to_string()))
-                        || canon_root
-                            .as_ref()
-                            .is_some_and(|c| pending.remove(&(c.clone(), cid.to_string())));
+                    let already = pending.remove(&(canon_req, cid.to_string())).is_some()
+                        || canon_root.as_ref().is_some_and(|c| {
+                            pending.remove(&(c.clone(), cid.to_string())).is_some()
+                        });
                     if already {
                         return Err(invalid(
                             "TEST_CANCELLED: test_run cancelled while workspace was loading",
@@ -788,6 +867,13 @@ impl DaemonHub {
                         .into());
                     }
                 }
+                let workspace_root = managed.workspace_root();
+                run_req.targets = rebase_list_for_requested_root(
+                    &workspace_root,
+                    root_path,
+                    run_req.targets,
+                    true,
+                );
                 let response = managed.run_tests(&run_req)?;
                 Ok(serde_json::to_value(response)?)
             }
@@ -802,6 +888,7 @@ impl DaemonHub {
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
+                            .take(4096)
                             .filter_map(Value::as_str)
                             .map(ToOwned::to_owned)
                             .collect()
@@ -813,6 +900,8 @@ impl DaemonHub {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let managed = self.get_or_load_root(root_path)?;
+                let workspace_root = managed.workspace_root();
+                let files = rebase_list_for_requested_root(&workspace_root, root_path, files, true);
                 managed.check_ruff(&files, fix)
             }
             "test_explain" => {
@@ -842,6 +931,103 @@ impl DaemonHub {
             other => Err(invalid(format!("unknown daemon operation: {other}")).into()),
         }
     }
+}
+
+pub(super) fn canonicalize_requested_root(requested_root: &Path) -> Result<PathBuf> {
+    requested_root.canonicalize().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            let registered_hint = catalog::load_arc()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let sample: Vec<String> = s
+                        .iter()
+                        .take(5)
+                        .map(|spec| spec.root.display().to_string())
+                        .collect();
+                    format!(" (registered roots: {})", sample.join(", "))
+                })
+                .unwrap_or_default();
+            invalid(format!(
+                "workspace root does not exist: {}{registered_hint}",
+                requested_root.display()
+            ))
+            .into()
+        } else {
+            err.into()
+        }
+    })
+}
+
+fn rebase_list_for_requested_root(
+    workspace_root: &Path,
+    requested_root: &Path,
+    items: Vec<String>,
+    populate_dir_when_empty: bool,
+) -> Vec<String> {
+    let Ok(canon_req) = requested_root.canonicalize() else {
+        return items;
+    };
+    if canon_req == workspace_root || !canon_req.starts_with(workspace_root) {
+        return items;
+    }
+    let Ok(sub_rel_path) = canon_req.strip_prefix(workspace_root) else {
+        return items;
+    };
+    let sub_rel = sub_rel_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    if sub_rel.is_empty() {
+        return items;
+    }
+    if canon_req.is_file() {
+        if items.is_empty() {
+            return vec![sub_rel];
+        }
+        return items;
+    }
+    if canon_req.is_dir() {
+        if items.is_empty() {
+            return if populate_dir_when_empty {
+                vec![sub_rel]
+            } else {
+                items
+            };
+        }
+        return crate::runner::rebase_targets_from_subdir(workspace_root, &canon_req, &items);
+    }
+    items
+}
+
+fn rebase_single_for_requested_root(
+    workspace_root: &Path,
+    requested_root: &Path,
+    raw: &str,
+) -> String {
+    let Ok(canon_req) = requested_root.canonicalize() else {
+        return raw.to_string();
+    };
+    if canon_req == workspace_root || !canon_req.starts_with(workspace_root) {
+        return raw.to_string();
+    }
+    if canon_req.is_file() {
+        if raw.trim().is_empty()
+            && let Ok(sub_rel) = canon_req.strip_prefix(workspace_root)
+        {
+            return sub_rel
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_string();
+        }
+        return raw.to_string();
+    }
+    if canon_req.is_dir() && !raw.trim().is_empty() {
+        return crate::runner::rebase_target_from_subdir(workspace_root, &canon_req, raw);
+    }
+    raw.to_string()
 }
 
 pub(super) fn extract_trace_id(arguments: &mut Value) -> Option<String> {

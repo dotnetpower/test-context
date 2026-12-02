@@ -27,10 +27,11 @@ impl ManagedRoot {
                 }
             });
             let py_handle = scope.spawn(move || {
+                // Only speculatively pre-warm Python runtime identity before graph discovery when
+                // explicit pytest configuration is present; avoids spawning `python3` in non-Python
+                // repos that merely have a `pyproject.toml` or helper `.py` scripts.
                 let maybe_has_py = !spec_ref.pytest_cmd.is_empty()
-                    || ws_ref.root.join("pyproject.toml").is_file()
                     || ws_ref.root.join("pytest.ini").is_file()
-                    || ws_ref.root.join("setup.cfg").is_file()
                     || ws_ref.root.join("conftest.py").is_file();
                 if maybe_has_py {
                     let _ = python_runtime_identity(spec_ref);
@@ -79,20 +80,12 @@ impl ManagedRoot {
             None
         };
 
-        // Queue background execution for dirty git files (or all uncached tests when suite <= 32 files)
+        // Queue background execution and pre-flight lint ONLY for dirty git files so loading a
+        // workspace never runs `ruff` or tests on untouched Python files during non-Python work.
         let mut pending_queue = VecDeque::new();
         let mut pending_ruff_files = BTreeSet::new();
         if spec.policy.background_enabled {
             let dirty = expand_dirty_paths_for_graph(&graph, &dirty);
-            let py_files: Vec<String> = graph
-                .files
-                .keys()
-                .filter(|k| k.ends_with(".py"))
-                .cloned()
-                .collect();
-            if py_files.len() <= 64 {
-                pending_ruff_files.extend(py_files);
-            }
             for f in &dirty {
                 let norm = f.trim().trim_start_matches("./").replace('\\', "/");
                 if (norm.ends_with(".py")
@@ -104,12 +97,14 @@ impl ManagedRoot {
                 }
             }
             if !dirty.is_empty() {
+                let mut queued_set: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for item in graph.affected_tests(&dirty) {
                     if cache
                         .get_matching(&item.test_file, &item.dep_hash)
                         .is_none()
                         && background_eligible_from_parts(&spec, &graph, &cache, &item.test_file)
-                        && !pending_queue.contains(&item.test_file)
+                        && queued_set.insert(item.test_file.clone())
                     {
                         pending_queue.push_back(item.test_file);
                     }
@@ -167,18 +162,31 @@ impl ManagedRoot {
         let watcher_workspace_for_cb = Arc::clone(&watcher_workspace);
         let watcher_testpaths = Arc::new(Mutex::new(graph.testpaths.clone()));
         let watcher_testpaths_for_cb = Arc::clone(&watcher_testpaths);
+        let watcher_required_dirs = Arc::new(Mutex::new(graph.required_watch_dirs.clone()));
+        let watcher_required_dirs_for_cb = Arc::clone(&watcher_required_dirs);
+        let initial_indexed_files = graph.files.len();
+        let initial_pending_len = pending_queue.len();
+        let policy_max_load_ratio_percent = spec.policy.background_max_load_ratio_percent;
+        let policy_bg_enabled = spec.policy.background_enabled;
+        let policy_timeout_secs = spec.policy.pytest_timeout_secs;
         let initial_inventory_incomplete = graph.skipped_oversized_inventory;
         let initial_unreadable_files = graph.unreadable_inventory_files.clone();
 
         let has_rs_initial = graph.files.keys().any(|p| {
             p.ends_with(".rs") || p == "Cargo.toml" || p.ends_with("/Cargo.toml")
         });
+        let has_fe_initial = graph
+            .files
+            .keys()
+            .any(|p| crate::ast_graph::is_frontend_source_path(p));
+        let has_py_initial = has_python_test_context(&spec, &graph);
         let had_external_cargo_cfg = has_rs_initial
             && (has_symlinked_cargo_config(&spec, Some(&graph))
                 || !effective_external_cargo_configs(&spec).is_empty());
         let initial_fe_uncacheable =
             frontend_env_is_uncacheable(&spec, Some(&graph), Some(&workspace));
         let initial_py_uncacheable = python_env_is_uncacheable(&spec, &graph);
+        let init_now = Instant::now();
         let state = RootState {
             spec: spec.clone(),
             workspace,
@@ -187,24 +195,29 @@ impl ManagedRoot {
             pending_queue,
             in_flight: BTreeSet::new(),
             watched_dirs: watched_dirs_set,
-            last_activity: Instant::now(),
             background_running: false,
             last_background_error: None,
             last_watcher_error: None,
             background_resources: BTreeSet::new(),
             foreground_resources: BTreeMap::new(),
             background_runs_deferred_load: 0,
-            last_safety_scan: Instant::now(),
+            last_safety_scan: init_now,
             generation: 1,
             watch_events_drained: 0,
+            watcher_overflows_total: 0,
             background_batches: 0,
-            last_environment_check: Instant::now(),
+            last_environment_check: init_now,
+            last_py_env_check: has_py_initial.then_some(init_now),
+            last_rs_env_check: Some(init_now),
+            last_fe_env_check: has_fe_initial.then_some(init_now),
             env_partition: None,
             had_external_cargo_cfg,
             prediction_enqueues: 0,
             ruff_cache: std::collections::HashMap::new(),
             ruff_cache_tick: 0,
-            ruff_config_generation: 0,
+            ruff_py_config_gen: 0,
+            ruff_rs_config_gen: 0,
+            ruff_fe_config_gen: 0,
             ruff_crate_generations: std::collections::HashMap::new(),
             pending_ruff_files,
             required_watches_incomplete,
@@ -222,6 +235,15 @@ impl ManagedRoot {
         let (fs_tx, fs_rx) = sync_channel(4096);
         let fs_overflow = Arc::new(AtomicBool::new(false));
         let overflow_for_cb = Arc::clone(&fs_overflow);
+        let fs_wake_pending = Arc::new(AtomicBool::new(false));
+        let wake_for_cb = Arc::clone(&fs_wake_pending);
+        let fs_last_event_unix_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last_event_for_cb = Arc::clone(&fs_last_event_unix_ms);
+        let init_now_ms = now_unix_ms();
+        let window_start_for_cb = Arc::new(std::sync::atomic::AtomicU64::new(init_now_ms));
+        let window_count_for_cb = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let fs_recent_events_per_sec = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let recent_eps_for_cb = Arc::clone(&fs_recent_events_per_sec);
 
         let arc = Arc::new({
             let zygote_manager = ZygoteManager::default();
@@ -235,13 +257,26 @@ impl ManagedRoot {
                 condvar: Condvar::new(),
                 stopped: AtomicBool::new(false),
                 active_requests: std::sync::atomic::AtomicUsize::new(0),
+                last_activity_unix_ms: std::sync::atomic::AtomicU64::new(init_now_ms),
+                indexed_file_count_atomic: std::sync::atomic::AtomicUsize::new(initial_indexed_files),
+                bg_running_atomic: AtomicBool::new(false),
+                bg_pending_atomic: std::sync::atomic::AtomicUsize::new(initial_pending_len),
+                bg_in_flight_atomic: std::sync::atomic::AtomicUsize::new(0),
+                policy_max_load_ratio_percent,
+                policy_bg_enabled,
+                policy_timeout_secs,
                 fs_events_rx: Mutex::new(fs_rx),
                 fs_overflow,
+                fs_wake_pending,
+                fs_last_event_unix_ms,
+                fs_recent_events_per_sec,
                 has_raw_or_data_watches,
                 watcher: Mutex::new(None),
                 watcher_filter_dirs,
                 watcher_workspace,
                 watcher_testpaths,
+                watcher_required_dirs,
+                cached_status_snapshot: Mutex::new(None),
                 background_worker: Mutex::new(None),
                 ast_save_worker: Mutex::new(ast_save_handle),
                 zygote: Mutex::new(zygote_manager),
@@ -259,7 +294,9 @@ impl ManagedRoot {
                 Ok(event) => event,
                 Err(_) => {
                     overflow_for_cb.store(true, Ordering::Release);
-                    if let Some(strong) = weak_for_watcher.upgrade() {
+                    if !wake_for_cb.swap(true, Ordering::AcqRel)
+                        && let Some(strong) = weak_for_watcher.upgrade()
+                    {
                         strong.condvar.notify_all();
                     }
                     return;
@@ -293,47 +330,125 @@ impl ManagedRoot {
                     if path.is_dir() {
                         return false;
                     }
-                    let ws_guard = watcher_workspace_for_cb
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    path.strip_prefix(&ws_guard.root)
-                        .ok()
-                        .is_none_or(|relative| {
-                            // Always admit `.gitignore` so live ignore-rule edits hot-reload
-                            // the workspace matcher and reconcile newly unignored files/dirs.
-                            if relative == Path::new(".gitignore") {
-                                return false;
-                            }
-                            // Always admit `.py` files matching configured pytest `testpaths`
-                            // (including hidden/globbed directories like `.hidden/tests` or `*/tests`).
-                            if relative.extension().and_then(|e| e.to_str()) == Some("py")
-                                && watcher_testpaths_for_cb.lock().ok().is_some_and(|tps| {
-                                    !tps.is_empty()
-                                        && crate::ast_graph::path_matches_testpaths(
-                                            &relative.to_string_lossy().replace('\\', "/"),
-                                            &tps,
-                                        )
-                                })
-                            {
-                                return false;
-                            }
-                            // When the workspace has tracked raw reads, referenced data dirs, or
-                            // hidden pytest testpaths, admit non-VCS file events so
-                            // `drain_fs_events_locked` can match them accurately.
-                            if has_raw_or_data_watches_for_cb.load(Ordering::Acquire) {
-                                return relative.components().any(|c| {
+                    enum PreCheck {
+                        Ignore,
+                        Admit,
+                        CheckTestpaths(PathBuf),
+                        CheckRequiredDirs { rel_norm: String, is_root_unexcluded: bool },
+                    }
+                    let pre_check = {
+                        let ws_guard = watcher_workspace_for_cb
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        match path.strip_prefix(&ws_guard.root) {
+                            Err(_) => PreCheck::Ignore,
+                            Ok(relative) => {
+                                if relative == Path::new(".gitignore") {
+                                    PreCheck::Admit
+                                } else if relative.components().any(|c| {
                                     matches!(
                                         c.as_os_str().to_str(),
                                         Some(".git" | ".hg" | ".svn")
                                     )
-                                });
+                                }) {
+                                    PreCheck::Ignore
+                                } else if ws_guard.is_permitted_rel(relative)
+                                    || ws_guard.is_permitted_data_rel(relative)
+                                {
+                                    PreCheck::Admit
+                                } else if relative.extension().and_then(|e| e.to_str()) == Some("py")
+                                {
+                                    PreCheck::CheckTestpaths(relative.to_path_buf())
+                                } else if has_raw_or_data_watches_for_cb.load(Ordering::Acquire) {
+                                    let rel_norm = normalize_rel_str(relative);
+                                    let is_root_unexcluded = relative
+                                        .parent()
+                                        .is_none_or(|p| p.as_os_str().is_empty())
+                                        && !ws_guard.is_excluded_or_ignored_rel(relative);
+                                    PreCheck::CheckRequiredDirs {
+                                        rel_norm,
+                                        is_root_unexcluded,
+                                    }
+                                } else {
+                                    PreCheck::Ignore
+                                }
                             }
-                            !ws_guard.is_permitted_rel(relative)
-                                && !ws_guard.is_permitted_data_rel(relative)
-                        })
+                        }
+                    };
+                    match pre_check {
+                        PreCheck::Admit => false,
+                        PreCheck::Ignore => true,
+                        PreCheck::CheckTestpaths(rel_buf) => {
+                            let matched_tp = watcher_testpaths_for_cb.lock().ok().is_some_and(|tps| {
+                                !tps.is_empty()
+                                    && crate::ast_graph::path_matches_testpaths(
+                                        &rel_buf.to_string_lossy().replace('\\', "/"),
+                                        &tps,
+                                    )
+                            });
+                            if matched_tp {
+                                false
+                            } else if has_raw_or_data_watches_for_cb.load(Ordering::Acquire) {
+                                let rel_norm = normalize_rel_str(&rel_buf);
+                                let in_required_dir = watcher_required_dirs_for_cb
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|dirs| {
+                                        dirs.iter().any(|d| {
+                                            !d.is_empty()
+                                                && (rel_norm == *d
+                                                    || rel_norm.starts_with(&format!("{d}/")))
+                                        })
+                                    });
+                                !in_required_dir
+                            } else {
+                                true
+                            }
+                        }
+                        PreCheck::CheckRequiredDirs {
+                            rel_norm,
+                            is_root_unexcluded,
+                        } => {
+                            if is_root_unexcluded {
+                                return false;
+                            }
+                            let in_required_dir = watcher_required_dirs_for_cb
+                                .lock()
+                                .ok()
+                                .is_some_and(|dirs| {
+                                    dirs.iter().any(|d| {
+                                        if d == "." {
+                                            !rel_norm.contains('/')
+                                        } else {
+                                            !d.is_empty()
+                                                && (rel_norm == *d
+                                                    || (rel_norm.starts_with(d.as_str())
+                                                        && rel_norm.as_bytes().get(d.len()) == Some(&b'/')))
+                                        }
+                                    })
+                                });
+                            !in_required_dir
+                        }
+                    }
                 })
             {
                 return;
+            }
+            let now_ms = now_unix_ms();
+            last_event_for_cb.store(now_ms, Ordering::Release);
+            let win_start = window_start_for_cb.load(Ordering::Acquire);
+            let win_elapsed = now_ms.saturating_sub(win_start);
+            if win_elapsed >= 1_000 {
+                let prev_cnt = window_count_for_cb.swap(1, Ordering::AcqRel);
+                // After an idle gap (>= 2s), reset recent_eps to 1 so an old burst never inflates a single edit.
+                let next_eps = if win_elapsed >= 2_000 { 1 } else { prev_cnt };
+                recent_eps_for_cb.store(next_eps, Ordering::Release);
+                window_start_for_cb.store(now_ms, Ordering::Release);
+            } else {
+                let cur_cnt = window_count_for_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                if cur_cnt > recent_eps_for_cb.load(Ordering::Acquire) {
+                    recent_eps_for_cb.store(cur_cnt, Ordering::Release);
+                }
             }
             if event.need_rescan() {
                 overflow_for_cb.store(true, Ordering::Release);
@@ -343,7 +458,9 @@ impl ManagedRoot {
             {
                 overflow_for_cb.store(true, Ordering::Release);
             }
-            if let Some(strong) = weak_for_watcher.upgrade() {
+            if !wake_for_cb.swap(true, Ordering::AcqRel)
+                && let Some(strong) = weak_for_watcher.upgrade()
+            {
                 strong.condvar.notify_all();
             }
         })?;
@@ -363,7 +480,12 @@ impl ManagedRoot {
                 arc.reload_gitignore_and_prune_locked(&mut guard);
             }
             arc.run_overflow_reconcile_locked(&mut guard);
+            arc.sync_watcher_data_directives_locked(&guard);
+            arc.sync_atomic_counters_locked(&guard);
         }
+        // Seed the cached status snapshot immediately so the very first concurrent `test_status`
+        // call can return non-blocking even if an immediate heavy test run holds `state`.
+        let _ = arc.status();
 
         if spec.policy.background_enabled {
             Self::spawn_background_worker(&arc)?;
@@ -389,44 +511,111 @@ impl ManagedRoot {
         }
     }
 
+    pub(super) fn touch_activity_locked(&self, _guard: &mut RootState) {
+        self.last_activity_unix_ms
+            .store(now_unix_ms(), Ordering::Release);
+    }
+
+    pub(super) fn sync_atomic_counters_locked(&self, guard: &RootState) {
+        self.indexed_file_count_atomic
+            .store(guard.graph.files.len(), Ordering::Release);
+        self.bg_running_atomic
+            .store(guard.background_running, Ordering::Release);
+        self.bg_pending_atomic
+            .store(guard.pending_queue.len(), Ordering::Release);
+        self.bg_in_flight_atomic
+            .store(guard.in_flight.len(), Ordering::Release);
+    }
+
+    pub(super) fn sync_watcher_data_directives_locked(&self, guard: &RootState) {
+        self.has_raw_or_data_watches
+            .store(guard.graph.has_raw_or_data_watch_directives(), Ordering::Release);
+        let mut required_dirs = guard.graph.required_watch_dirs.clone();
+        // Include parent directories of tracked raw/runtime data files so subdirectory edits
+        // to non-permitted data assets (e.g. `assets/logo.png`, `fixtures/model.bin`) are never
+        // dropped by the watcher callback's `CheckRequiredDirs` pre-filter.
+        let mut insert_parent_dir = |rel_str: &str| {
+            if let Some(parent) = Path::new(rel_str).parent() {
+                let p = normalize_rel_str(parent);
+                if p.is_empty() {
+                    required_dirs.insert(".".to_string());
+                } else {
+                    required_dirs.insert(p);
+                }
+            }
+        };
+        for p in &guard.graph.raw_embedded_files {
+            insert_parent_dir(p);
+        }
+        for deps in guard.graph.runtime_deps_for_test.values() {
+            for p in deps {
+                insert_parent_dir(p);
+            }
+        }
+        *self
+            .watcher_required_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = required_dirs;
+    }
+
+    pub(super) fn recent_fs_events_per_sec(&self) -> u64 {
+        let now_ms = now_unix_ms();
+        let last_ms = self.fs_last_event_unix_ms.load(Ordering::Acquire);
+        if last_ms == 0 || now_ms.saturating_sub(last_ms) > 2_000 {
+            0
+        } else {
+            self.fs_recent_events_per_sec.load(Ordering::Acquire)
+        }
+    }
+
     pub fn last_activity_elapsed(&self) -> Duration {
-        self.lock_state().last_activity.elapsed()
+        let last_ms = self.last_activity_unix_ms.load(Ordering::Acquire);
+        let now_ms = now_unix_ms();
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
     }
 
     pub fn indexed_file_count(&self) -> usize {
-        self.lock_state().graph.files.len()
+        self.indexed_file_count_atomic.load(Ordering::Acquire)
     }
 
     pub fn acquire_lease(self: &Arc<Self>) -> RootLease {
         self.active_requests.fetch_add(1, Ordering::AcqRel);
+        self.last_activity_unix_ms
+            .store(now_unix_ms(), Ordering::Release);
         RootLease {
             root: Arc::clone(self),
         }
     }
 
     pub fn is_evictable(&self) -> bool {
-        self.active_requests.load(Ordering::Acquire) == 0
-            && self.active_pgid.load(Ordering::Acquire) <= 0
-            && self.bg_active_pgid.load(Ordering::Acquire) <= 0
-            && self
-                .active_pgids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_empty()
-            && {
-                let guard = self.lock_state();
-                !guard.background_running
-                    && guard.in_flight.is_empty()
-                    && guard.pending_queue.is_empty()
-            }
+        if self.active_requests.load(Ordering::Acquire) != 0
+            || self.active_pgid.load(Ordering::Acquire) > 0
+            || self.bg_active_pgid.load(Ordering::Acquire) > 0
+            || self.bg_running_atomic.load(Ordering::Acquire)
+            || self.bg_in_flight_atomic.load(Ordering::Acquire) != 0
+            || self.bg_pending_atomic.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        if !self.active_pgids.try_lock().is_ok_and(|g| g.is_empty()) {
+            return false;
+        }
+        // Confirm exact queue/in_flight emptiness via non-blocking `try_lock()`: if `state` is
+        // actively held by another operation, the root is not evictable right now anyway.
+        self.state.try_lock().is_ok_and(|guard| {
+            !guard.background_running
+                && guard.in_flight.is_empty()
+                && guard.pending_queue.is_empty()
+        })
     }
 
     pub fn reclaim_idle_zygote(&self) -> bool {
-        let timeout_secs = std::env::var("TCTX_ZYGOTE_IDLE_SECS")
+        let configured_secs = std::env::var("TCTX_ZYGOTE_IDLE_SECS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|value| (1..=3_600).contains(value))
             .unwrap_or(60);
+        let timeout_secs = crate::pressure::effective_zygote_idle_secs(configured_secs);
         let dur = Duration::from_secs(timeout_secs);
         // Use try_lock so daemon maintenance never blocks while a test is actively using a zygote.
         let fg = self
@@ -546,21 +735,28 @@ impl ManagedRoot {
         guard.prediction_enqueues = guard
             .prediction_enqueues
             .saturating_add(u64::try_from(predicted.len()).unwrap_or(u64::MAX));
-        let predicted_set: BTreeSet<String> = predicted.iter().cloned().collect();
-        let mut ordered = predicted;
-        ordered.extend(
-            affected_files
-                .into_iter()
-                .filter(|test_file| !predicted_set.contains(test_file)),
-        );
-        for test_file in ordered.into_iter().rev() {
+        let mut to_front: Vec<String> = Vec::with_capacity(predicted.len() + affected_files.len());
+        let mut to_front_set: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(predicted.len() + affected_files.len());
+        for test_file in predicted.into_iter().chain(affected_files) {
+            if to_front_set.contains(&test_file) {
+                continue;
+            }
             let Some(dep_hash) = guard.graph.dep_hash_for_test.get(&test_file) else {
                 continue;
             };
             if guard.cache.get_matching(&test_file, dep_hash).is_none()
                 && background_eligible_with_cache(guard, &test_file)
+                && to_front_set.insert(test_file.clone())
             {
-                guard.pending_queue.retain(|queued| queued != &test_file);
+                to_front.push(test_file);
+            }
+        }
+        if !to_front.is_empty() {
+            guard
+                .pending_queue
+                .retain(|queued| !to_front_set.contains(queued));
+            for test_file in to_front.into_iter().rev() {
                 guard.pending_queue.push_front(test_file);
             }
         }
@@ -720,19 +916,64 @@ impl ManagedRoot {
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
+        let env_paused =
+            std::env::var_os("TCTX_PAUSE_BACKGROUND").is_some_and(|value| value == "1");
+        if env_paused {
+            // When speculative background execution is paused, coalesce inotify bursts with an
+            // adaptive cooldown BEFORE locking state so `tctx-bg-runner` never hot-spins or
+            // starves foreground `test_status` / `test_run` calls.
+            let eps = self.recent_fs_events_per_sec();
+            let cooldown_ms = crate::pressure::effective_watcher_debounce_ms(eps, true);
+            if self.fs_wake_pending.load(Ordering::Acquire)
+                || self.fs_overflow.load(Ordering::Acquire)
+            {
+                let mut guard = self.lock_state();
+                guard.background_running = false;
+                self.drain_fs_events_locked(&mut guard);
+                self.maybe_safety_reconcile_locked(&mut guard);
+                self.sync_atomic_counters_locked(&guard);
+            } else if let Ok(mut guard) = self.state.try_lock() {
+                guard.background_running = false;
+                self.maybe_safety_reconcile_locked(&mut guard);
+                self.sync_atomic_counters_locked(&guard);
+            }
+            let deadline = Instant::now() + Duration::from_millis(cooldown_ms);
+            while !self.stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(50)));
+            }
+            return;
+        }
+
         // Always keep safety & environment reconciliation running on schedule even when
-        // background test execution is paused or deferred due to CPU load.
-        let max_load_ratio = {
+        // background test execution is deferred due to adaptive pressure.
+        let (max_load_ratio, has_queued_work) = {
             let mut guard = self.lock_state();
             self.drain_fs_events_locked(&mut guard);
             self.maybe_safety_reconcile_locked(&mut guard);
-            guard.spec.policy.background_max_load_ratio_percent
+            self.sync_atomic_counters_locked(&guard);
+            (
+                guard.spec.policy.background_max_load_ratio_percent,
+                !guard.pending_queue.is_empty() || !guard.pending_ruff_files.is_empty(),
+            )
         };
-        if !background_capacity_available(max_load_ratio) {
-            let mut guard = self.lock_state();
-            guard.background_runs_deferred_load =
-                guard.background_runs_deferred_load.saturating_add(1);
-            drop(self.wait_state_timeout(guard, Duration::from_millis(200)));
+        if has_queued_work && !background_capacity_available(max_load_ratio) {
+            let backoff_ms =
+                crate::pressure::background_defer_backoff_ms(crate::pressure::current_pressure_level());
+            {
+                let mut guard = self.lock_state();
+                guard.background_runs_deferred_load =
+                    guard.background_runs_deferred_load.saturating_add(1);
+                guard.background_running = false;
+                self.sync_atomic_counters_locked(&guard);
+            }
+            // Sleep unlocked in short slices so incoming inotify condvar notifies do not spin
+            // `background_step` while system pressure or foreground runs defer background work.
+            let deadline = Instant::now() + Duration::from_millis(backoff_ms);
+            while !self.stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(50)));
+            }
             return;
         }
         let mut batch: Vec<(String, String)>;
@@ -746,49 +987,104 @@ impl ManagedRoot {
             self.drain_fs_events_locked(&mut guard);
             // Perform periodic safety reconcile here on the background worker instead of blocking foreground queries
             self.maybe_safety_reconcile_locked(&mut guard);
+            self.sync_atomic_counters_locked(&guard);
             while guard.pending_queue.is_empty()
                 && guard.pending_ruff_files.is_empty()
                 && !self.stopped.load(Ordering::SeqCst)
             {
                 guard.background_running = false;
+                self.sync_atomic_counters_locked(&guard);
                 let prev_drained = guard.watch_events_drained;
                 guard = self.wait_state_timeout(guard, Duration::from_secs(2));
                 if !self.stopped.load(Ordering::SeqCst) {
                     self.drain_fs_events_locked(&mut guard);
                     if guard.watch_events_drained > prev_drained {
-                        // Only debounce when a real burst of FS events arrived
+                        // Adaptive coalescing debounce when a real burst of FS events arrived
+                        let eps = self.recent_fs_events_per_sec();
+                        let debounce_ms =
+                            crate::pressure::effective_watcher_debounce_ms(eps, false);
                         drop(guard);
-                        std::thread::sleep(Duration::from_millis(25));
+                        std::thread::sleep(Duration::from_millis(debounce_ms));
                         guard = self.lock_state();
                         self.drain_fs_events_locked(&mut guard);
                     }
-                    // Recheck 300s periodic safety & environment scan even while idle
+                    // Recheck adaptive periodic safety & environment scan even while idle
                     self.maybe_safety_reconcile_locked(&mut guard);
+                    self.sync_atomic_counters_locked(&guard);
                 }
             }
             if self.stopped.load(Ordering::SeqCst) {
                 return;
             }
-            let Some(permit) = GlobalBackgroundPermit::try_acquire() else {
+            let policy_max_load = guard.spec.policy.background_max_load_ratio_percent;
+            if !background_capacity_available(policy_max_load) {
+                let backoff_ms = crate::pressure::background_defer_backoff_ms(
+                    crate::pressure::current_pressure_level(),
+                );
+                if !std::env::var_os("TCTX_PAUSE_BACKGROUND").is_some_and(|v| v == "1") {
+                    guard.background_runs_deferred_load =
+                        guard.background_runs_deferred_load.saturating_add(1);
+                }
+                guard.background_running = false;
+                self.sync_atomic_counters_locked(&guard);
+                drop(guard);
+                let deadline = Instant::now() + Duration::from_millis(backoff_ms);
+                while !self.stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(rem.min(Duration::from_millis(50)));
+                }
+                return;
+            }
+            let Some(permit) = GlobalBackgroundPermit::try_acquire(policy_max_load) else {
+                let backoff_ms = crate::pressure::background_defer_backoff_ms(
+                    crate::pressure::current_pressure_level(),
+                );
                 guard.background_runs_deferred_load =
                     guard.background_runs_deferred_load.saturating_add(1);
-                drop(self.wait_state_timeout(guard, Duration::from_millis(150)));
+                self.sync_atomic_counters_locked(&guard);
+                drop(guard);
+                let deadline = Instant::now() + Duration::from_millis(backoff_ms);
+                while !self.stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(rem.min(Duration::from_millis(50)));
+                }
                 return;
             };
             _bg_permit = permit;
-            if !guard.pending_ruff_files.is_empty() {
-                let ruff_files: Vec<String> =
-                    std::mem::take(&mut guard.pending_ruff_files).into_iter().collect();
-                drop(guard);
-                self.ensure_ruff_cached_unlocked(&ruff_files);
-                self.condvar.notify_all();
-                guard = self.lock_state();
+            if !guard.pending_ruff_files.is_empty() && background_capacity_available(policy_max_load) {
+                let skip_heavy_bg_clippy = crate::pressure::adaptive_enabled()
+                    && crate::pressure::current_pressure_level()
+                        >= crate::pressure::PressureLevel::Elevated;
+                let mut ruff_files: Vec<String> = Vec::new();
+                let mut deferred_rs: BTreeSet<String> = BTreeSet::new();
+                for f in std::mem::take(&mut guard.pending_ruff_files) {
+                    if skip_heavy_bg_clippy && f.ends_with(".rs") {
+                        deferred_rs.insert(f);
+                    } else {
+                        ruff_files.push(f);
+                    }
+                }
+                guard.pending_ruff_files = deferred_rs;
+                if !ruff_files.is_empty() {
+                    drop(guard);
+                    self.ensure_ruff_cached_unlocked(&ruff_files);
+                    self.condvar.notify_all();
+                    guard = self.lock_state();
+                }
                 if guard.pending_queue.is_empty() {
                     guard.background_running = false;
+                    self.sync_atomic_counters_locked(&guard);
                     return;
                 }
             }
-            let max_batch = guard.spec.policy.background_batch_size.max(1);
+            let policy_batch = guard.spec.policy.background_batch_size.max(1);
+            let max_batch = if crate::pressure::adaptive_enabled()
+                && crate::pressure::current_pressure_level() >= crate::pressure::PressureLevel::Elevated
+            {
+                (policy_batch / 2).max(1)
+            } else {
+                policy_batch
+            };
             // Partial selection when queue is large to avoid sorting thousands of entries
             let mut sorted: Vec<String> = guard.pending_queue.drain(..).collect();
             let prediction_rank: std::collections::HashMap<String, usize> = guard
@@ -883,6 +1179,7 @@ impl ManagedRoot {
             }
             if selected.is_empty() {
                 guard.background_running = false;
+                self.sync_atomic_counters_locked(&guard);
                 if had_deferred_busy {
                     // Wait briefly on condvar while active foreground/background runs finish
                     // instead of spinning in a hot loop contending on the global permit.
@@ -892,6 +1189,7 @@ impl ManagedRoot {
             }
             guard.background_running = true;
             guard.background_batches = guard.background_batches.saturating_add(1);
+            self.sync_atomic_counters_locked(&guard);
             guard.background_resources = selected
                 .iter()
                 .flat_map(|(test_file, _)| {
@@ -956,6 +1254,7 @@ impl ManagedRoot {
                 Some("TEST_CANCELLED: background pytest was terminated".to_string());
             guard.background_running = !guard.pending_queue.is_empty();
             guard.background_resources.clear();
+            self.sync_atomic_counters_locked(&guard);
             self.condvar.notify_all();
             return;
         }
@@ -963,7 +1262,7 @@ impl ManagedRoot {
             records.shrink_to_fit();
             (records, raw)
         });
-        self.warm_environment_probes_unlocked();
+        self.warm_environment_probes_scoped_unlocked(ProbeScope::for_concrete_files(&files_only));
 
         {
             let mut guard = self.lock_state();
@@ -1029,12 +1328,25 @@ impl ManagedRoot {
                     unstable.insert(test_file.clone());
                 }
             }
-            for test_file in unstable.iter().rev() {
-                if background_eligible_with_cache(&guard, test_file)
-                    && !Self::test_touches_unreadable_file(&guard, test_file)
-                {
-                    guard.pending_queue.retain(|queued| queued != test_file);
-                    guard.pending_queue.push_front(test_file.clone());
+            if !unstable.is_empty() {
+                let mut requeue_list: Vec<String> = Vec::with_capacity(unstable.len());
+                let mut requeue_set: std::collections::HashSet<String> =
+                    std::collections::HashSet::with_capacity(unstable.len());
+                for test_file in unstable.iter().rev() {
+                    if background_eligible_with_cache(&guard, test_file)
+                        && !Self::test_touches_unreadable_file(&guard, test_file)
+                        && requeue_set.insert(test_file.clone())
+                    {
+                        requeue_list.push(test_file.clone());
+                    }
+                }
+                if !requeue_list.is_empty() {
+                    guard
+                        .pending_queue
+                        .retain(|queued| !requeue_set.contains(queued));
+                    for test_file in requeue_list {
+                        guard.pending_queue.push_front(test_file);
+                    }
                 }
             }
             match records_opt {
@@ -1073,6 +1385,7 @@ impl ManagedRoot {
                         guard.graph.recompute_edges();
                         let environment_hash = guard.graph.environment_hash.clone();
                         guard.graph.apply_environment_hash(environment_hash);
+                        self.sync_watcher_data_directives_locked(&guard);
                         for record in &mut records {
                             if let Some(dep_hash) =
                                 guard.graph.dep_hash_for_test.get(&record.test_file)
@@ -1115,6 +1428,7 @@ impl ManagedRoot {
             }
             guard.background_running = !guard.pending_queue.is_empty();
             guard.background_resources.clear();
+            self.sync_atomic_counters_locked(&guard);
             self.condvar.notify_all();
         }
         self.flush_cache_detached();
