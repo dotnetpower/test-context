@@ -4,32 +4,32 @@
 
 Across **8 independent daemon sessions** (320 paired observations) targeting the Python FastAPI service (`src/ai-service`) of [`aks-store-demo`](https://github.com/dotnetpower/aks-store-demo):
 
-Measured with the `v0.1.5` release build. Exact source-tree and binary hashes are
+Measured with the current `v0.1.5` hardened release build. Exact source-tree and binary hashes are
 recorded in [results.json](../benchmarks/results/aks-store-demo/results.json).
 
-- **Warm suite re-execution (`warm_suite`)**: **1,004.86 ms without TCTX** vs **0.75 ms with TCTX** (**1,338.93× speedup**, 95% CI **1,285.17–1,402.21×**; median **990.83 ms → 0.75 ms**).
-- **Post-edit speculative background run (`bg_speculative`)**: When a router (`src/ai-service/routers/description_generator.py`) is edited and the background worker verifies affected tests and Ruff rules while the developer or AI coding agent is reasoning, the subsequent `test_run` call takes **0.77 ms** (median **0.73 ms**) vs **1,005.01 ms** for direct `pytest` (**1,309.89× speedup**, 95% CI **1,262.39–1,358.09×**).
-- **Reverted edit Merkle cache hit (`merkle_revert`)**: Reverting a source edit back to a previously verified state hits the content-addressed SHA-256 Merkle `dep_hash` history in **0.80 ms** (median **0.78 ms**) vs **1,003.15 ms** (**1,251.59× speedup**, 95% CI **1,210.68–1,300.65×**).
-- **Immediate 0ms-delay leaf edit (`leaf_delta`)**: Calling `test_run` immediately (0 ms delay) after editing an isolated leaf helper skips 3 cached test files and runs only the 1 affected test file via the **Warm Pytest Fork Zygote (`os.fork()` with safe preloads, explicit plugin manifest, bounded output pipes, process-group cancellation, full runtime `sys.addaudithook` dynamic dependency capture, and source-stability verification)** in **110.41 ms** (median **108.38 ms**) vs **1,003.93 ms** (**9.09× speedup**, 95% CI **8.92–9.24×**).
-- **Impact analysis + Ruff pre-check (`affected_graph`)**: Querying affected tests and cached Ruff diagnostics via the in-memory Rust AST reverse dependency graph takes **0.62 ms** (median **0.59 ms**) vs **966.03 ms** for `pytest --collect-only` (**1,569.66× speedup**, 95% CI **1,505.63–1,655.55×**).
-- **Fixed mixed suite (`all`, 320 pairs)**: **996.60 ms off → 22.67 ms on** (**43.96× mean speedup**, 95% CI **43.12–44.66×**, and **1,306.26× median speedup** from **987.51 ms to 0.76 ms**).
+- **Warm suite re-execution (`warm_suite`)**: **1,125.77 ms without TCTX** vs **1.18 ms with TCTX** (**957.44× speedup**, 95% CI **613.12–1,362.80×**; median **1,019.51 ms → 0.81 ms**).
+- **Post-edit speculative background run (`bg_speculative`)**: When a router (`src/ai-service/routers/description_generator.py`) is edited and the background worker verifies affected tests and Ruff rules while the developer or AI coding agent is reasoning, the subsequent `test_run` call takes **1.19 ms** (median **0.86 ms**) vs **1,168.57 ms** for direct `pytest` (**980.98× speedup**, 95% CI **812.85–1,171.15×**).
+- **Reverted edit Merkle cache hit (`merkle_revert`)**: Reverting a source edit back to a previously verified state hits the content-addressed SHA-256 Merkle `dep_hash` history in **4.27 ms** (median **1.04 ms**) vs **1,141.21 ms** (**267.21× speedup**, 95% CI **141.37–627.02×**).
+- **Immediate 0ms-delay leaf edit (`leaf_delta`)**: Calling `test_run` immediately (0 ms delay) after editing an isolated leaf helper skips 3 cached test files and runs only the 1 affected test file via the **Warm Pytest Fork Zygote (`os.fork()` with content-addressed per-UID script bootstrap, safe preloads, explicit plugin manifest, reusable `select.poll()` bounded output pipes, process-group cancellation, full runtime `sys.addaudithook` dynamic dependency capture, and source-stability verification)** in **135.45 ms** (median **108.38 ms**) vs **1,156.31 ms** (**8.54× speedup**, 95% CI **6.88–9.89×**).
+- **Impact analysis + Ruff pre-check (`affected_graph`)**: Querying affected tests and cached Ruff diagnostics via the in-memory Rust AST reverse dependency graph takes **0.86 ms** (median **0.65 ms**) vs **1,096.90 ms** for `pytest --collect-only` (**1,274.04× speedup**, 95% CI **1,054.57–1,506.24×**).
+- **Fixed mixed suite (`all`, 320 pairs)**: **1,137.75 ms off → 28.59 ms on** (**39.80× mean speedup**, 95% CI **32.22–45.46×**, and **1,132.71× median speedup** from **1,013.69 ms to 0.89 ms**).
 
 ![Test execution and query latency and paired-session speedup](../benchmarks/results/aks-store-demo/latency-speedup.png)
 
 | Task | Pairs | TCTX off mean | TCTX on mean | Off median | On median | Speedup [95% CI] |
 |---|---:|---:|---:|---:|---:|---:|
-| Warm suite (`warm_suite`) | 64 | 1004.86 ms | 0.75 ms | 990.83 ms | 0.75 ms | 1338.93× [1285.17, 1402.21] |
-| Post-edit bg pre-run (`bg_speculative`) | 64 | 1005.01 ms | 0.77 ms | 994.68 ms | 0.73 ms | 1309.89× [1262.39, 1358.09] |
-| Reverted edit (`merkle_revert`) | 64 | 1003.15 ms | 0.80 ms | 998.74 ms | 0.78 ms | 1251.59× [1210.68, 1300.65] |
-| Immediate leaf delta (`leaf_delta`) | 64 | 1003.93 ms | 110.41 ms | 994.03 ms | 108.38 ms | 9.09× [8.92, 9.24] |
-| Impact query (`affected_graph`) | 64 | 966.03 ms | 0.62 ms | 960.28 ms | 0.59 ms | 1569.66× [1505.63, 1655.55] |
-| Fixed mixed suite (`all`) | 320 | 996.60 ms | 22.67 ms | 987.51 ms | 0.76 ms | 43.96× [43.12, 44.66] |
+| Warm suite (`warm_suite`) | 64 | 1125.77 ms | 1.18 ms | 1019.51 ms | 0.81 ms | 957.44× [613.12, 1362.80] |
+| Post-edit bg pre-run (`bg_speculative`) | 64 | 1168.57 ms | 1.19 ms | 1008.76 ms | 0.86 ms | 980.98× [812.85, 1171.15] |
+| Reverted edit (`merkle_revert`) | 64 | 1141.21 ms | 4.27 ms | 1023.49 ms | 1.04 ms | 267.21× [141.37, 627.02] |
+| Immediate leaf delta (`leaf_delta`) | 64 | 1156.31 ms | 135.45 ms | 1020.21 ms | 108.38 ms | 8.54× [6.88, 9.89] |
+| Impact query (`affected_graph`) | 64 | 1096.90 ms | 0.86 ms | 986.97 ms | 0.65 ms | 1274.04× [1054.57, 1506.24] |
+| Fixed mixed suite (`all`) | 320 | 1137.75 ms | 28.59 ms | 1013.69 ms | 0.89 ms | 39.80× [32.22, 45.46] |
 
 ## Cold Start Behavior
 
 ![Cold initial suite run](../benchmarks/results/aks-store-demo/cold-start.png)
 
-On a cold cache (first run in a brand-new daemon session with no cached `dep_hash` entries), TCTX performs Python/pytest/plugin environment fingerprinting, builds the AST graph, preloads the Warm Pytest Zygote parent, captures initial runtime data dependencies, and executes all 4 test files. In this run, the full safety setup averaged **1,178.05 ms** (median **1,124.04 ms**) vs **1,093.83 ms** (median **1,060.14 ms**) for direct `pytest` (+84 ms one-time startup overhead, amortized on the very next call). Cold-start results remain environment-sensitive; the sustained claim is the content-addressed reuse demonstrated by the paired warm and edit scenarios.
+On a cold cache (first run in a brand-new daemon session with no cached `dep_hash` entries), TCTX performs Python/pytest/plugin environment fingerprinting, builds the AST graph, preloads the Warm Pytest Zygote parent, captures initial runtime data dependencies, and executes all 4 test files. In this run, the full safety setup averaged **1,144.48 ms** (median **1,112.99 ms**) vs **1,034.04 ms** (median **1,025.77 ms**) for direct `pytest` (+110 ms one-time startup overhead, amortized on the very next call). Cold-start results remain environment-sensitive; the sustained claim is the content-addressed reuse demonstrated by the paired warm and edit scenarios.
 
 ## Cache-Disabled Execution Review
 

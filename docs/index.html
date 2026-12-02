@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Test Context (tctx) — Sub-Millisecond Polyglot AST Test Cache for AI Coding Agents</title>
+  <meta name="description" content="Local Rust accelerator for Python pytest, Rust cargo test, Frontend Vitest/Jest/Node, and Polyglot C/C++/C#/Protobuf AST dependency graphs, speculative background test runs, Ruff/ESLint/Biome/Clippy pre-checks, and sub-millisecond Merkle test caching for VS Code & GitHub Copilot.">
+  <meta property="og:title" content="Test Context (tctx) — Sub-Millisecond Polyglot AST Test Cache">
+  <meta property="og:description" content="39.8× mean / 1,132.7× median speedup on paired FastAPI pytest sessions, 7 native VS Code Language Model Tools, adaptive PSI pressure throttling, and hardened Warm Pytest Zygote.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://dotnetpower.github.io/test-context/">
+  <meta property="og:image" content="https://dotnetpower.github.io/test-context/assets/banner.png">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-badge">tx</span>
+        <span>Test Context (<code>tctx</code>)</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#tools">VS Code Tools</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="https://github.com/dotnetpower/test-context" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" style="border-top: none;">
+      <div class="container">
+        <div class="eyebrow-row">
+          <span class="pill accent">v0.1.5 · Rust 2024 Edition</span>
+          <span class="pill green">Python · Rust · Frontend · C/C++ · C# · Protobuf · GraphQL</span>
+          <span class="pill">Companion to <a href="https://dotnetpower.github.io/code-context/">code-context (cctx)</a></span>
+        </div>
+
+        <h1>Instant <span class="gradient-text">Polyglot AST Test Cache</span> for AI Coding Agents</h1>
+        <p class="hero-lead">
+          <code>tctx</code> maintains a live in-memory reverse dependency graph, computes semantic SHA-256 Merkle hashes
+          (<code>dep_hash</code>), pre-checks modified files with <strong>Ruff / ESLint / Biome / Clippy</strong>,
+          adapts concurrency to live CPU/memory/I/O pressure, and runs affected tests speculatively in the background —
+          turning second-long test waits into <strong>&lt;1&nbsp;ms</strong> verified cache hits inside VS Code and GitHub Copilot.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn primary" href="#quickstart">Install &amp; Quick Start</a>
+          <a class="btn" href="#benchmarks">Explore Benchmarks</a>
+          <a class="btn" href="https://github.com/dotnetpower/test-context" target="_blank" rel="noopener">View on GitHub</a>
+          <a class="btn" href="https://github.com/dotnetpower/test-context/releases" target="_blank" rel="noopener">Download VSIX</a>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-value green">0.81 ms</div>
+            <div class="kpi-label">Median warm cache hit (<strong>957×</strong> mean speedup vs <code>pytest</code>)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value accent">0.65 ms</div>
+            <div class="kpi-label">Median AST impact + Ruff query (<strong>1,274×</strong> vs <code>pytest --collect-only</code>)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">39.80×</div>
+            <div class="kpi-label">Mixed 320-pair mean speedup (<strong>1,132.7×</strong> median: 1,014 ms → 0.89 ms)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value accent">92.7%</div>
+            <div class="kpi-label">Copilot context token reduction (inline <code>&lt; 8 KB</code>, zero <code>/tmp</code> offload)</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="container">
+        <h2>Built for Speed, Soundness &amp; Production Resilience</h2>
+        <p class="section-sub">
+          Every cache hit is cryptographically bound to transitive source semantics, environment fingerprints,
+          runtime audit dependencies, and config files — with fail-closed guards against stale or partial states.
+        </p>
+
+        <div class="card-grid">
+          <article class="card">
+            <h3>Polyglot AST &amp; 2-Hop Barrel Tree-Shaking</h3>
+            <ul>
+              <li><strong>Python</strong>: <code>import</code> / relative imports, <code>conftest.py</code> fixture scoping, <code>TYPE_CHECKING</code> exclusion, zero-alloc <code>PyAliasSet</code>.</li>
+              <li><strong>Rust</strong>: <code>mod</code> / <code>#[path]</code>, nested <code>use</code> trees, <strong>2-hop <code>pub use</code> barrel tree-shaking</strong>, <code>include_str!</code>/<code>build.rs</code>.</li>
+              <li><strong>Frontend</strong>: ES/CJS/dynamic imports, <code>tsconfig</code> paths/extends, <code>package.json</code> <code>#imports</code>/<code>exports</code>, Vite <code>?raw</code>/<code>?worker</code>, SIMD CSS/SCSS, Next.js App Router.</li>
+              <li><strong>Bridges</strong>: <code>O(1)</code> PyO3/Maturin, WebAssembly, Full-Stack <code>/api/...</code> routes, React Context, C/C++, C#, Protobuf (<code>public</code>/<code>weak</code>), GraphQL.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <h3>Adaptive 4-Tier Pressure Control</h3>
+            <ul>
+              <li>Live Linux PSI (<code>cpu</code>/<code>io</code>/<code>memory</code>), <code>/proc/loadavg</code>, <code>/proc/meminfo</code>, and cgroup v2 sampling via singleflight lock.</li>
+              <li>Dynamic scaling of <code>CARGO_BUILD_JOBS</code>, parallel test workers, watcher debounce, and child niceness across <code>Normal</code> → <code>Elevated</code> → <code>High</code> → <code>Critical</code>.</li>
+              <li>Edit-churn quiescence protects multi-agent Cargo builds without adding latency to single-file saves.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <h3>Hardened Warm Pytest Zygote</h3>
+            <ul>
+              <li>Pre-imports safe heavy libraries (<code>fastapi</code>, <code>pydantic</code>, <code>numpy</code>, <code>sqlalchemy</code>) in a fork-verified single-threaded parent (<code>/proc/self/status</code> fail-closed).</li>
+              <li>Content-addressed per-UID <code>0600</code> script bootstrap permanently eliminates Linux 128 KiB <code>MAX_ARG_STRLEN</code> (<code>E2BIG</code>) failures.</li>
+              <li>Reusable <code>select.poll()</code> IPC, <code>PR_SET_PDEATHSIG</code>, <code>pid &gt; 1</code> killpg safety, non-finite/circular JSON sanitization, and POSIX 8-bit exit-code preservation.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <h3>Fail-Closed Cache, WAL &amp; Streaming Snapshots</h3>
+            <ul>
+              <li>64 KiB streaming <code>bincode</code> AST snapshots with full <code>u32</code> adjacency ID bounds verification on load.</li>
+              <li><code>O_NOFOLLOW</code> regular-file WAL/snapshot/metrics/<code>.gitignore</code> handling and stack-hex SHA-256 WAL checksums.</li>
+              <li>Automatic flaky-test quarantine, bounded <code>import_bundle</code> path/hash validation, and portable CI cache bundles (<code>cache-export</code> / <code>cache-import</code>).</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <h3>Pre-Flight Lints &amp; Auto-Remediation</h3>
+            <ul>
+              <li>Background content-addressed <code>ruff</code>, <code>eslint</code>, <code>biome</code>, and <code>cargo clippy --no-deps</code> diagnostics.</li>
+              <li>Boundary-safe, ambiguity-aware diagnostic file resolution across monorepos and nested sub-crates.</li>
+              <li>Pass <code>ruff_fix: true</code> (or <code>--ruff-fix</code>) to auto-remediate safe lint/import issues before running tests.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <h3>VS Code Native &amp; WSL Zero-Config UX</h3>
+            <ul>
+              <li>7 Native Language Model Tools with revision-cached Markdown status-bar hover dashboard and live daemon polling.</li>
+              <li>Automatic workspace root inference from target hints, <code>vscode-remote://</code> URIs, and Windows WSL UNC paths.</li>
+              <li>Smart git-dirty scoping in large repos (<code>&gt; 64</code> tests), culprit attribution, and JUnit XML / SARIF v2.1.0 export.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <div class="container">
+        <h2>System Architecture</h2>
+        <p class="section-sub">
+          A single shared Rust daemon serves VS Code Native tools, MCP clients, and drop-in CLI wrappers over a framed
+          Unix socket (or Windows WSL native bridge).
+        </p>
+
+        <svg class="architecture-svg" viewBox="0 0 980 300" role="img" aria-label="Test Context Architecture Diagram" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="gAccent" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#38bdf8" />
+              <stop offset="100%" stop-color="#818cf8" />
+            </linearGradient>
+            <linearGradient id="gGreen" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#34d399" />
+              <stop offset="100%" stop-color="#0284c7" />
+            </linearGradient>
+          </defs>
+          <!-- Top clients -->
+          <rect x="24" y="20" width="290" height="58" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" />
+          <text x="169" y="45" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="sans-serif">VS Code Native LM Tools</text>
+          <text x="169" y="64" text-anchor="middle" fill="#94a3b8" font-size="11.5" font-family="monospace">#tctxNativeRun · Affected · Graph · Status</text>
+
+          <rect x="345" y="20" width="290" height="58" rx="10" fill="#1e293b" stroke="#818cf8" stroke-width="1.5" />
+          <text x="490" y="45" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="sans-serif">Shared MCP Server</text>
+          <text x="490" y="64" text-anchor="middle" fill="#94a3b8" font-size="11.5" font-family="monospace">tctx shared-mcp (13 allowlisted tools)</text>
+
+          <rect x="666" y="20" width="290" height="58" rx="10" fill="#1e293b" stroke="#34d399" stroke-width="1.5" />
+          <text x="811" y="45" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="700" font-family="sans-serif">Drop-In CLI Wrappers</text>
+          <text x="811" y="64" text-anchor="middle" fill="#94a3b8" font-size="11.5" font-family="monospace">tctx pytest · cargo-test · vitest · jest</text>
+
+          <!-- Arrows down -->
+          <line x1="169" y1="78" x2="490" y2="112" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4 3" />
+          <line x1="490" y1="78" x2="490" y2="112" stroke="#818cf8" stroke-width="1.5" />
+          <line x1="811" y1="78" x2="490" y2="112" stroke="#34d399" stroke-width="1.5" stroke-dasharray="4 3" />
+
+          <!-- Daemon box -->
+          <rect x="24" y="114" width="932" height="166" rx="14" fill="#0f172a" stroke="url(#gAccent)" stroke-width="2" />
+          <text x="490" y="140" text-anchor="middle" fill="#f8fafc" font-size="15" font-weight="700" font-family="sans-serif">tctx Shared Rust Daemon · Unix Socket / WSL Native Bridge · 4-Tier Adaptive Pressure Controller</text>
+
+          <rect x="46" y="158" width="280" height="102" rx="10" fill="#15203d" stroke="rgba(148,163,184,0.3)" />
+          <text x="186" y="182" text-anchor="middle" fill="#38bdf8" font-size="13" font-weight="700" font-family="sans-serif">Polyglot AST Graph (u32)</text>
+          <text x="186" y="203" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-family="monospace">SIMD lexers · 2-hop barrel shake</text>
+          <text x="186" y="222" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-family="monospace">semantic_sha256 · dep_hash</text>
+          <text x="186" y="241" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="monospace">64 KiB streaming AST snapshot</text>
+
+          <rect x="350" y="158" width="280" height="102" rx="10" fill="#15203d" stroke="rgba(148,163,184,0.3)" />
+          <text x="490" y="182" text-anchor="middle" fill="#34d399" font-size="13" font-weight="700" font-family="sans-serif">Speculative Runner &amp; Zygote</text>
+          <text x="490" y="203" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-family="monospace">Singleflight · Fail-First delta</text>
+          <text x="490" y="222" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-family="monospace">Warm Fork Zygote · cargo demux</text>
+          <text x="490" y="241" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="monospace">Ruff · Clippy · ESLint · Biome</text>
+
+          <rect x="654" y="158" width="280" height="102" rx="10" fill="#15203d" stroke="rgba(148,163,184,0.3)" />
+          <text x="794" y="182" text-anchor="middle" fill="#a5b4fc" font-size="13" font-weight="700" font-family="sans-serif">WAL-Backed Merkle Cache</text>
+          <text x="794" y="203" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-family="monospace">O_NOFOLLOW · stack-hex SHA-256</text>
+          <text x="794" y="222" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-family="monospace">Flaky quarantine · O(1) memory</text>
+          <text x="794" y="241" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="monospace">JUnit · SARIF · CI cache bundles</text>
+        </svg>
+      </div>
+    </section>
+
+    <section id="benchmarks">
+      <div class="container">
+        <h2>Measured Performance</h2>
+        <p class="section-sub">
+          8 independent daemon sessions (<strong>320 paired observations</strong>) on
+          <a href="https://github.com/dotnetpower/aks-store-demo" target="_blank" rel="noopener">AKS Store Demo</a>
+          (<code>src/ai-service</code>) verified against the current release source-tree hash.
+          Raw artifacts: <a href="./assets/results.json">results.json</a> · <a href="./assets/summary.csv">summary.csv</a> ·
+          <a href="https://github.com/dotnetpower/test-context/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">Full methodology</a>.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Task (Python FastAPI Suite)</th>
+                <th class="num">Pairs</th>
+                <th class="num">TCTX Off Mean</th>
+                <th class="num">TCTX On Mean</th>
+                <th class="num">On Median</th>
+                <th class="num">Speedup [95% CI]</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Warm suite (<code>warm_suite</code>)</td>
+                <td class="num">64</td>
+                <td class="num">1,125.77 ms</td>
+                <td class="num highlight">1.18 ms</td>
+                <td class="num">0.81 ms</td>
+                <td class="num highlight">957.44× [613.12, 1362.80]</td>
+              </tr>
+              <tr>
+                <td>Post-edit background pre-run (<code>bg_speculative</code>)</td>
+                <td class="num">64</td>
+                <td class="num">1,168.57 ms</td>
+                <td class="num highlight">1.19 ms</td>
+                <td class="num">0.86 ms</td>
+                <td class="num highlight">980.98× [812.85, 1171.15]</td>
+              </tr>
+              <tr>
+                <td>Reverted edit Merkle hit (<code>merkle_revert</code>)</td>
+                <td class="num">64</td>
+                <td class="num">1,141.21 ms</td>
+                <td class="num highlight">4.27 ms</td>
+                <td class="num">1.04 ms</td>
+                <td class="num highlight">267.21× [141.37, 627.02]</td>
+              </tr>
+              <tr>
+                <td>Immediate 0ms-delay leaf edit (<code>leaf_delta</code>)</td>
+                <td class="num">64</td>
+                <td class="num">1,156.31 ms</td>
+                <td class="num highlight">135.45 ms</td>
+                <td class="num">108.38 ms</td>
+                <td class="num highlight">8.54× [6.88, 9.89]</td>
+              </tr>
+              <tr>
+                <td>Impact query + Ruff pre-check (<code>affected_graph</code>)</td>
+                <td class="num">64</td>
+                <td class="num">1,096.90 ms</td>
+                <td class="num highlight">0.86 ms</td>
+                <td class="num">0.65 ms</td>
+                <td class="num highlight">1,274.04× [1054.57, 1506.24]</td>
+              </tr>
+              <tr>
+                <td><strong>Fixed mixed suite (<code>all</code>)</strong></td>
+                <td class="num"><strong>320</strong></td>
+                <td class="num"><strong>1,137.75 ms</strong></td>
+                <td class="num highlight">28.59 ms</td>
+                <td class="num highlight">0.89 ms</td>
+                <td class="num highlight">39.80× [32.22, 45.46]</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Rust (<code>cargo test</code>) &amp; Enterprise Monorepo (9,042 files / 3,434 tests)</th>
+                <th class="num">Baseline</th>
+                <th class="num">With <code>tctx</code></th>
+                <th class="num">Improvement</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Enterprise monorepo cold AST load</td>
+                <td class="num">6,047.38 ms</td>
+                <td class="num highlight">670.33 ms</td>
+                <td class="num highlight">9.0× faster (-88.9%)</td>
+              </tr>
+              <tr>
+                <td>Core module reverse impact query (<code>67</code> affected tests)</td>
+                <td class="num">256.80 ms</td>
+                <td class="num highlight">5.17 ms</td>
+                <td class="num highlight">49.7× faster</td>
+              </tr>
+              <tr>
+                <td>Large impact response payload (<code>2,363</code> affected tests)</td>
+                <td class="num">1,400,000 B</td>
+                <td class="num highlight">5,320 B</td>
+                <td class="num highlight">263× smaller inline</td>
+              </tr>
+              <tr>
+                <td>4 Rust modules cold batch (<code>cargo test --lib</code> demux)</td>
+                <td class="num">~5,800 ms</td>
+                <td class="num highlight">1,254.64 ms</td>
+                <td class="num highlight">4.6× faster</td>
+              </tr>
+              <tr>
+                <td>6 Rust files (53 unit tests) warm cache hit</td>
+                <td class="num">6,606.00 ms</td>
+                <td class="num highlight">0.87 ms</td>
+                <td class="num highlight">7,593× speedup</td>
+              </tr>
+              <tr>
+                <td>Single Rust test node cached lookup</td>
+                <td class="num">1,254.64 ms</td>
+                <td class="num highlight">0.23 ms</td>
+                <td class="num highlight">5,455× speedup</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="chart-grid">
+          <figure class="figure-card">
+            <img src="./assets/latency-speedup.png" alt="Test execution and query latency and paired-session speedup with 95% confidence intervals" loading="lazy">
+            <figcaption>Paired-session latency and speedup across 320 observations on <code>aks-store-demo</code> (95% bootstrap CI).</figcaption>
+          </figure>
+          <figure class="figure-card">
+            <img src="./assets/cold-start.png" alt="Cold initial suite run latency comparison" loading="lazy">
+            <figcaption>Cold initial suite run (mean 1,144.48 ms vs 1,034.04 ms direct pytest; +110 ms one-time startup amortized on call #2).</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="tools">
+      <div class="container">
+        <h2>VS Code Native Language Model Tools</h2>
+        <p class="section-sub">
+          Installed via <code>dotnetpower.test-context-native</code> with automatic agent instructions
+          (<code>applyTo: "**"</code>) and seamless MCP fallback (<code>tctx shared-mcp</code>) for headless and subagent sessions.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Native Tool</th>
+                <th>MCP Equivalent</th>
+                <th>Role</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>#tctxNativeRun</code></td>
+                <td><code>test_run</code></td>
+                <td>Incremental <code>pytest</code> / <code>cargo test</code> / <code>vitest</code> / <code>jest</code> / <code>node --test</code> with <code>language_filter</code>, <code>ruff_fix</code>, and <code>&lt;1ms</code> cache hits.</td>
+              </tr>
+              <tr>
+                <td><code>#tctxNativeAffected</code></td>
+                <td><code>test_affected</code></td>
+                <td>Transitive impact discovery from modified files or <code>git diff</code>, ranked by dependency hops with live lint diagnostics.</td>
+              </tr>
+              <tr>
+                <td><code>#tctxNativeGraph</code></td>
+                <td><code>test_graph</code></td>
+                <td>Inspect direct imports, reverse importers, transitive dependencies, <code>conftest</code>/setup chains, bridges, and <code>dep_hash</code>.</td>
+              </tr>
+              <tr>
+                <td><code>#tctxNativeStatus</code></td>
+                <td><code>test_status</code></td>
+                <td>Non-blocking daemon health, pressure tier, indexed counts, cache telemetry, background queue, and Zygote RSS.</td>
+              </tr>
+              <tr>
+                <td><code>#tctxNativeSync</code></td>
+                <td><code>test_sync</code></td>
+                <td>Synchronize the AST dependency graph with disk and schedule background verification.</td>
+              </tr>
+              <tr>
+                <td><code>#tctxNativeInvalidate</code></td>
+                <td><code>test_invalidate</code></td>
+                <td>Invalidate cached test results for specific files or an entire workspace.</td>
+              </tr>
+              <tr>
+                <td><code>#tctxNativeWorkspaces</code></td>
+                <td><code>test_workspaces</code></td>
+                <td>List explicitly registered workspace roots, scopes, globs, and detected test commands.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="container">
+        <h2>Quick Start &amp; CLI Reference</h2>
+        <p class="section-sub">
+          Build once, start the local user daemon, register your repository, and accelerate both AI agents and local CLI workflows.
+        </p>
+
+        <pre><code># 1. Build and install tctx + user systemd service (or macOS LaunchAgent)
+git clone https://github.com/dotnetpower/test-context.git
+cd test-context
+./scripts/install.sh
+
+# 2. Register a Python, Rust, Frontend, or Polyglot workspace
+tctx --root /path/to/repo register
+
+# 3. Inspect daemon health, AST graph, affected tests, or lint diagnostics
+tctx --root /path/to/repo doctor
+tctx --root /path/to/repo status
+tctx --root /path/to/repo affected --file src/my_pkg/core.py
+tctx --root /path/to/repo graph src/my_pkg/core.py
+tctx --root /path/to/repo ruff --fix
+
+# 4. Run tests incrementally or via drop-in wrappers
+tctx --root /path/to/repo run --ruff-fix
+tctx --root /path/to/repo pytest -q
+tctx --root /path/to/repo cargo-test
+tctx --root /path/to/repo vitest
+tctx --root /path/to/repo jest
+
+# 5. Export JUnit/SARIF reports or share CI cache bundles
+tctx --root /path/to/repo run --report-format=sarif --report-out=results.sarif
+tctx --root /path/to/repo cache-export --out=tctx-cache.json
+tctx --root /path/to/repo cache-import --input=tctx-cache.json
+
+# 6. Install the VS Code Native Extension (Linux &amp; Windows WSL)
+./scripts/install-vscode-extension.sh</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>Test Context (<code>tctx</code>) · Built in Rust by <a href="https://github.com/dotnetpower" target="_blank" rel="noopener">dotnetpower</a> · MIT License</div>
+      <div>
+        <a href="https://github.com/dotnetpower/test-context" target="_blank" rel="noopener">Repository</a> ·
+        <a href="https://github.com/dotnetpower/test-context/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">Benchmarks</a> ·
+        <a href="https://dotnetpower.github.io/code-context/" target="_blank" rel="noopener">Code Context (cctx)</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

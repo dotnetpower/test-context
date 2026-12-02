@@ -1,0 +1,53 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "benchmarks/results/aks-store-demo/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Assemble static site artifact
+        run: |
+          mkdir -p _site/assets
+          cp docs/index.html _site/index.html
+          cp docs/style.css _site/style.css
+          cp docs/BENCHMARKS.md _site/BENCHMARKS.md
+          cp benchmarks/results/aks-store-demo/latency-speedup.png _site/assets/latency-speedup.png
+          cp benchmarks/results/aks-store-demo/latency-speedup.svg _site/assets/latency-speedup.svg
+          cp benchmarks/results/aks-store-demo/cold-start.png _site/assets/cold-start.png
+          cp benchmarks/results/aks-store-demo/cold-start.svg _site/assets/cold-start.svg
+          cp benchmarks/results/aks-store-demo/results.json _site/assets/results.json
+          cp benchmarks/results/aks-store-demo/summary.csv _site/assets/summary.csv
+          cp vscode-extension/resources/banner.png _site/assets/banner.png
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

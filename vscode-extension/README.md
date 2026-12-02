@@ -9,6 +9,7 @@ Publisher: **dotnetpower** (`dotnetpower.test-context-native`).
 
 ## Resources
 
+[Website & Docs](https://dotnetpower.github.io/test-context/) ·
 [Repository](https://github.com/dotnetpower/test-context) ·
 [Benchmark report](https://github.com/dotnetpower/test-context/blob/main/docs/BENCHMARKS.md) ·
 [Publishing guide](docs/PUBLISHING.md) ·
@@ -20,12 +21,12 @@ Across 8 independent daemon sessions (**320 paired observations**) on [AKS Store
 
 | Task | TCTX off (`pytest`) | TCTX on | Speedup [95% CI] |
 |---|---:|---:|---:|
-| Warm suite (`warm_suite`) | 1004.86 ms | **0.75 ms** (median 0.75 ms) | **1338.93×** [1285.17, 1402.21] |
-| Post-edit background pre-run (`bg_speculative`) | 1005.01 ms | **0.77 ms** (median 0.73 ms) | **1309.89×** [1262.39, 1358.09] |
-| Reverted edit Merkle hit (`merkle_revert`) | 1003.15 ms | **0.80 ms** (median 0.78 ms) | **1251.59×** [1210.68, 1300.65] |
-| Immediate 0ms-delay leaf edit (`leaf_delta`) | 1003.93 ms | **110.41 ms** (median 108.38 ms) | **9.09×** [8.92, 9.24] |
-| Impact query + Ruff pre-check (`affected_graph`) | 966.03 ms | **0.62 ms** (median 0.59 ms) | **1569.66×** [1505.63, 1655.55] |
-| Fixed mixed suite (`all`, 320 pairs) | 996.60 ms | **22.67 ms** (median 0.76 ms) | **43.96×** [43.12, 44.66] |
+| Warm suite (`warm_suite`) | 1,125.77 ms | **1.18 ms** (median **0.81 ms**) | **957.44×** [613.12, 1362.80] |
+| Post-edit background pre-run (`bg_speculative`) | 1,168.57 ms | **1.19 ms** (median **0.86 ms**) | **980.98×** [812.85, 1171.15] |
+| Reverted edit Merkle hit (`merkle_revert`) | 1,141.21 ms | **4.27 ms** (median **1.04 ms**) | **267.21×** [141.37, 627.02] |
+| Immediate 0ms-delay leaf edit (`leaf_delta`) | 1,156.31 ms | **135.45 ms** (median **108.38 ms**) | **8.54×** [6.88, 9.89] |
+| Impact query + Ruff pre-check (`affected_graph`) | 1,096.90 ms | **0.86 ms** (median **0.65 ms**) | **1,274.04×** [1054.57, 1506.24] |
+| Fixed mixed suite (`all`, 320 pairs) | 1,137.75 ms | **28.59 ms** (median **0.89 ms**) | **39.80×** [32.22, 45.46] |
 
 ![Test execution and query latency and paired-session speedup](resources/benchmark.png)
 
