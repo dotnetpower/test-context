@@ -21,6 +21,11 @@ pub struct MemoryPolicy {
     pub background_max_load_ratio_percent: usize,
     pub parallel_delta_enabled: bool,
     pub predictive_background_enabled: bool,
+    /// When true (or when `TCTX_RUST_STRICT_DYNAMIC_IO=1`), any Rust file or transitive
+    /// dependency calling dynamic filesystem/process APIs (`rust_dynamic_io`) marks dependent
+    /// Rust tests uncacheable. Defaults to `false` so standard Rust crates using `fs::read(p)`,
+    /// `Path::exists()`, or `Command::new()` remain cacheable against their Merkle `dep_hash`.
+    pub rust_strict_dynamic_io: bool,
 }
 
 impl Default for MemoryPolicy {
@@ -41,6 +46,7 @@ impl Default for MemoryPolicy {
             background_max_load_ratio_percent: 75,
             parallel_delta_enabled: true,
             predictive_background_enabled: true,
+            rust_strict_dynamic_io: false,
         }
     }
 }

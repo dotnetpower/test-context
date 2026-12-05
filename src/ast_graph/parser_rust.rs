@@ -403,6 +403,9 @@ pub fn is_valid_env_var_name(name: &str) -> bool {
 /// Parses a Rust source file (`.rs`) to extract `mod` declarations, `use` imports, `#[test]` / `#[tokio::test]` symbols,
 /// `#[ignore]` / `#[serial]` markers, `include_str!` / `include_bytes!` / `include!` data refs, and `env!` / `env::var` keys.
 pub(super) fn is_explicit_static_fixture_data_ref(clean_ref: &str) -> bool {
+    if clean_ref.contains(['{', '}', '>', '<', '|', ' ', '\t']) {
+        return false;
+    }
     clean_ref.ends_with(".snap")
         || clean_ref.ends_with(".golden")
         || clean_ref.ends_with(".proto")
@@ -415,18 +418,26 @@ pub(super) fn is_explicit_static_fixture_data_ref(clean_ref: &str) -> bool {
 }
 
 pub fn parse_rust_source(source: &str) -> ParsedPythonFile {
-    parse_rust_source_with_mode(source, true)
+    parse_rust_source_with_mode(source, true, true)
 }
 
 pub fn parse_rust_source_for_path(rel_path: &str, source: &str) -> ParsedPythonFile {
+    let is_build_script = rel_path == "build.rs"
+        || rel_path.ends_with("/build.rs")
+        || (!rel_path.contains("/src/")
+            && !rel_path.starts_with("src/")
+            && source.contains("fn main("));
     let is_dedicated_test_or_build = is_rust_integration_test_path(rel_path)
         || is_rust_common_test_helper(rel_path)
-        || rel_path == "build.rs"
-        || rel_path.ends_with("/build.rs");
-    parse_rust_source_with_mode(source, is_dedicated_test_or_build)
+        || is_build_script;
+    parse_rust_source_with_mode(source, is_dedicated_test_or_build, is_build_script)
 }
 
-pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_refs: bool) -> ParsedPythonFile {
+pub(super) fn parse_rust_source_with_mode(
+    source: &str,
+    capture_all_string_data_refs: bool,
+    is_build_script: bool,
+) -> ParsedPythonFile {
     let tokens = tokenize_rust(source);
     let mut imports = BTreeSet::new();
     let mut test_symbols = BTreeSet::new();
@@ -680,9 +691,9 @@ pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_
     }
 
     // Directly mark subprocess execution (`Command::new(...)` / aliased `Command`), cwd mutation
-    // (`set_current_dir`), and env-dependent OS dir helpers (`temp_dir`, `home_dir`, `current_exe`,
-    // `current_dir`) — including escaped function values (`let f = std::env::temp_dir; f()`) AND
-    // unaliased re-exports (`pub use std::env::temp_dir;`) — as untrackable!
+    // (`set_current_dir`), and env-dependent OS dir helpers (`home_dir`, `current_exe`,
+    // `current_dir`) as dynamic IO + dynamic env. `temp_dir` alone is the standard Rust pattern
+    // for isolated scratch directories and only requires `rust_dynamic_env` (tracking `TMPDIR`).
     if tokens.iter().enumerate().any(|(i, t)| match t {
         RsToken::Ident("Command")
             if matches!(tokens.get(i + 1), Some(RsToken::ColonColon))
@@ -690,7 +701,7 @@ pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_
         {
             true
         }
-        RsToken::Ident("set_current_dir" | "temp_dir" | "home_dir" | "current_exe" | "current_dir")
+        RsToken::Ident("set_current_dir" | "home_dir" | "current_exe" | "current_dir")
             if !matches!(tokens.get(i.saturating_sub(1)), Some(RsToken::Ident("fn") | RsToken::Dot)) =>
         {
             true
@@ -698,6 +709,11 @@ pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_
         _ => false,
     }) {
         defined_symbols.insert("rust_dynamic_io".to_string());
+        defined_symbols.insert("rust_dynamic_env".to_string());
+    } else if tokens.iter().enumerate().any(|(i, t)| {
+        matches!(t, RsToken::Ident("temp_dir"))
+            && !matches!(tokens.get(i.saturating_sub(1)), Some(RsToken::Ident("fn") | RsToken::Dot))
+    }) {
         defined_symbols.insert("rust_dynamic_env".to_string());
     }
     let uses_open_options = tokens.iter().enumerate().any(|(i, t)| match t {
@@ -713,6 +729,7 @@ pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_
         _ => false,
     });
     let mut handled_path_method_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut dynamic_rerun_directives: Vec<String> = Vec::new();
     let mut scan_in_use = false;
     for (idx, tok) in tokens.iter().enumerate() {
         match tok {
@@ -725,10 +742,11 @@ pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_
             _ => {}
         }
         if let RsToken::StringLit(lit) = tok {
-            if let Some(rerun) = lit
-                .trim()
-                .strip_prefix("cargo::rerun-if-changed=")
-                .or_else(|| lit.trim().strip_prefix("cargo:rerun-if-changed="))
+            if is_build_script
+                && let Some(rerun) = lit
+                    .trim()
+                    .strip_prefix("cargo::rerun-if-changed=")
+                    .or_else(|| lit.trim().strip_prefix("cargo:rerun-if-changed="))
             {
                 let clean = rerun
                     .trim()
@@ -736,9 +754,10 @@ pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_
                     .trim_end_matches('/')
                     .replace('\\', "/");
                 if clean.contains('{') || clean.contains('}') {
-                    // Dynamic formatted directive (`println!("cargo:rerun-if-changed={}", p)`):
-                    // runtime path cannot be statically determined, so fail closed.
-                    defined_symbols.insert("rust_dynamic_include".to_string());
+                    // Defer dynamic formatted directives until all static `rerun-if-changed`
+                    // directives in this file are collected so a dynamic child path like
+                    // `templates/{}` covered by static `templates` stays cacheable.
+                    dynamic_rerun_directives.push(clean);
                 } else if !clean.is_empty() {
                     data_refs.insert(clean);
                 }
@@ -948,6 +967,33 @@ pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_
             }
         }
     }
+    // Check deferred dynamic `cargo:rerun-if-changed=...{}` directives: if the static directory
+    // prefix before `{` (or any of its ancestors) is already covered by a static `rerun-if-changed`
+    // entry in `data_refs` (e.g. `templates/{}` alongside `templates`), it is soundly tracked!
+    for dyn_rerun in &dynamic_rerun_directives {
+        let brace_pos = dyn_rerun
+            .find(['{', '}'])
+            .unwrap_or(dyn_rerun.len());
+        let static_head = dyn_rerun[..brace_pos].trim_end_matches('/');
+        let mut covered = false;
+        if !static_head.is_empty() && !static_head.contains("..") {
+            let mut cur = static_head;
+            loop {
+                if data_refs.contains(cur) {
+                    covered = true;
+                    break;
+                }
+                match cur.rsplit_once('/') {
+                    Some((parent, _)) if !parent.is_empty() => cur = parent,
+                    _ => break,
+                }
+            }
+        }
+        if !covered {
+            defined_symbols.insert("rust_dynamic_include".to_string());
+        }
+    }
+
     if source.lines().any(|l| {
         let t = l.trim_start();
         (t.starts_with("///") || t.starts_with("//!")) && t.contains("```")
@@ -1416,9 +1462,24 @@ pub(super) fn parse_rust_source_with_mode(source: &str, capture_all_string_data_
                             defined_symbols.insert("rust_dynamic_include".to_string());
                         }
                         i += 14;
+                    } else if matches!(tokens.get(i + 3), Some(RsToken::Ident("concat")))
+                        && matches!(tokens.get(i + 4), Some(RsToken::Bang))
+                        && matches!(tokens.get(i + 5), Some(RsToken::LParen))
+                        && matches!(tokens.get(i + 6), Some(RsToken::Ident("env")))
+                        && matches!(tokens.get(i + 7), Some(RsToken::Bang))
+                        && matches!(tokens.get(i + 8), Some(RsToken::LParen))
+                        && matches!(
+                            tokens.get(i + 9),
+                            Some(RsToken::StringLit(s)) if s == "OUT_DIR"
+                        )
+                        && matches!(tokens.get(i + 10), Some(RsToken::RParen))
+                    {
+                        // Standard Rust `build.rs` codegen pattern (`include!(concat!(env!("OUT_DIR"), "/..."))`):
+                        // `build.rs` and its tracked inputs are already in the crate's dependency closure.
+                        defined_symbols.insert("rust_outdir_include".to_string());
+                        i += 11;
                     } else {
-                        // Dynamic/macro-computed include path (e.g. `include_str!(concat!(env!("OUT_DIR"), ...))`):
-                        // fail closed rather than silently missing the dependency.
+                        // Dynamic/macro-computed include path: fail closed rather than silently missing.
                         defined_symbols.insert("rust_dynamic_include".to_string());
                         i += 3;
                     }

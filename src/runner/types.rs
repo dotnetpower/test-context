@@ -137,7 +137,14 @@ pub(super) const BACKGROUND_DENY_MARKERS: &[&str] = &[
     "docker",
 ];
 
+pub(super) fn rust_background_paused() -> bool {
+    std::env::var_os("TCTX_PAUSE_RUST_BACKGROUND").is_some_and(|v| v == "1")
+}
+
 pub(super) fn background_eligible(spec: &Spec, graph: &DependencyGraph, test_file: &str) -> bool {
+    if test_file.ends_with(".rs") && rust_background_paused() {
+        return false;
+    }
     let Some(node) = graph.files.get(test_file) else {
         return false;
     };
@@ -198,7 +205,17 @@ pub(super) fn test_resource_keys(graph: &DependencyGraph, test_file: &str) -> BT
         })
         .collect();
     if test_file.ends_with(".rs") {
-        keys.insert("cargo_build".to_string());
+        let lock_key = if let Some(ws_root) = graph.workspace_root.as_deref() {
+            let crate_dir = crate::ast_graph::rust_crate_dir(test_file);
+            if crate_dir.is_empty() || is_cargo_workspace_root(ws_root) {
+                "cargo_build".to_string()
+            } else {
+                format!("cargo_build:{crate_dir}")
+            }
+        } else {
+            "cargo_build".to_string()
+        };
+        keys.insert(lock_key);
     } else if crate::ast_graph::is_frontend_source_path(test_file)
         && node
             .parsed

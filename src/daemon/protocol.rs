@@ -19,12 +19,7 @@ pub const LARGE_ROOT_FILE_THRESHOLD: usize = 5_000;
 pub(super) static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(super) fn configured_max_daemon_rss_bytes() -> u64 {
-    std::env::var("TCTX_MAX_RSS_MB")
-        .ok()
-        .and_then(|val| val.trim().parse::<u64>().ok())
-        .filter(|mb| (128..=16_384).contains(mb))
-        .and_then(|mb| mb.checked_mul(1024 * 1024))
-        .unwrap_or(MAX_DAEMON_RSS_BYTES)
+    crate::pressure::effective_max_daemon_rss_bytes()
 }
 
 pub(super) fn configured_max_resident_roots() -> usize {

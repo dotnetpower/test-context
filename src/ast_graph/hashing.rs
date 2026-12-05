@@ -39,6 +39,7 @@ impl DependencyGraph {
             last_env_ref_digest: String::new(),
             local_python_roots: BTreeSet::new(),
             cached_conventions: None,
+            rust_strict_dynamic_io: false,
             persisted_edges_valid: false,
             persisted_runtime_deps: None,
             provider_structure_dirty: false,
@@ -1129,11 +1130,18 @@ impl DependencyGraph {
                 (cfg_dir, prefix)
             })
             .collect();
+        let strict_rust_io = self.rust_strict_dynamic_io
+            || std::env::var_os("TCTX_RUST_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
         for (test_path, reachable_ids) in &self.transitive_dep_ids_for_test {
             // Note: `py_dynamic_import` is audited at runtime by Zygote's `sys.addaudithook`
             // (and non-Zygote runs already have `dynamic_dependencies_complete == false`), while
             // `py_dynamic_env` / `rust_dynamic_env` / `fe_dynamic_env` are tracked soundly by
             // hashing the complete sorted process environment into `dep_hash`.
+            // Standard Rust `rust_dynamic_io` calls (e.g. `fs::read_to_string(path)`, `Path::exists()`)
+            // are only treated as transitive cache blockers when `rust_strict_dynamic_io` is enabled,
+            // preventing a single shared utility module from disabling caching across an entire crate.
+            // `rust_dynamic_include` (computed compile-time includes) and `untrackable_data_ref_files`
+            // (gitignored/escaping/oversized explicit fixtures or build scripts) always fail closed.
             let has_untrackable_dep = reachable_ids.iter().any(|&dep_id| {
                 self.file_index_to_path
                     .get(dep_id as usize)
@@ -1142,8 +1150,9 @@ impl DependencyGraph {
                         self.untrackable_data_ref_files.contains(p.as_str())
                             || n.parsed.defined_symbols.iter().any(|s| {
                                 s == "fe_dynamic_import"
-                                    || s == "rust_dynamic_io"
                                     || s == "rust_dynamic_include"
+                                    || (strict_rust_io
+                                        && (s == "rust_dynamic_io" || s == "rust_outdir_include"))
                             })
                             || ((is_frontend_source_path(p) || is_stylesheet_path(p))
                                 && is_unresolved_code_rel_import(p, n))

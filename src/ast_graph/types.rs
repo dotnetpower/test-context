@@ -103,6 +103,10 @@ pub struct FileGraphInfo {
     pub fixtures_defined: Vec<String>,
     #[serde(default)]
     pub env_vars_referenced: Vec<String>,
+    #[serde(default)]
+    pub cacheable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untrackable_reasons: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +177,8 @@ pub struct DependencyGraph {
     pub last_env_ref_digest: String,
     pub local_python_roots: BTreeSet<String>,
     pub cached_conventions: Option<serde_json::Value>,
+    /// When true, `rust_dynamic_io` symbols transitively mark dependent Rust tests untrackable.
+    pub rust_strict_dynamic_io: bool,
     pub(super) persisted_edges_valid: bool,
     pub(super) persisted_runtime_deps: Option<BTreeMap<String, BTreeSet<String>>>,
     pub(super) provider_structure_dirty: bool,

@@ -18,6 +18,94 @@ const MCP_WORKERS: usize = 4;
 const MCP_MAX_TEXT_BYTES: usize = 12 * 1024;
 const MCP_TRIM_THRESHOLD_BYTES: usize = 256 * 1024;
 
+fn json_rpc_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct ActiveMcpCancelTracker {
+    active: Mutex<std::collections::HashMap<String, (PathBuf, String)>>,
+    early_cancelled: Mutex<HashSet<String>>,
+    seq: std::sync::atomic::AtomicU64,
+}
+
+impl ActiveMcpCancelTracker {
+    fn next_cancel_id(&self) -> String {
+        let n = self
+            .seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        format!("mcp-{}-{n}", std::process::id())
+    }
+
+    /// Registers an active `test_run` request. Returns `true` if the client already sent
+    /// `notifications/cancelled` for this request id before execution began.
+    fn register(&self, id_key: &str, root: &Path, cancel_id: &str) -> bool {
+        let mut early = self
+            .early_cancelled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if early.remove(id_key) {
+            return true;
+        }
+        drop(early);
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        active.insert(
+            id_key.to_string(),
+            (root.to_path_buf(), cancel_id.to_string()),
+        );
+        false
+    }
+
+    fn unregister(&self, id_key: &str) {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        active.remove(id_key);
+    }
+
+    /// Looks up `(root, cancel_id)` for an in-flight request id; if not yet registered, records it
+    /// in `early_cancelled` so it cancels immediately upon registration.
+    fn mark_cancelled(&self, id_key: &str) -> Option<(PathBuf, String)> {
+        let active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pair) = active.get(id_key).cloned() {
+            return Some(pair);
+        }
+        drop(active);
+        let mut early = self
+            .early_cancelled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if early.len() >= 256 {
+            early.clear();
+        }
+        early.insert(id_key.to_string());
+        None
+    }
+
+    fn cancel_all_in_flight(&self) {
+        let pairs: Vec<(PathBuf, String)> = {
+            let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            active.drain().map(|(_, v)| v).collect()
+        };
+        for (root, cancel_id) in pairs {
+            send_daemon_cancel(root, cancel_id);
+        }
+    }
+}
+
+fn send_daemon_cancel(root: PathBuf, cancel_id: String) {
+    let req = Request {
+        root: Some(root),
+        name: "test_cancel".to_string(),
+        arguments: json!({ "cancel_id": cancel_id }),
+        compact: true,
+    };
+    let _ = daemon::request_pooled_or_local(&req);
+}
+
 fn read_next_line_poll_fd(
     fd: std::os::fd::RawFd,
     pending: &mut Vec<u8>,
@@ -149,17 +237,19 @@ fn serve_inner<R: BufRead>(
     )));
     let output_broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let default_root = Arc::new(std::env::current_dir().ok());
+    let cancel_tracker = Arc::new(ActiveMcpCancelTracker::default());
 
     std::thread::scope(|scope| -> Result<()> {
         let (tx, rx) = sync_channel::<Value>(MCP_WORKERS * 4);
         let (ctrl_tx, ctrl_rx) = sync_channel::<Value>(16);
-        let (cancel_tx, cancel_rx) = sync_channel::<Value>(16);
+        let (cancel_tx, cancel_rx) = sync_channel::<Value>(32);
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..MCP_WORKERS {
             let rx_w = Arc::clone(&rx);
             let out_w = Arc::clone(&output);
             let broken_w = Arc::clone(&output_broken);
             let root_w = Arc::clone(&default_root);
+            let tracker_w = Arc::clone(&cancel_tracker);
             scope.spawn(move || {
                 use std::sync::atomic::Ordering;
                 loop {
@@ -176,7 +266,12 @@ fn serve_inner<R: BufRead>(
                     if broken_w.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Some(reply) = dispatch_with_root(parsed, root_w.as_ref().as_ref()) {
+                    if let Some(reply) = dispatch_with_context(
+                        parsed,
+                        root_w.as_ref().as_ref(),
+                        Some(&tracker_w),
+                        Some((&out_w, &broken_w)),
+                    ) {
                         let serialized = reply.to_string();
                         let large = serialized.len() >= MCP_TRIM_THRESHOLD_BYTES;
                         let write_err = {
@@ -224,16 +319,29 @@ fn serve_inner<R: BufRead>(
                 }
             });
         }
-        // Dedicated cancel worker isolated from both `test_run` and `test_status(load=true)`
+        // Dedicated cancel worker isolated from both `test_run` and `test_status(load=true)`:
+        // handles both explicit `test_cancel` tool calls AND MCP `notifications/cancelled`.
         {
             let out_w = Arc::clone(&output);
             let broken_w = Arc::clone(&output_broken);
             let root_w = Arc::clone(&default_root);
+            let tracker_w = Arc::clone(&cancel_tracker);
             scope.spawn(move || {
                 use std::sync::atomic::Ordering;
                 while let Ok(parsed) = cancel_rx.recv() {
                     if broken_w.load(Ordering::Acquire) {
                         return;
+                    }
+                    if parsed.get("method").and_then(Value::as_str)
+                        == Some("notifications/cancelled")
+                    {
+                        if let Some(req_id) = parsed.get("params").and_then(|p| p.get("requestId"))
+                            && let Some(id_key) = json_rpc_id_key(req_id)
+                            && let Some((root_str, cid)) = tracker_w.mark_cancelled(&id_key)
+                        {
+                            send_daemon_cancel(root_str, cid);
+                        }
+                        continue;
                     }
                     if let Some(reply) = dispatch_with_root(parsed, root_w.as_ref().as_ref()) {
                         let serialized = reply.to_string();
@@ -317,7 +425,12 @@ fn serve_inner<R: BufRead>(
                     continue;
                 }
             };
-            let is_tool_call = parsed.get("method").and_then(Value::as_str) == Some("tools/call");
+            let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+            if method == "notifications/cancelled" {
+                let _ = cancel_tx.try_send(parsed);
+                continue;
+            }
+            let is_tool_call = method == "tools/call";
             if is_tool_call {
                 let tool_name = parsed
                     .get("params")
@@ -365,6 +478,10 @@ fn serve_inner<R: BufRead>(
                 out.flush()?;
             }
         }
+        // On EOF / broken pipe (client disconnected or exited), cancel any still-running
+        // foreground `test_run` calls initiated by this MCP bridge so no zombie `cargo test`
+        // keeps holding `cargo_build` locks or consuming CPU.
+        cancel_tracker.cancel_all_in_flight();
         drop(tx);
         drop(ctrl_tx);
         drop(cancel_tx);
@@ -908,7 +1025,21 @@ fn truncate_utf8_str(s: &str, max_bytes: usize) -> String {
     format!("{}...", &s[..end])
 }
 
+type ProgressSink<'a, W> = (
+    &'a Arc<Mutex<std::io::BufWriter<W>>>,
+    &'a Arc<std::sync::atomic::AtomicBool>,
+);
+
 pub fn dispatch_with_root(request: Value, default_root: Option<&PathBuf>) -> Option<Value> {
+    dispatch_with_context::<std::io::Sink>(request, default_root, None, None)
+}
+
+fn dispatch_with_context<W: Write + Send>(
+    request: Value,
+    default_root: Option<&PathBuf>,
+    cancel_tracker: Option<&ActiveMcpCancelTracker>,
+    progress_sink: Option<ProgressSink<'_, W>>,
+) -> Option<Value> {
     if request["jsonrpc"] == "2.0" && request.get("id").is_some() && request.get("method").and_then(Value::as_str) == Some("tools/call") && request.get("params").and_then(|p| p.get("arguments")).is_some_and(|a| !a.is_object() && !a.is_null()) {
         return Some(json!({ "jsonrpc": "2.0", "id": request.get("id").cloned().unwrap_or(Value::Null), "error": { "code": -32602, "message": "MCP tool arguments must be a JSON object" } }));
     }
@@ -980,15 +1111,104 @@ pub fn dispatch_with_root(request: Value, default_root: Option<&PathBuf>) -> Opt
                 .unwrap_or_else(|| json!({}));
             normalize_mcp_arguments(name, &mut arguments);
             let root = resolve_tool_root(name, &mut arguments, default_root);
+            let progress_token = params
+                .get("_meta")
+                .and_then(|m| m.get("progressToken"))
+                .filter(|v| v.is_string() || v.is_number())
+                .cloned();
             match root {
                 Ok(resolved_root) => {
+                    let mut registered_id_key: Option<String> = None;
+                    let mut cancelled_before_start = false;
+                    if name == "test_run"
+                        && let Some(tracker) = cancel_tracker
+                        && let Some(id_key) = json_rpc_id_key(&id)
+                        && let Some(root_str) = resolved_root.as_deref()
+                    {
+                        let cid = arguments
+                            .get("cancel_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| {
+                                let auto_cid = tracker.next_cancel_id();
+                                if let Some(obj) = arguments.as_object_mut() {
+                                    obj.insert("cancel_id".into(), Value::String(auto_cid.clone()));
+                                }
+                                auto_cid
+                            });
+                        if tracker.register(&id_key, root_str, &cid) {
+                            cancelled_before_start = true;
+                        } else {
+                            registered_id_key = Some(id_key);
+                        }
+                    }
                     let req = Request {
                         root: resolved_root,
                         name: name.to_string(),
                         arguments,
                         compact: true,
                     };
-                    match daemon::request_pooled_or_local(&req) {
+                    let daemon_res = if cancelled_before_start {
+                        Err(invalid("TEST_CANCELLED: MCP request was cancelled before execution").into())
+                    } else if let Some(token) = progress_token
+                        && let Some((out_sink, broken_flag)) = progress_sink
+                        && matches!(name, "test_run" | "test_sync" | "test_affected" | "test_ruff")
+                    {
+                        // Emit periodic MCP `notifications/progress` heartbeats during long Rust
+                        // compilations so progress-aware clients reset their request timeout.
+                        let done_pair = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                        let done_bg = Arc::clone(&done_pair);
+                        let out_bg = Arc::clone(out_sink);
+                        let broken_bg = Arc::clone(broken_flag);
+                        let tool_label = name.to_string();
+                        std::thread::scope(|s| {
+                            s.spawn(move || {
+                                use std::sync::atomic::Ordering;
+                                let started = std::time::Instant::now();
+                                let (lock, cvar) = &*done_bg;
+                                let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                                while !*guard && !broken_bg.load(Ordering::Acquire) {
+                                    let (next_g, _) = cvar
+                                        .wait_timeout(guard, std::time::Duration::from_secs(10))
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    guard = next_g;
+                                    if *guard || broken_bg.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let elapsed = started.elapsed().as_secs();
+                                    let note = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "notifications/progress",
+                                        "params": {
+                                            "progressToken": token,
+                                            "progress": elapsed,
+                                            "message": format!("tctx running {tool_label} ({elapsed}s)")
+                                        }
+                                    })
+                                    .to_string();
+                                    if let Ok(mut out) = out_bg.lock()
+                                        && writeln!(out, "{note}").and_then(|()| out.flush()).is_err()
+                                    {
+                                        broken_bg.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            });
+                            let res = daemon::request_pooled_or_local(&req);
+                            let (lock, cvar) = &*done_pair;
+                            *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                            cvar.notify_all();
+                            res
+                        })
+                    } else {
+                        daemon::request_pooled_or_local(&req)
+                    };
+                    if let (Some(tracker), Some(id_key)) = (cancel_tracker, registered_id_key.as_deref()) {
+                        tracker.unregister(id_key);
+                    }
+                    match daemon_res {
                         Ok(val) => Ok(json!({
                             "content": [{
                                 "type": "text",

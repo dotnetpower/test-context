@@ -1407,7 +1407,11 @@ pub fn workspace_needs_unified_cargo_features(
             }
         }
     }
+    let strict_unified =
+        std::env::var_os("TCTX_CARGO_STRICT_UNIFIED").is_some_and(|v| v == "1");
     let mut pkgs_with_any_dep = 0usize;
+    let mut pkgs_with_explicit_feature_config = 0usize;
+    let mut has_direct_inter_pkg_dep = false;
     for base in selected_bases {
         let dir = if base == "." {
             workspace_root.to_path_buf()
@@ -1420,7 +1424,9 @@ pub fn workspace_needs_unified_cargo_features(
         let mut in_root = true;
         let mut in_deps = false;
         let mut in_dep_subtable = false;
+        let mut in_features_table = false;
         let mut this_pkg_has_dep = false;
+        let mut this_pkg_has_explicit_features = false;
         for raw in text.lines() {
             let line = strip_toml_comment_outside_quotes(raw).trim();
             if line.is_empty() {
@@ -1428,6 +1434,7 @@ pub fn workspace_needs_unified_cargo_features(
             }
             if let Some(h) = normalize_toml_table_header(line) {
                 in_root = false;
+                in_features_table = h == "[features]";
                 in_deps = matches!(
                     h.as_str(),
                     "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]"
@@ -1446,9 +1453,13 @@ pub fn workspace_needs_unified_cargo_features(
                 if let Some(ref d) = table_dep {
                     this_pkg_has_dep = true;
                     if selected_or_ws_alias_names.contains(d) {
-                        return true;
+                        has_direct_inter_pkg_dep = true;
                     }
                 }
+                continue;
+            }
+            if in_features_table && line.contains('=') {
+                this_pkg_has_explicit_features = true;
                 continue;
             }
             if in_root && let Some((k, v)) = split_toml_kv_outside_quotes(line) {
@@ -1474,30 +1485,40 @@ pub fn workspace_needs_unified_cargo_features(
                 };
                 if let Some(dep_key) = dep_seg {
                     this_pkg_has_dep = true;
+                    if k.contains("features") || v.contains("features") || v.contains("default-features") {
+                        this_pkg_has_explicit_features = true;
+                    }
                     if selected_or_ws_alias_names.contains(dep_key) {
-                        return true;
+                        has_direct_inter_pkg_dep = true;
                     }
                     if v.contains("package")
                         && selected_names
                             .iter()
                             .any(|n| v.contains(&format!("\"{n}\"")) || v.contains(&format!("'{n}'")))
                     {
-                        return true;
+                        has_direct_inter_pkg_dep = true;
                     }
                 }
                 continue;
             }
-            if in_dep_subtable
-                && let Some((k, v)) = line.split_once('=')
-                && k.trim() == "package"
-                && let Some(real_pkg) = unquote_toml_scalar(v)
-                && selected_names.contains(&real_pkg)
-            {
-                // Renamed table-form dependency `[dependencies.alias]\npackage = "b"`!
-                return true;
+            if in_dep_subtable && let Some((k, v)) = line.split_once('=') {
+                let kt = k.trim();
+                if matches!(kt, "features" | "default-features") {
+                    this_pkg_has_explicit_features = true;
+                }
+                if kt == "package"
+                    && let Some(real_pkg) = unquote_toml_scalar(v)
+                    && selected_names.contains(&real_pkg)
+                {
+                    // Renamed table-form dependency `[dependencies.alias]\npackage = "b"`!
+                    has_direct_inter_pkg_dep = true;
+                }
             }
             if in_deps && let Some((k, v)) = line.split_once('=') {
                 this_pkg_has_dep = true;
+                if v.contains("features") || v.contains("default-features") {
+                    this_pkg_has_explicit_features = true;
+                }
                 // Handle dotted inline keys (`alias.workspace = true`, `foo.features = [...]`)!
                 let dep_key = k
                     .trim()
@@ -1508,27 +1529,32 @@ pub fn workspace_needs_unified_cargo_features(
                     .trim_matches('"')
                     .trim_matches('\'');
                 if selected_or_ws_alias_names.contains(dep_key) {
-                    return true;
+                    has_direct_inter_pkg_dep = true;
                 }
                 if v.contains("package")
                     && selected_names
                         .iter()
                         .any(|n| v.contains(&format!("\"{n}\"")) || v.contains(&format!("'{n}'")))
                 {
-                    return true;
+                    has_direct_inter_pkg_dep = true;
                 }
             }
         }
         if this_pkg_has_dep {
             pkgs_with_any_dep += 1;
-            // Even 1 selected package having a dependency can transitively unify features onto
-            // another selected package (e.g. A -> C -> B where B has 0 dependencies)!
-            if pkgs_with_any_dep >= 1 {
-                return true;
-            }
+        }
+        if this_pkg_has_explicit_features {
+            pkgs_with_explicit_feature_config += 1;
+        }
+        if strict_unified && (has_direct_inter_pkg_dep || pkgs_with_any_dep >= 1) {
+            return true;
         }
     }
-    false
+    // Only force unified multi-package execution (which disables per-file caching and cross-crate
+    // `.rs` scoping) when packages actually declare feature toggles that can diverge under
+    // Cargo feature unification (e.g. direct inter-crate dependency + `[features]`/explicit dep
+    // features), rather than whenever any workspace crate has any ordinary dependency!
+    has_direct_inter_pkg_dep && pkgs_with_explicit_feature_config >= 1
 }
 
 /// Parses a `file://` or `path+file://` Cargo package URL (including `file://localhost/...` and

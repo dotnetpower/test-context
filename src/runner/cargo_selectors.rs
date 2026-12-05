@@ -89,7 +89,7 @@ pub(super) fn resolve_rust_file_mod_prefixes(
     let mut visited: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
     let mut stack: Vec<(String, Vec<String>, bool)> = vec![(norm_root.clone(), Vec::new(), true)];
     while let Some((cur_file, cur_prefix, is_crate_root)) = stack.pop() {
-        if visited.len() >= 256 {
+        if visited.len() >= 65_536 {
             dynamic = true;
             continue;
         }

@@ -59,6 +59,137 @@ pub(super) fn lint_label_for_diagnostics(diags: &[RuffDiagnostic]) -> &'static s
     }
 }
 
+/// Returns a deterministic canonical cache-partition key when `args` contains ONLY cacheable
+/// Cargo build/feature selection flags (`--features`/`-F`, `--all-features`,
+/// `--no-default-features`, `--release`, `--profile`, `--target`, `--locked`, `--offline`,
+/// `--frozen`). Returns `Some("")` for empty args, and `None` when any non-cacheable flag
+/// (e.g. `-- --nocapture`, `-- --ignored`, `--config`, unknown args) is present.
+pub(super) fn canonical_cacheable_rust_args_key(args: &[String]) -> Option<String> {
+    if args.is_empty() {
+        return Some(String::new());
+    }
+    let mut all_features = false;
+    let mut no_default_features = false;
+    let mut release = false;
+    let mut profile: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut features: BTreeSet<String> = BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if a == "--" {
+            // Any harness args after `--` (e.g. `--nocapture`, `--ignored`, `--exact`) bypass cache.
+            return None;
+        }
+        match a {
+            "--all-features" => {
+                all_features = true;
+                idx += 1;
+            }
+            "--no-default-features" => {
+                no_default_features = true;
+                idx += 1;
+            }
+            "--release" | "-r" => {
+                release = true;
+                idx += 1;
+            }
+            "--locked" | "--offline" | "--frozen" => {
+                idx += 1;
+            }
+            "-F" | "--features" => {
+                let val = args.get(idx + 1)?;
+                for tok in val.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+                    features.insert(tok.to_string());
+                }
+                idx += 2;
+            }
+            "--profile" => {
+                let val = args.get(idx + 1)?.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                profile = Some(val.to_string());
+                idx += 2;
+            }
+            "--target" => {
+                let val = args.get(idx + 1)?.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                target = Some(val.to_string());
+                idx += 2;
+            }
+            _ if a.starts_with("--features=") => {
+                let val = a.trim_start_matches("--features=");
+                for tok in val.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+                    features.insert(tok.to_string());
+                }
+                idx += 1;
+            }
+            _ if a.starts_with("-F") && a.len() > 2 => {
+                let val = &a[2..];
+                for tok in val.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+                    features.insert(tok.to_string());
+                }
+                idx += 1;
+            }
+            _ if a.starts_with("--profile=") => {
+                let val = a.trim_start_matches("--profile=").trim();
+                if val.is_empty() {
+                    return None;
+                }
+                profile = Some(val.to_string());
+                idx += 1;
+            }
+            _ if a.starts_with("--target=") => {
+                let val = a.trim_start_matches("--target=").trim();
+                if val.is_empty() {
+                    return None;
+                }
+                target = Some(val.to_string());
+                idx += 1;
+            }
+            _ => return None,
+        }
+    }
+    let mut out = String::new();
+    if all_features {
+        out.push_str("all_features=1\n");
+    }
+    if no_default_features {
+        out.push_str("no_default_features=1\n");
+    }
+    if release {
+        out.push_str("release=1\n");
+    }
+    if let Some(p) = profile {
+        out.push_str(&format!("profile={p}\n"));
+    }
+    if let Some(t) = target {
+        out.push_str(&format!("target={t}\n"));
+    }
+    if !features.is_empty() {
+        let joined: Vec<&str> = features.iter().map(String::as_str).collect();
+        out.push_str(&format!("features={}\n", joined.join(",")));
+    }
+    Some(out)
+}
+
+pub(super) fn effective_cache_dep_hash(
+    test_file: &str,
+    base_dep_hash: &str,
+    rust_args_cache_key: Option<&str>,
+) -> String {
+    if test_file.ends_with(".rs")
+        && let Some(key) = rust_args_cache_key
+        && !key.is_empty()
+    {
+        return sha256_hex(format!("{base_dep_hash}\0rust_args:{key}").as_bytes());
+    }
+    base_dep_hash.to_string()
+}
+
 pub(super) fn runner_label_for_targets(files: &[String]) -> &'static str {
     let mut saw_py = false;
     let mut saw_rs = false;
@@ -86,7 +217,7 @@ impl ManagedRoot {
     pub fn run_tests(&self, req: &TestRunRequest) -> Result<TestRunResponse> {
         self.refresh_cache_from_disk_if_changed();
         const MAX_STABILITY_RETRIES: u32 = 2;
-        const MAX_RETRYABLE_ATTEMPT: Duration = Duration::from_secs(60);
+        const MAX_RETRYABLE_ATTEMPT: Duration = Duration::from_secs(180);
         let mut attempt = 0;
         loop {
             let attempt_started = Instant::now();
@@ -206,6 +337,8 @@ impl ManagedRoot {
             .filter(|l| matches!(*l, "jest" | "vitest"));
         let mut fe_runner_overridden_files: BTreeSet<String> = BTreeSet::new();
         let mut rust_shared_target_files: BTreeSet<String> = BTreeSet::new();
+        let rust_args_cache_key = canonical_cacheable_rust_args_key(&req.pytest_args);
+        let mut extra_warnings: Vec<String> = Vec::new();
         let learn_invocation = !has_subfile_filter && req.pytest_args.is_empty();
 
         let mut _fg_resource_guard: Option<ForegroundResourceGuard<'_>> = None;
@@ -1114,66 +1247,6 @@ impl ManagedRoot {
                 }
             }
 
-            let requested_resources: BTreeSet<String> = target_test_files
-                .iter()
-                .flat_map(|test_file| test_resource_keys(&guard.graph, test_file).into_iter())
-                .collect();
-            let has_cargo_build = requested_resources.contains("cargo_build");
-            let wait_secs = crate::pressure::effective_resource_wait_secs(
-                has_cargo_build,
-                guard.spec.policy.pytest_timeout_secs,
-            );
-            let resource_deadline = Instant::now() + Duration::from_secs(wait_secs);
-            while (!requested_resources.is_disjoint(&guard.background_resources)
-                || requested_resources
-                    .iter()
-                    .any(|r| guard.foreground_resources.contains_key(r)))
-                && Instant::now() < resource_deadline
-                && !scoped_cancelled.load(Ordering::Acquire)
-            {
-                guard = self.wait_state_timeout(guard, Duration::from_millis(50));
-            }
-            if scoped_cancelled.load(Ordering::Acquire) {
-                return Err(invalid("TEST_CANCELLED: request cancelled while waiting for resources").into());
-            }
-            let busy_resources: Vec<String> = requested_resources
-                .iter()
-                .filter(|r| {
-                    guard.background_resources.contains(*r)
-                        || guard.foreground_resources.contains_key(*r)
-                })
-                .cloned()
-                .collect();
-            if !busy_resources.is_empty() {
-                let bg_held: Vec<String> = busy_resources
-                    .iter()
-                    .filter(|r| guard.background_resources.contains(*r))
-                    .cloned()
-                    .collect();
-                let fg_held: Vec<String> = busy_resources
-                    .iter()
-                    .filter(|r| guard.foreground_resources.contains_key(*r))
-                    .cloned()
-                    .collect();
-                let pressure_label = crate::pressure::current_pressure_level().as_str();
-                return Err(invalid(format!(
-                    "TEST_RESOURCE_BUSY resources={} waited_secs={wait_secs} pressure={pressure_label} bg_held=[{}] fg_held=[{}]",
-                    busy_resources.join(","),
-                    bg_held.join(","),
-                    fg_held.join(","),
-                ))
-                .into());
-            }
-            if !requested_resources.is_empty() {
-                for r in &requested_resources {
-                    *guard.foreground_resources.entry(r.clone()).or_insert(0) += 1;
-                }
-                _fg_resource_guard = Some(ForegroundResourceGuard {
-                    root: self,
-                    keys: requested_resources.into_iter().collect(),
-                });
-            }
-
             // Route collection-changing pytest overrides (`-o python_files=spec_*.py`,
             // `-opython_files=spec_*.py`, `PYTEST_ADDOPTS`, `-c ...`, `--doctest-modules`,
             // `--pyargs`, `--version`, etc.) through pytest's own discovery AFTER acquiring
@@ -1182,6 +1255,8 @@ impl ManagedRoot {
             // source-target expansion, checking probe cancellation before executing, reserving
             // resources for newly collected markers, and continuing to remaining Rust/FE/testless
             // Cargo targets when Python passes or exits 5!
+            // NOTE: Standard non-override runs defer resource lock acquisition until AFTER cache
+            // partitioning (Step 3) so 100% cache-hit requests NEVER block behind `cargo_build`!
             let may_run_direct_py = direct_py_mix.is_none()
                 && req.cargo_target.is_none()
                 && req.language_filter.as_deref().is_none_or(|l| l == "python");
@@ -1200,6 +1275,70 @@ impl ManagedRoot {
                 &norm_targets,
             );
             let has_non_py_work = has_non_py_target || has_testless_cargo_work;
+            if has_py_override {
+                let py_requested_resources: BTreeSet<String> = target_test_files
+                    .iter()
+                    .filter(|tf| tf.ends_with(".py"))
+                    .flat_map(|test_file| test_resource_keys(&guard.graph, test_file).into_iter())
+                    .collect();
+                if !py_requested_resources.is_empty() {
+                    let wait_secs = crate::pressure::effective_resource_wait_secs(
+                        false,
+                        guard.spec.policy.pytest_timeout_secs,
+                    );
+                    let resource_deadline = Instant::now() + Duration::from_secs(wait_secs);
+                    while (!py_requested_resources.is_disjoint(&guard.background_resources)
+                        || py_requested_resources
+                            .iter()
+                            .any(|r| guard.foreground_resources.contains_key(r)))
+                        && Instant::now() < resource_deadline
+                        && !scoped_cancelled.load(Ordering::Acquire)
+                    {
+                        guard = self.wait_state_timeout(guard, Duration::from_millis(50));
+                    }
+                    if scoped_cancelled.load(Ordering::Acquire) {
+                        return Err(
+                            invalid("TEST_CANCELLED: request cancelled while waiting for resources")
+                                .into(),
+                        );
+                    }
+                    let busy_resources: Vec<String> = py_requested_resources
+                        .iter()
+                        .filter(|r| {
+                            guard.background_resources.contains(*r)
+                                || guard.foreground_resources.contains_key(*r)
+                        })
+                        .cloned()
+                        .collect();
+                    if !busy_resources.is_empty() {
+                        let bg_held: Vec<String> = busy_resources
+                            .iter()
+                            .filter(|r| guard.background_resources.contains(*r))
+                            .cloned()
+                            .collect();
+                        let fg_held: Vec<String> = busy_resources
+                            .iter()
+                            .filter(|r| guard.foreground_resources.contains_key(*r))
+                            .cloned()
+                            .collect();
+                        let pressure_label = crate::pressure::current_pressure_level().as_str();
+                        return Err(invalid(format!(
+                            "TEST_RESOURCE_BUSY resources={} waited_secs={wait_secs} pressure={pressure_label} bg_held=[{}] fg_held=[{}]",
+                            busy_resources.join(","),
+                            bg_held.join(","),
+                            fg_held.join(","),
+                        ))
+                        .into());
+                    }
+                    for r in &py_requested_resources {
+                        *guard.foreground_resources.entry(r.clone()).or_insert(0) += 1;
+                    }
+                    _fg_resource_guard = Some(ForegroundResourceGuard {
+                        root: self,
+                        keys: py_requested_resources.into_iter().collect(),
+                    });
+                }
+            }
             if has_py_override {
                 let root_clone = guard.workspace.root.clone();
                 let timeout = Duration::from_secs(spec.policy.pytest_timeout_secs.max(1));
@@ -1745,9 +1884,16 @@ impl ManagedRoot {
 
             // 3. Partition targeted test files into Cached vs To-Execute
             for tf in &target_test_files {
-                let Some(dep_hash) = guard.graph.dep_hash_for_test_or_explicit(tf) else {
+                let Some(base_dep_hash) = guard.graph.dep_hash_for_test_or_explicit(tf) else {
                     continue;
                 };
+                let dep_hash = effective_cache_dep_hash(
+                    tf,
+                    &base_dep_hash,
+                    rust_args_cache_key.as_deref(),
+                );
+                let args_cacheable = req.pytest_args.is_empty()
+                    || (tf.ends_with(".rs") && rust_args_cache_key.is_some());
                 let is_unified_rs_bypass = rust_unified_workspace_mode && tf.ends_with(".rs");
                 let requested_nodeids: Vec<String> = if whole_file_covered.contains(tf) {
                     Vec::new()
@@ -1788,7 +1934,7 @@ impl ManagedRoot {
                     && Self::is_test_cacheable_in_graph(&guard, tf)
                     && req.k.is_none()
                     && req.mark.is_none()
-                    && req.pytest_args.is_empty()
+                    && args_cacheable
                     && !requested_nodeids.is_empty()
                     && is_node_cache_eligible
                     && let Some(record) = guard.cache.get_matching(tf, &dep_hash)
@@ -1932,6 +2078,111 @@ impl ManagedRoot {
                         continue;
                     }
                 }
+                // Rust `-k <pattern>` cache serving: when a Rust test file is already cached with
+                // complete `node_results`, serve matching libtest substring nodes directly from
+                // cache in <5ms instead of spawning `cargo test`!
+                if !req.no_cache
+                    && !is_unified_rs_bypass
+                    && !rust_shared_target_files.contains(tf)
+                    && Self::is_test_cacheable_in_graph(&guard, tf)
+                    && tf.ends_with(".rs")
+                    && req.mark.is_none()
+                    && args_cacheable
+                    && requested_nodeids.is_empty()
+                    && is_node_cache_eligible
+                    && let Some(k_pat) = req.k.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    && let Some(record) = guard.cache.get_matching(tf, &dep_hash)
+                    && record.dynamic_dependencies_complete
+                    && !record.node_results.is_empty()
+                {
+                    let tf_prefix = format!("{tf}::");
+                    let mut matched_nodes: Vec<&CachedNodeResult> = record
+                        .node_results
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            let k_sel = k.strip_prefix(tf_prefix.as_str()).unwrap_or(k.as_str());
+                            k_sel.contains(k_pat).then_some(v)
+                        })
+                        .collect();
+                    let qualified: Vec<(&str, TestOutcome)> = matched_nodes
+                        .iter()
+                        .filter_map(|n| {
+                            let s = n.nodeid.strip_prefix(tf_prefix.as_str())?;
+                            s.contains("::").then_some((s, n.outcome))
+                        })
+                        .collect();
+                    if !qualified.is_empty() {
+                        matched_nodes.retain(|n| {
+                            let Some(s) = n.nodeid.strip_prefix(tf_prefix.as_str()) else {
+                                return true;
+                            };
+                            if s.contains("::") {
+                                return true;
+                            }
+                            !qualified.iter().any(|&(q, q_out)| {
+                                q_out == n.outcome
+                                    && q.ends_with(s)
+                                    && q.len()
+                                        .checked_sub(s.len() + 2)
+                                        .and_then(|idx| q.as_bytes().get(idx..idx + 2))
+                                        == Some(b"::")
+                            })
+                        });
+                    }
+                    if !matched_nodes.is_empty()
+                        && ((record.outcome.is_green()
+                            && matched_nodes.iter().all(|n| n.outcome.is_green()))
+                            || !req.rerun_failed)
+                    {
+                        let mut passed = 0;
+                        let mut failed = 0;
+                        let mut skipped = 0;
+                        let mut errors = 0;
+                        let mut duration_ms = 0;
+                        let mut failed_nodeids = Vec::new();
+                        let mut node_snap: Vec<(String, TestOutcome)> = Vec::new();
+                        for node in matched_nodes {
+                            node_snap.push((node.nodeid.clone(), node.outcome));
+                            duration_ms += node.duration_ms;
+                            match node.outcome {
+                                TestOutcome::Passed => passed += 1,
+                                TestOutcome::Failed => {
+                                    failed += 1;
+                                    failed_nodeids.push(node.nodeid.clone());
+                                }
+                                TestOutcome::Skipped => skipped += 1,
+                                TestOutcome::Error => {
+                                    errors += 1;
+                                    failed_nodeids.push(node.nodeid.clone());
+                                }
+                            }
+                        }
+                        saved_ms = saved_ms.saturating_add(duration_ms.max(1));
+                        cached_watermarks.insert(tf.clone(), file_invalidation_stamp(&guard, tf));
+                        cached_node_snapshots.insert(tf.clone(), node_snap);
+                        cached_summaries.push(FileRunSummary {
+                            test_file: tf.clone(),
+                            dep_hash: record.dep_hash.clone(),
+                            outcome: if failed > 0 {
+                                TestOutcome::Failed
+                            } else if errors > 0 {
+                                TestOutcome::Error
+                            } else if passed > 0 {
+                                TestOutcome::Passed
+                            } else {
+                                TestOutcome::Skipped
+                            },
+                            source: format!("cached_node({})", record.source),
+                            passed,
+                            failed,
+                            skipped,
+                            errors,
+                            duration_ms: duration_ms.max(1),
+                            failed_nodeids,
+                        });
+                        continue;
+                    }
+                }
                 let can_use_cache = !req.no_cache
                     && !is_unified_rs_bypass
                     && !fe_runner_overridden_files.contains(tf)
@@ -1939,7 +2190,7 @@ impl ManagedRoot {
                     && Self::is_test_cacheable_in_graph(&guard, tf)
                     && req.k.is_none()
                     && req.mark.is_none()
-                    && req.pytest_args.is_empty()
+                    && args_cacheable
                     && requested_nodeids.is_empty();
 
                 if can_use_cache
@@ -1978,9 +2229,131 @@ impl ManagedRoot {
                 }
                 // Remove from background pending queue since we will run it right now
                 guard.pending_queue.retain(|p| p != tf);
-                guard.in_flight.insert(flight_key(tf, &dep_hash));
                 dep_hashes_for_exec.insert(tf.clone(), dep_hash);
                 to_execute.push(tf.clone());
+            }
+
+            // Acquire resource locks ONLY for tests/checks that will ACTUALLY execute (never for
+            // 100% cache-hit requests!), scoping independent Rust crates to their own lock key.
+            let mut needed_resources: BTreeSet<String> = to_execute
+                .iter()
+                .flat_map(|test_file| test_resource_keys(&guard.graph, test_file).into_iter())
+                .collect();
+            if !uncovered_rs_checks.is_empty()
+                || (rust_unified_workspace_mode
+                    && !to_execute.iter().any(|f| f.ends_with(".rs"))
+                    && !unified_rs_check_crates.is_empty())
+            {
+                if is_cargo_workspace_root(&guard.spec.root) {
+                    needed_resources.insert("cargo_build".to_string());
+                } else {
+                    for (cd, _) in &uncovered_rs_checks {
+                        if cd.is_empty() || cd == "." {
+                            needed_resources.insert("cargo_build".to_string());
+                        } else {
+                            needed_resources.insert(format!("cargo_build:{cd}"));
+                        }
+                    }
+                    for cd in &unified_rs_check_crates {
+                        if cd.is_empty() || cd == "." {
+                            needed_resources.insert("cargo_build".to_string());
+                        } else {
+                            needed_resources.insert(format!("cargo_build:{cd}"));
+                        }
+                    }
+                }
+            }
+            if let Some(ref existing) = _fg_resource_guard {
+                for held in &existing.keys {
+                    needed_resources.remove(held);
+                }
+            }
+            if !needed_resources.is_empty() {
+                let has_cargo_build = needed_resources
+                    .iter()
+                    .any(|r| r == "cargo_build" || r.starts_with("cargo_build:"));
+                let wait_secs = crate::pressure::effective_resource_wait_secs(
+                    has_cargo_build,
+                    guard.spec.policy.pytest_timeout_secs,
+                );
+                let resource_deadline = Instant::now() + Duration::from_secs(wait_secs);
+                let mut waited_for_resources = false;
+                while (!needed_resources.is_disjoint(&guard.background_resources)
+                    || needed_resources
+                        .iter()
+                        .any(|r| guard.foreground_resources.contains_key(r)))
+                    && Instant::now() < resource_deadline
+                    && !scoped_cancelled.load(Ordering::Acquire)
+                {
+                    waited_for_resources = true;
+                    guard = self.wait_state_timeout(guard, Duration::from_millis(50));
+                }
+                if scoped_cancelled.load(Ordering::Acquire) {
+                    return Err(
+                        invalid("TEST_CANCELLED: request cancelled while waiting for resources")
+                            .into(),
+                    );
+                }
+                let busy_resources: Vec<String> = needed_resources
+                    .iter()
+                    .filter(|r| {
+                        guard.background_resources.contains(*r)
+                            || guard.foreground_resources.contains_key(*r)
+                    })
+                    .cloned()
+                    .collect();
+                if !busy_resources.is_empty() {
+                    let bg_held: Vec<String> = busy_resources
+                        .iter()
+                        .filter(|r| guard.background_resources.contains(*r))
+                        .cloned()
+                        .collect();
+                    let fg_held: Vec<String> = busy_resources
+                        .iter()
+                        .filter(|r| guard.foreground_resources.contains_key(*r))
+                        .cloned()
+                        .collect();
+                    let pressure_label = crate::pressure::current_pressure_level().as_str();
+                    return Err(invalid(format!(
+                        "TEST_RESOURCE_BUSY resources={} waited_secs={wait_secs} pressure={pressure_label} bg_held=[{}] fg_held=[{}]",
+                        busy_resources.join(","),
+                        bg_held.join(","),
+                        fg_held.join(","),
+                    ))
+                    .into());
+                }
+                for r in &needed_resources {
+                    *guard.foreground_resources.entry(r.clone()).or_insert(0) += 1;
+                }
+                if let Some(ref mut existing) = _fg_resource_guard {
+                    existing.keys.extend(needed_resources);
+                } else {
+                    _fg_resource_guard = Some(ForegroundResourceGuard {
+                        root: self,
+                        keys: needed_resources.into_iter().collect(),
+                    });
+                }
+                if waited_for_resources {
+                    self.drain_fs_events_locked(&mut guard);
+                    Self::reconcile_live_files_locked(&mut guard, Some(&to_execute));
+                    for tf in &to_execute {
+                        if let Some(base_dh) = guard.graph.dep_hash_for_test_or_explicit(tf) {
+                            dep_hashes_for_exec.insert(
+                                tf.clone(),
+                                effective_cache_dep_hash(
+                                    tf,
+                                    &base_dh,
+                                    rust_args_cache_key.as_deref(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            for tf in &to_execute {
+                if let Some(dh) = dep_hashes_for_exec.get(tf) {
+                    guard.in_flight.insert(flight_key(tf, dh));
+                }
             }
 
             // Prioritize previously failed test files first (Fail-First scheduling), then faster files
@@ -2343,10 +2716,19 @@ impl ManagedRoot {
             // Update `dep_hashes_for_exec` ONLY for Rust tests that were NOT already unstable
             // due to non-lock edits and ONLY when `cargo test` created a brand-new `Cargo.lock`.
             if !existing_lock_modified && has_rs_exec {
-                for rec in &records {
+                for rec in &mut records {
                     if rec.test_file.ends_with(".rs")
                         && !non_lock_unstable.contains(&rec.test_file)
                     {
+                        if let Some(base_dh) =
+                            guard.graph.dep_hash_for_test_or_explicit(&rec.test_file)
+                        {
+                            rec.dep_hash = effective_cache_dep_hash(
+                                &rec.test_file,
+                                &base_dh,
+                                rust_args_cache_key.as_deref(),
+                            );
+                        }
                         dep_hashes_for_exec.insert(rec.test_file.clone(), rec.dep_hash.clone());
                     }
                 }
@@ -2354,8 +2736,17 @@ impl ManagedRoot {
             let mut unstable_set: BTreeSet<String> = dep_hashes_for_exec
                 .iter()
                 .filter(|(test_file, expected_hash)| {
-                    guard.graph.dep_hash_for_test_or_explicit(test_file).as_deref()
-                        != Some(expected_hash.as_str())
+                    let current_eff = guard
+                        .graph
+                        .dep_hash_for_test_or_explicit(test_file)
+                        .map(|dh| {
+                            effective_cache_dep_hash(
+                                test_file,
+                                &dh,
+                                rust_args_cache_key.as_deref(),
+                            )
+                        });
+                    current_eff.as_deref() != Some(expected_hash.as_str())
                         || Self::test_touches_unreadable_file(&guard, test_file)
                         || (existing_lock_modified && test_file.ends_with(".rs"))
                 })
@@ -2371,13 +2762,19 @@ impl ManagedRoot {
                     .get(&summary.test_file)
                     .copied()
                     .unwrap_or((0, 0));
+                let live_eff_dh = guard
+                    .graph
+                    .dep_hash_for_test_or_explicit(&summary.test_file)
+                    .map(|dh| {
+                        effective_cache_dep_hash(
+                            &summary.test_file,
+                            &dh,
+                            rust_args_cache_key.as_deref(),
+                        )
+                    });
                 let still_fresh = !graph_incomplete_after_exec
                     && live_wm == prev_wm
-                    && guard
-                        .graph
-                        .dep_hash_for_test_or_explicit(&summary.test_file)
-                        .as_deref()
-                        == Some(summary.dep_hash.as_str())
+                    && live_eff_dh.as_deref() == Some(summary.dep_hash.as_str())
                     && !Self::test_touches_unreadable_file(&guard, &summary.test_file)
                     && guard
                         .cache
@@ -2424,10 +2821,17 @@ impl ManagedRoot {
                 }
             }
 
-            let mut stable_records: Vec<CachedTestRecord> = records
-                .into_iter()
-                .filter(|rec| !unstable_set.contains(&rec.test_file))
-                .collect();
+            let mut stable_records: Vec<CachedTestRecord> = Vec::new();
+            let mut unstable_failures: Vec<CachedTestRecord> = Vec::new();
+            for rec in records {
+                if unstable_set.contains(&rec.test_file) {
+                    if !rec.outcome.is_green() && rec.outcome != TestOutcome::Skipped {
+                        unstable_failures.push(rec);
+                    }
+                } else {
+                    stable_records.push(rec);
+                }
+            }
             if !stable_records.is_empty() {
                 let mut runtime_changed = false;
                 let mut runtime_dep_modified_during_run = BTreeSet::new();
@@ -2468,7 +2872,11 @@ impl ManagedRoot {
                         if let Some(dep_hash) =
                             guard.graph.dep_hash_for_test_or_explicit(&record.test_file)
                         {
-                            record.dep_hash = dep_hash;
+                            record.dep_hash = effective_cache_dep_hash(
+                                &record.test_file,
+                                &dep_hash,
+                                rust_args_cache_key.as_deref(),
+                            );
                         }
                     }
                 }
@@ -2514,12 +2922,14 @@ impl ManagedRoot {
                         duration_ms: rec.duration_ms,
                         failed_nodeids: rec.failed_nodeids.clone(),
                     });
+                    let rec_args_cacheable = req.pytest_args.is_empty()
+                        || (rec.test_file.ends_with(".rs") && rust_args_cache_key.is_some());
                     if !has_subfile_filter
                         && !req.skip_cache_write
                         && !fe_runner_overridden_files.contains(&rec.test_file)
                         && !rust_shared_target_files.contains(&rec.test_file)
                         && Self::is_test_cacheable_in_graph(&guard, &rec.test_file)
-                        && req.pytest_args.is_empty()
+                        && rec_args_cacheable
                         && rec.dynamic_dependencies_complete
                         && !runtime_dep_untrackable.contains(&rec.test_file)
                         && !Self::was_invalidated_since(
@@ -2537,16 +2947,53 @@ impl ManagedRoot {
             if !unstable_set.is_empty() {
                 let unstable_list: Vec<String> = unstable_set.into_iter().collect();
                 // NEVER return `"passed"` when any requested test file was modified mid-run and
-                // left unverified: always fail explicitly so callers retry against the settled tree.
-                let _ = allow_partial_retry;
-                self.condvar.notify_all();
-                drop(guard);
-                self.flush_cache_detached();
-                return Err(invalid(format!(
-                    "SOURCE_CHANGED_DURING_TEST files={}; result discarded ({requeued} requeued for background); the file was edited while tests ran, retry once edits settle",
-                    unstable_list.join(",")
-                ))
-                .into());
+                // left unverified! However, if an unstable run ALREADY produced concrete failure
+                // or compile-error diagnostics, preserve and return those failures (without
+                // writing to the cache!) so agents see the actual failure instead of losing a
+                // multi-minute Rust build to `SOURCE_CHANGED_DURING_TEST`.
+                let any_observed_rust_failure = unstable_failures
+                    .iter()
+                    .any(|r| r.test_file.ends_with(".rs"))
+                    || executed_summaries.iter().any(|s| {
+                        s.test_file.ends_with(".rs")
+                            && !s.outcome.is_green()
+                            && s.outcome != TestOutcome::Skipped
+                    });
+                if any_observed_rust_failure {
+                    for rec in unstable_failures {
+                        if let Some(code) = rec.exit_code
+                            && code != 0
+                        {
+                            observed_runner_exit_code.get_or_insert(code);
+                        }
+                        executed_summaries.push(FileRunSummary {
+                            test_file: rec.test_file,
+                            dep_hash: rec.dep_hash,
+                            outcome: rec.outcome,
+                            source: "executed_stale_uncached".to_string(),
+                            passed: rec.passed,
+                            failed: rec.failed,
+                            skipped: rec.skipped,
+                            errors: rec.errors,
+                            duration_ms: rec.duration_ms,
+                            failed_nodeids: rec.failed_nodeids,
+                        });
+                    }
+                    extra_warnings.push(format!(
+                        "SOURCE_CHANGED_DURING_TEST files={}: source changed while tests ran; failure diagnostics preserved (results not cached)",
+                        unstable_list.join(",")
+                    ));
+                } else {
+                    let _ = allow_partial_retry;
+                    self.condvar.notify_all();
+                    drop(guard);
+                    self.flush_cache_detached();
+                    return Err(invalid(format!(
+                        "SOURCE_CHANGED_DURING_TEST files={}; result discarded ({requeued} requeued for background); the file was edited while tests ran, retry once edits settle",
+                        unstable_list.join(",")
+                    ))
+                    .into());
+                }
             }
             delta_stdout = raw_out;
             self.condvar.notify_all();
@@ -3326,7 +3773,8 @@ impl ManagedRoot {
         } else {
             Vec::new()
         };
-        let warnings_summary = extract_warnings_summary(&stdout_summary);
+        let mut warnings_summary = extract_warnings_summary(&stdout_summary);
+        warnings_summary.extend(extra_warnings);
 
         let dirty_for_failure: Vec<String> = if status == "failed" {
             git_dirty_files(&spec.root).unwrap_or_default()

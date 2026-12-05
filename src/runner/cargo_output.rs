@@ -157,16 +157,70 @@ pub(super) fn parse_cargo_test_output(
     stats
 }
 
+/// Extracts the most actionable diagnostic excerpt from Cargo output (`error[E...]`, `error:`,
+/// `could not compile`, or `aborting due to`) so leading `Compiling ...` / `warning: profiles ...`
+/// lines never truncate away the actual compiler error!
+pub(super) fn extract_cargo_error_excerpt(combined_out: &str, max_bytes: usize) -> String {
+    let trimmed = combined_out.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if let Some(err_idx) = lines.iter().position(|l| {
+        let t = l.trim_start();
+        t.starts_with("error[")
+            || t.starts_with("error:")
+            || t.contains("could not compile")
+            || t.contains("aborting due to")
+    }) {
+        let start = err_idx.saturating_sub(2);
+        let slice = lines[start..].join("\n");
+        if slice.len() <= max_bytes {
+            return slice;
+        }
+        return truncate_str(&slice, max_bytes);
+    }
+    // No explicit error marker found: prefer the tail (where failure/lock diagnostics appear)
+    // instead of the leading `Compiling ...` lines.
+    let mut start_byte = trimmed.len().saturating_sub(max_bytes);
+    while start_byte < trimmed.len() && !trimmed.is_char_boundary(start_byte) {
+        start_byte += 1;
+    }
+    if start_byte > 0 {
+        format!("...{}", &trimmed[start_byte..])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
 pub(super) fn demux_cargo_lib_output(
     combined_out: &str,
     lib_files: &[String],
     duration_ms: u64,
     overall_success: bool,
 ) -> BTreeMap<String, FileXmlStats> {
-    const MAX_PARSED_CASES: usize = 100_000;
-    let mut prefixes: Vec<(String, &str)> = lib_files
+    let pairs: Vec<(String, String)> = lib_files
         .iter()
-        .filter_map(|tf| rust_module_filter_for_file(tf).map(|pfx| (pfx, tf.as_str())))
+        .map(|tf| {
+            let pfx = rust_module_filter_for_file(tf).unwrap_or_default();
+            (tf.clone(), pfx)
+        })
+        .collect();
+    demux_cargo_lib_output_with_prefixes(combined_out, &pairs, duration_ms, overall_success)
+}
+
+pub(super) fn demux_cargo_lib_output_with_prefixes(
+    combined_out: &str,
+    lib_file_prefixes: &[(String, String)],
+    duration_ms: u64,
+    overall_success: bool,
+) -> BTreeMap<String, FileXmlStats> {
+    const MAX_PARSED_CASES: usize = 100_000;
+    let mut prefixes: Vec<(&str, &str)> = lib_file_prefixes
+        .iter()
+        .filter(|(_, pfx)| !pfx.is_empty())
+        .map(|(tf, pfx)| (pfx.as_str(), tf.as_str()))
         .collect();
     // Longest module prefix first so nested submodules (`engine::parser::`) match before parent (`engine::`)
     prefixes.sort_unstable_by_key(|(pfx, _)| std::cmp::Reverse(pfx.len()));
@@ -175,24 +229,24 @@ pub(super) fn demux_cargo_lib_output(
     let mut by_first_seg: std::collections::HashMap<&str, Vec<(&str, &str)>> =
         std::collections::HashMap::with_capacity(prefixes.len());
     let mut unbucketed: Vec<(&str, &str)> = Vec::new();
-    for (pfx, tf) in &prefixes {
+    for &(pfx, tf) in &prefixes {
         if let Some((first_seg, _)) = pfx.split_once("::") {
             by_first_seg
                 .entry(first_seg)
                 .or_default()
-                .push((pfx.as_str(), *tf));
+                .push((pfx, tf));
         } else {
-            unbucketed.push((pfx.as_str(), *tf));
+            unbucketed.push((pfx, tf));
         }
     }
-    let fallback_lib: Option<&str> = lib_files
+    let fallback_lib: Option<&str> = lib_file_prefixes
         .iter()
-        .find(|tf| tf.ends_with("src/lib.rs"))
-        .map(String::as_str);
+        .find(|(tf, pfx)| pfx.is_empty() || tf.ends_with("src/lib.rs"))
+        .map(|(tf, _)| tf.as_str());
 
     let mut raw_cases_by_file: std::collections::HashMap<&str, Vec<(&str, TestOutcome)>> =
-        std::collections::HashMap::with_capacity(lib_files.len());
-    for tf in lib_files {
+        std::collections::HashMap::with_capacity(lib_file_prefixes.len());
+    for (tf, _) in lib_file_prefixes {
         raw_cases_by_file.insert(tf.as_str(), Vec::new());
     }
 
@@ -250,7 +304,7 @@ pub(super) fn demux_cargo_lib_output(
     let mut snippet_cache: Option<String> = None;
     let mut result = BTreeMap::new();
 
-    for tf in lib_files {
+    for (tf, _) in lib_file_prefixes {
         let cases = raw_cases_by_file.remove(tf.as_str()).unwrap_or_default();
         let file_dur = (per_case_ms * (cases.len().max(1) as u64)).max(1);
         let mut stats = FileXmlStats {
@@ -326,7 +380,7 @@ pub(super) fn demux_cargo_lib_output(
             && stats.failed == 0
             && stats.skipped == 0
             && !overall_success
-            && (lib_files.len() == 1
+            && (lib_file_prefixes.len() == 1
                 || combined_out.contains(tf.as_str())
                 || combined_out.contains(crate_rel))
         {
@@ -350,7 +404,7 @@ pub(super) fn demux_cargo_lib_output(
             || combined_out.contains("SIGBUS")
             || combined_out.contains("SIGILL"));
     if !overall_success
-        && !lib_files.is_empty()
+        && !lib_file_prefixes.is_empty()
         && (abnormal_binary_termination
             || result
                 .values()
@@ -358,7 +412,7 @@ pub(super) fn demux_cargo_lib_output(
     {
         let is_compile_err =
             combined_out.contains("error[E") || combined_out.contains("could not compile");
-        for tf in lib_files {
+        for (tf, _) in lib_file_prefixes {
             if let Some(stats) = result.get_mut(tf)
                 && stats.failed == 0
                 && stats.errors == 0
@@ -456,18 +510,19 @@ pub(super) fn apply_cargo_exec_env(cmd: &mut Command, source_label: &str) {
     cmd.env_remove("TCTX_IDLE_TIMEOUT_SECS")
         .env_remove("TCTX_LARGE_ROOT_IDLE_TIMEOUT_SECS")
         .env_remove("TCTX_MAX_RESIDENT_ROOTS")
-        .env_remove("TCTX_MAX_RSS_MB");
+        .env_remove("TCTX_MAX_RSS_MB")
+        .env_remove("TCTX_PAUSE_BACKGROUND")
+        .env_remove("TCTX_PAUSE_RUST_BACKGROUND");
     let is_bg = source_label == "background";
     let active_fg = ACTIVE_FOREGROUND_RUNS.load(Ordering::Acquire);
     let jobs = crate::pressure::effective_cargo_build_jobs(is_bg, active_fg);
     if let Some(j) = jobs {
         cmd.env("CARGO_BUILD_JOBS", j.to_string());
     }
-    // Cap compiled Rust test-harness thread pools & Rayon thread pools under Elevated/High/Critical
-    // pressure or background runs so a single test binary cannot still spawn `nproc` threads.
-    let level = crate::pressure::current_pressure_level();
-    if is_bg || level >= crate::pressure::PressureLevel::Elevated {
-        let cap = jobs.unwrap_or_else(|| crate::pressure::effective_parallel_workers(4));
+    // Always bound compiled Rust test-harness & Rayon thread pools to the host-relative job budget
+    // (unless explicitly overridden by the caller) so a single test binary never spawns `nproc`
+    // threads and starves primary workloads.
+    if let Some(cap) = jobs {
         let thread_str = cap.max(1).to_string();
         if std::env::var_os("RUST_TEST_THREADS").is_none() {
             cmd.env("RUST_TEST_THREADS", &thread_str);

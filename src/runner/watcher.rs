@@ -1768,23 +1768,62 @@ impl ManagedRoot {
                 continue;
             }
             let mut buf = Vec::new();
-            buf.extend_from_slice(guard.graph.environment_hash.as_bytes());
+            // Rust tests depend on the non-Python toolchain/env hash (falling back to
+            // `environment_hash` only when unset), so unrelated `.venv`/Python env changes
+            // never cause false `SOURCE_CHANGED_DURING_TEST` aborts on Rust runs!
+            if !guard.graph.non_python_environment_hash.is_empty() {
+                buf.extend_from_slice(guard.graph.non_python_environment_hash.as_bytes());
+            } else {
+                buf.extend_from_slice(guard.graph.environment_hash.as_bytes());
+            }
             buf.push(0);
-            buf.extend_from_slice(guard.graph.non_python_environment_hash.as_bytes());
-            buf.push(0);
+            let tf_crate_dir = crate::ast_graph::rust_crate_dir(tf);
+            let mut relevant_crate_dirs: BTreeSet<String> = BTreeSet::new();
+            let mut cur_dir = tf_crate_dir;
+            loop {
+                relevant_crate_dirs.insert(cur_dir.clone());
+                if cur_dir.is_empty() {
+                    break;
+                }
+                cur_dir = cur_dir
+                    .rsplit_once('/')
+                    .map_or(String::new(), |(p, _)| p.to_string());
+            }
+            if let Some(ids) = guard.graph.transitive_dep_ids_for_test.get(tf) {
+                for &id in ids {
+                    if let Some(dep_path) = guard.graph.file_index_to_path.get(id as usize)
+                        && dep_path.ends_with(".rs")
+                    {
+                        relevant_crate_dirs.insert(crate::ast_graph::rust_crate_dir(dep_path));
+                    }
+                }
+            }
             for (cfg_path, cfg_sha) in &guard.graph.config_hashes {
                 if cfg_path == "Cargo.lock" || cfg_path.ends_with("/Cargo.lock") {
                     continue;
                 }
-                // Only include config files relevant to this Rust test (ignoring unrelated
-                // Python/Frontend/Go config edits while a Rust test is running).
+                // Only include Rust config files relevant to this test's crate, its ancestor
+                // workspace/config dirs, or its transitive Rust dependency crates — ignoring
+                // unrelated sibling crate `Cargo.toml` edits during parallel sessions.
                 let fname = Path::new(cfg_path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
-                if !(crate::workspace::RUST_CONFIG_FILES.contains(&fname)
-                    || crate::workspace::is_cargo_dot_config_rel(Path::new(cfg_path)))
-                {
+                let is_cargo_dot = crate::workspace::is_cargo_dot_config_rel(Path::new(cfg_path));
+                if !(crate::workspace::RUST_CONFIG_FILES.contains(&fname) || is_cargo_dot) {
+                    continue;
+                }
+                let cfg_dir = if is_cargo_dot {
+                    cfg_path
+                        .rsplit_once("/.cargo/")
+                        .map_or(String::new(), |(p, _)| p.to_string())
+                } else {
+                    Path::new(cfg_path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default()
+                };
+                if !relevant_crate_dirs.contains(&cfg_dir) {
                     continue;
                 }
                 buf.extend_from_slice(cfg_path.as_bytes());

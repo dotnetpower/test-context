@@ -693,10 +693,7 @@ impl Workspace {
         let mut total_path_bytes = 0usize;
         let mut metadata_source_bytes = 0usize;
 
-        let workers = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
-            .clamp(2, 8);
+        let workers = crate::pressure::effective_indexer_workers();
         let work_queue = std::sync::Mutex::new((stack, 0usize));
         let work_cvar = std::sync::Condvar::new();
         let results_acc: std::sync::Mutex<Vec<(PathBuf, usize, crate::ast_graph::FileStamp)>> =
@@ -810,6 +807,9 @@ impl Workspace {
                                         == Some(".cargo");
                                     if self.exclude_matcher.is_match(rel)
                                         || (!is_cargo_dir && self.is_gitignored_dir_prunable(rel))
+                                        || (self.default_excludes
+                                            && !is_cargo_dir
+                                            && path.join("CACHEDIR.TAG").is_file())
                                     {
                                         continue;
                                     }
@@ -1023,6 +1023,9 @@ impl Workspace {
                 }
                 if self.exclude_matcher.is_match(rel)
                     || (name != ".cargo" && self.is_gitignored_dir_prunable(rel))
+                    || (self.default_excludes
+                        && name != ".cargo"
+                        && path.join("CACHEDIR.TAG").is_file())
                 {
                     continue;
                 }

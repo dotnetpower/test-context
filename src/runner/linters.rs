@@ -320,6 +320,12 @@ pub(super) fn execute_clippy_check(
         apply_cargo_exec_env(&mut command, "lint");
         command.args(base_args);
         command.arg("clippy");
+        if !crate_dir.is_empty()
+            && is_cargo_workspace_root(&spec.root)
+            && let Some(pkg_name) = cargo_manifest_package_name(&workdir)
+        {
+            command.arg("-p").arg(pkg_name);
+        }
         command.arg("--all-targets");
         command.arg("--no-deps");
         command.arg("--quiet");
@@ -329,9 +335,14 @@ pub(super) fn execute_clippy_check(
             command.arg("--allow-staged");
         }
         command.arg("--message-format=json");
+        let clippy_timeout_secs = std::env::var("TCTX_CLIPPY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| (10..=600).contains(&s))
+            .unwrap_or_else(|| spec.policy.pytest_timeout_secs.clamp(60, 180));
         if let Ok(output) = run_command_with_timeout_tracked(
             &mut command,
-            Duration::from_secs(45),
+            Duration::from_secs(clippy_timeout_secs),
             4 * 1024 * 1024,
             None,
             active_pgids,

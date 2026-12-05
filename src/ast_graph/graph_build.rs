@@ -42,6 +42,8 @@ impl DependencyGraph {
     pub fn build_unindexed(workspace: &Workspace, policy: &MemoryPolicy) -> Result<Self> {
         let inventory = workspace.files_limited(policy)?;
         let mut graph = Self::new();
+        graph.rust_strict_dynamic_io = policy.rust_strict_dynamic_io
+            || std::env::var_os("TCTX_RUST_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
         for oversized in &inventory.skipped_oversized_paths {
             graph.unreadable_inventory_files.insert(oversized.clone());
         }
@@ -74,10 +76,7 @@ impl DependencyGraph {
         let mut parsed_fresh = 0usize;
 
         if inventory.files.len() >= 64 {
-            let workers = std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(4)
-                .clamp(2, 8);
+            let workers = crate::pressure::effective_indexer_workers();
             let chunk_size = inventory.files.len().div_ceil(workers);
             let patterns = &graph.test_file_patterns;
             let fn_patterns = &graph.test_function_patterns;
@@ -710,10 +709,7 @@ impl DependencyGraph {
                 })
                 .map(|(idx, (path, node))| (u32::try_from(idx).unwrap_or(u32::MAX), path, node))
                 .collect();
-            let workers = std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(4)
-                .clamp(2, 8);
+            let workers = crate::pressure::effective_indexer_workers();
             let chunk_size = entries.len().div_ceil(workers).max(1);
             let files_ref = &self.files;
             let mod_ref = &module_index;

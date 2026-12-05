@@ -1181,3 +1181,128 @@ fn junit_xml_unescapes_numeric_entities_and_clamps_non_finite_durations() {
     assert_eq!(clean_path_or_target("tests/a.py\nevil"), "");
     assert_eq!(clean_path_or_target("tests/a.py\n"), "tests/a.py");
 }
+
+#[test]
+fn cargo_error_excerpt_custom_path_demux_and_large_mod_tree_index() {
+    // 1. Error excerpt skips leading Compiling/warning noise and preserves real error[E...] lines.
+    let noisy = format!(
+        "{}\nwarning: profiles for the non root package will be ignored\nerror[E0308]: mismatched types\n  --> src/lib.rs:42:5\n   |\n42 |     \"bad\"\n   |     ^^^^^ expected `i32`, found `&str`\nerror: could not compile `demo` (lib test)\n",
+        "   Compiling dep_crate v0.1.0\n".repeat(40)
+    );
+    let excerpt = cargo_output::extract_cargo_error_excerpt(&noisy, 512);
+    assert!(
+        excerpt.contains("error[E0308]: mismatched types"),
+        "expected compiler error to be preserved: {excerpt}"
+    );
+    assert!(
+        !excerpt.starts_with("   Compiling dep_crate"),
+        "leading Compiling lines should be skipped: {excerpt}"
+    );
+
+    // 2. Custom `#[path]` prefix-aware demuxing attributes renamed module tests accurately.
+    let custom_pairs = vec![
+        ("src/real_impl.rs".to_string(), "aliased::".to_string()),
+        ("src/other.rs".to_string(), "other::".to_string()),
+    ];
+    let custom_out = "test aliased::tests::works ... ok\ntest other::tests::also_ok ... ok\n";
+    let custom_demux =
+        cargo_output::demux_cargo_lib_output_with_prefixes(custom_out, &custom_pairs, 20, true);
+    assert_eq!(custom_demux["src/real_impl.rs"].passed, 1);
+    assert_eq!(custom_demux["src/other.rs"].passed, 1);
+    assert!(
+        custom_demux["src/real_impl.rs"]
+            .node_results
+            .contains_key("src/real_impl.rs::aliased::tests::works")
+    );
+
+    // 3. Large crate (>256 modules) + `#[path]` resolves cleanly in both CrateModTreeCache and
+    //    resolve_rust_file_mod_prefixes without hitting the old 256-module ceiling.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"big_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let mut lib_rs = String::new();
+    for i in 0..300 {
+        lib_rs.push_str(&format!("pub mod m_{i};\n"));
+        std::fs::write(
+            tmp.path().join(format!("src/m_{i}.rs")),
+            format!("#[test]\nfn t_{i}() {{ assert_eq!({i}, {i}); }}\n"),
+        )
+        .unwrap();
+    }
+    lib_rs.push_str("#[path = \"custom_target.rs\"]\npub mod renamed_mod;\n");
+    std::fs::write(
+        tmp.path().join("src/custom_target.rs"),
+        "#[test]\nfn t_custom() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("src/lib.rs"), &lib_rs).unwrap();
+
+    let (pfxs, dyn_flag) =
+        cargo_selectors::resolve_rust_file_mod_prefixes(tmp.path(), "src/lib.rs", "src/m_299.rs");
+    assert!(!dyn_flag, "300-module crate must not trip traversal cap");
+    assert_eq!(pfxs, vec![vec!["m_299".to_string()]]);
+
+    let manifest = cargo_toml::parse_cargo_manifest_targets(tmp.path());
+    let mut cache = cargo_mods::CrateModTreeCache::default();
+    assert_eq!(
+        cache.resolve_child_target_ownership(tmp.path(), &manifest, "src/m_299.rs", None),
+        cargo_mods::RustTargetChildOwnership::UniqueLib("m_299::".to_string())
+    );
+    assert_eq!(
+        cache.resolve_child_target_ownership(tmp.path(), &manifest, "src/custom_target.rs", None),
+        cargo_mods::RustTargetChildOwnership::UniqueLib("renamed_mod::".to_string())
+    );
+    assert_eq!(
+        cache.resolve_child_target_ownership(tmp.path(), &manifest, "src/unmounted.rs", None),
+        cargo_mods::RustTargetChildOwnership::None
+    );
+
+    // 4. Canonical Rust build/feature arg cache key normalizes feature order and rejects harness flags.
+    let key1 = orchestrator::canonical_cacheable_rust_args_key(&[
+        "--features".to_string(),
+        "b,a".to_string(),
+        "--locked".to_string(),
+    ]);
+    let key2 = orchestrator::canonical_cacheable_rust_args_key(&[
+        "-F".to_string(),
+        "a".to_string(),
+        "--features=b".to_string(),
+    ]);
+    assert_eq!(key1, key2);
+    assert!(key1.as_deref().is_some_and(|k| k.contains("features=a,b")));
+    assert_eq!(
+        orchestrator::canonical_cacheable_rust_args_key(&[
+            "--".to_string(),
+            "--nocapture".to_string()
+        ]),
+        None
+    );
+
+    // 5. Directories carrying `CACHEDIR.TAG` (e.g. custom CARGO_TARGET_DIR pools) are auto-excluded.
+    let ws_tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws_tmp.path().join("src")).unwrap();
+    std::fs::write(ws_tmp.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::create_dir_all(ws_tmp.path().join("pools/p0/debug/build/out")).unwrap();
+    std::fs::write(
+        ws_tmp.path().join("pools/p0/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_tmp.path().join("pools/p0/debug/build/out/gen.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));\n",
+    )
+    .unwrap();
+    let ws = crate::workspace::Workspace::new(ws_tmp.path(), vec![], vec![]).unwrap();
+    let inv = ws.files_limited(&crate::policy::MemoryPolicy::default()).unwrap();
+    assert!(inv.files.iter().any(|p| p.ends_with("src/lib.rs")));
+    assert!(
+        !inv.files.iter().any(|p| p.to_string_lossy().contains("pools/p0")),
+        "CACHEDIR.TAG build pool must be excluded from workspace inventory: {:?}",
+        inv.files
+    );
+}

@@ -692,6 +692,10 @@ impl DependencyGraph {
             "data"
         }
         .to_string();
+        let untrackable_reasons = self.untrackable_reasons_for(&norm);
+        let cacheable = !self.discovery_budget_exceeded
+            && !self.untrackable_tests.contains(&norm)
+            && untrackable_reasons.is_empty();
         Some(FileGraphInfo {
             path: norm.clone(),
             language,
@@ -712,7 +716,55 @@ impl DependencyGraph {
             test_symbols: node.parsed.test_symbols.clone(),
             fixtures_defined: node.parsed.fixtures_defined.clone(),
             env_vars_referenced: node.parsed.env_vars_referenced.clone(),
+            cacheable,
+            untrackable_reasons,
         })
+    }
+
+    pub fn untrackable_reasons_for(&self, rel_path: &str) -> Vec<String> {
+        let mut reasons: Vec<String> = Vec::new();
+        if self.discovery_budget_exceeded {
+            reasons.push("workspace:discovery_budget_exceeded".to_string());
+        }
+        if !self.untrackable_tests.contains(rel_path) {
+            return reasons;
+        }
+        let strict_rust_io = self.rust_strict_dynamic_io
+            || std::env::var_os("TCTX_RUST_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
+        if let Some(ids) = self.transitive_dep_ids_for_test.get(rel_path) {
+            for &dep_id in ids {
+                if reasons.len() >= 10 {
+                    break;
+                }
+                let Some(p) = self.file_index_to_path.get(dep_id as usize) else {
+                    continue;
+                };
+                if self.untrackable_data_ref_files.contains(p.as_str()) {
+                    reasons.push(format!("{p}:untrackable_data_ref"));
+                }
+                if let Some(n) = self.files.get(p) {
+                    for sym in &n.parsed.defined_symbols {
+                        if sym == "fe_dynamic_import"
+                            || sym == "rust_dynamic_include"
+                            || (strict_rust_io
+                                && (sym == "rust_dynamic_io" || sym == "rust_outdir_include"))
+                        {
+                            reasons.push(format!("{p}:{sym}"));
+                            if reasons.len() >= 10 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if reasons.is_empty() {
+            reasons.push(format!("{rel_path}:untrackable_config_or_unresolved_import"));
+        }
+        reasons.sort();
+        reasons.dedup();
+        reasons.truncate(10);
+        reasons
     }
 
     pub fn is_conftest_used_by_test(&self, conftest_path: &str, test_path: &str) -> bool {

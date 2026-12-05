@@ -85,11 +85,12 @@ impl ManagedRoot {
         let mut pending_queue = VecDeque::new();
         let mut pending_ruff_files = BTreeSet::new();
         if spec.policy.background_enabled {
+            let pause_rust_bg = rust_background_paused();
             let dirty = expand_dirty_paths_for_graph(&graph, &dirty);
             for f in &dirty {
                 let norm = f.trim().trim_start_matches("./").replace('\\', "/");
                 if (norm.ends_with(".py")
-                    || norm.ends_with(".rs")
+                    || (!pause_rust_bg && norm.ends_with(".rs"))
                     || crate::ast_graph::is_frontend_source_path(&norm))
                     && graph.files.contains_key(&norm)
                 {
@@ -1052,17 +1053,23 @@ impl ManagedRoot {
             };
             _bg_permit = permit;
             if !guard.pending_ruff_files.is_empty() && background_capacity_available(policy_max_load) {
+                let pause_rust_bg = rust_background_paused();
                 let skip_heavy_bg_clippy = crate::pressure::adaptive_enabled()
                     && crate::pressure::current_pressure_level()
                         >= crate::pressure::PressureLevel::Elevated;
                 let mut ruff_files: Vec<String> = Vec::new();
                 let mut deferred_rs: BTreeSet<String> = BTreeSet::new();
                 for f in std::mem::take(&mut guard.pending_ruff_files) {
-                    if skip_heavy_bg_clippy && f.ends_with(".rs") {
-                        deferred_rs.insert(f);
-                    } else {
-                        ruff_files.push(f);
+                    if f.ends_with(".rs") {
+                        if pause_rust_bg {
+                            continue;
+                        }
+                        if skip_heavy_bg_clippy {
+                            deferred_rs.insert(f);
+                            continue;
+                        }
                     }
+                    ruff_files.push(f);
                 }
                 guard.pending_ruff_files = deferred_rs;
                 if !ruff_files.is_empty() {

@@ -239,11 +239,12 @@ impl DaemonHub {
             trim_allocator();
             current_mem = daemon_rss_bytes();
         }
-        // Under sustained memory pressure or Critical adaptive system pressure, evict additional
-        // idle roots until under budget (always keeping at least the most active root).
+        // Under sustained memory pressure, evict additional idle roots until under budget
+        // (always keeping at least the most active root). Never evict purely due to CPU load.
         let mut pressure_evicted = 0usize;
         let critical_pressure = crate::pressure::adaptive_enabled()
-            && crate::pressure::current_pressure_level() == crate::pressure::PressureLevel::Critical;
+            && crate::pressure::current_memory_pressure_level()
+                == crate::pressure::PressureLevel::Critical;
         while current_mem.is_some_and(|rss| rss > max_mem) || critical_pressure {
             let rss_over_budget = current_mem.is_some_and(|rss| rss > max_mem);
             let next_old = {

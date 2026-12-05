@@ -1,5 +1,269 @@
 use super::*;
 
+/// Returns true only when the original user request explicitly named `test_file` (or a `::node`
+/// inside it), as opposed to targeting a whole crate directory or workspace.
+fn orig_request_explicitly_named_file(orig_targets: &[String], test_file: &str) -> bool {
+    let norm_tf = test_file.trim().trim_start_matches("./").replace('\\', "/");
+    orig_targets.iter().any(|raw| {
+        let base = raw
+            .split("::")
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .replace('\\', "/");
+        base == norm_tf
+    })
+}
+
+fn parse_libtest_listed_names(stdout: &[u8]) -> Vec<String> {
+    let listed = String::from_utf8_lossy(stdout);
+    listed
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix(": test").map(ToOwned::to_owned))
+        .collect()
+}
+
+/// Splits `--exact` test name lists into argv-safe chunks (<= `max_bytes` total per invocation)
+/// so large crates (thousands of tests) never fail with OS `E2BIG` (`ARG_MAX`) errors.
+fn chunk_exact_test_names(names: &[String], max_bytes: usize) -> Vec<Vec<String>> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut cur_bytes = 0usize;
+    for name in names {
+        let item_bytes = name.len().saturating_add(1);
+        if !cur.is_empty() && cur_bytes.saturating_add(item_bytes) > max_bytes {
+            chunks.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur.push(name.clone());
+        cur_bytes = cur_bytes.saturating_add(item_bytes);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// Checks whether a precompiled Rust test binary can safely be executed directly without
+/// re-invoking `cargo test` (avoiding Cargo lock contention and manifest re-parsing).
+/// Falls back to `cargo test` whenever `.cargo/config` sets a runner/`[env]`, `build.rs` exists,
+/// or the test file references `CARGO_BIN_EXE_*` / `CARGO_TARGET_TMPDIR` / `CARGO_CRATE_NAME`.
+fn can_use_direct_rust_exe(
+    root: &Path,
+    crate_dir: &str,
+    workdir: &Path,
+    test_files: &[&str],
+) -> bool {
+    if cargo_config_disables_direct_exe(root, crate_dir) {
+        return false;
+    }
+    let build_rs_path = workdir.join("build.rs");
+    if build_rs_path.is_file() {
+        // Pure codegen `build.rs` scripts (no runtime link-path/env directives) produce binaries
+        // that execute identically without re-invoking `cargo test`.
+        let Ok(bytes) = std::fs::read(&build_rs_path) else {
+            return false;
+        };
+        let bsrc = String::from_utf8_lossy(&bytes);
+        if bsrc.contains("rustc-env")
+            || bsrc.contains("rustc-link-search")
+            || bsrc.contains("rustc-link-lib")
+            || bsrc.contains("rustc-link-arg")
+            || bsrc.contains("rustc-cdylib-link-arg")
+        {
+            return false;
+        }
+    }
+    if let Some(toml_text) = read_normalized_cargo_toml(workdir)
+        && (toml_text.contains("cdylib")
+            || toml_text.contains("dylib")
+            || toml_text.contains("build ="))
+    {
+        return false;
+    }
+    for tf in test_files {
+        let Ok(bytes) = std::fs::read(root.join(tf)) else {
+            return false;
+        };
+        let src = String::from_utf8_lossy(&bytes);
+        if src.contains("CARGO_BIN_EXE_")
+            || src.contains("CARGO_TARGET_TMPDIR")
+            || src.contains("CARGO_PRIMARY_PACKAGE")
+            || src.contains("CARGO_CRATE_NAME")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_direct_rust_exe_env(cmd: &mut Command, workdir: &Path, source_label: &str) {
+    apply_cargo_exec_env(cmd, source_label);
+    let abs_workdir = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    cmd.env("CARGO_MANIFEST_DIR", &abs_workdir);
+    cmd.env("CARGO_MANIFEST_PATH", abs_workdir.join("Cargo.toml"));
+    if let Some((pkg_name, pkg_ver)) = cargo_manifest_package_name_and_version(workdir) {
+        cmd.env("CARGO_PKG_NAME", &pkg_name);
+        if let Some(ver) = pkg_ver {
+            cmd.env("CARGO_PKG_VERSION", ver);
+        }
+    }
+}
+
+enum RustTargetListOutcome {
+    Listed(Vec<String>),
+    /// Compilation failed during `-- --list`; return a normal failed/error test record with the
+    /// real compiler diagnostic excerpt instead of aborting the RPC with a truncated stderr error.
+    CompileFailed {
+        excerpt: String,
+        duration_ms: u64,
+        exit_code: i32,
+    },
+}
+
+/// Lists all libtest test names for a `(crate_dir, target_cache_key)` target ONCE and caches the
+/// result for the entire batch. Prefers invoking the already-precompiled test binary directly with
+/// `--list` (~5ms, zero Cargo process or lock contention), falling back to `cargo test -- --list`.
+#[allow(clippy::too_many_arguments)]
+fn list_rust_target_tests(
+    cache: &mut BTreeMap<(String, String), Vec<String>>,
+    spec: &Spec,
+    crate_dir: &str,
+    target_cache_key: &str,
+    artifact_kind: Option<&RustArtifactKind>,
+    precompiled_executables: &BTreeMap<(String, RustArtifactKind), PathBuf>,
+    precompiled_ok: bool,
+    program: &str,
+    base_args: &[String],
+    cwd: &Path,
+    pkg_for_cwd: Option<&str>,
+    target_flag_args: &[String],
+    cargo_extra_args: &[String],
+    source_label: &str,
+    list_timeout: Duration,
+    active_pgid: Option<&AtomicI32>,
+    active_pgids: Option<&Mutex<BTreeSet<i32>>>,
+    context_label: &str,
+) -> Result<RustTargetListOutcome> {
+    const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
+    let cache_key = (crate_dir.to_string(), target_cache_key.to_string());
+    if let Some(cached) = cache.get(&cache_key) {
+        return Ok(RustTargetListOutcome::Listed(cached.clone()));
+    }
+
+    // Fast path: invoke the precompiled test binary directly with `--list`. `--list` only prints
+    // registered test names without running any test body, so Cargo's runtime env is unnecessary.
+    if let Some(kind) = artifact_kind
+        && let Some(exe_path) = precompiled_executables.get(&(crate_dir.to_string(), kind.clone()))
+        && exe_path.is_file()
+        && !cargo_config_disables_direct_exe(&spec.root, crate_dir)
+    {
+        let mut direct_cmd = Command::new(exe_path);
+        direct_cmd.current_dir(cwd);
+        apply_cargo_exec_env(&mut direct_cmd, source_label);
+        direct_cmd.arg("--list");
+        if let Ok(out) = run_command_with_timeout_tracked(
+            &mut direct_cmd,
+            list_timeout,
+            MAX_LIST_BYTES,
+            active_pgid,
+            active_pgids,
+        ) {
+            if out.cancelled {
+                return Err(invalid(
+                    "TEST_CANCELLED: cargo test --list child process group was terminated",
+                )
+                .into());
+            }
+            if !out.timed_out && out.status.success() && out.stdout.len() < MAX_LIST_BYTES {
+                let names = parse_libtest_listed_names(&out.stdout);
+                cache.insert(cache_key, names.clone());
+                return Ok(RustTargetListOutcome::Listed(names));
+            }
+        }
+    }
+
+    // Fallback: invoke `cargo test <target> -- --list`.
+    let mut list_cmd = Command::new(program);
+    list_cmd.current_dir(cwd);
+    apply_cargo_exec_env(&mut list_cmd, source_label);
+    list_cmd.args(base_args);
+    list_cmd.arg("test");
+    if let Some(pn) = pkg_for_cwd {
+        list_cmd.arg("-p").arg(pn);
+    }
+    for tfa in target_flag_args {
+        list_cmd.arg(tfa);
+    }
+    for arg in cargo_extra_args {
+        list_cmd.arg(arg);
+    }
+    list_cmd.arg("--").arg("--list");
+    let effective_timeout = if precompiled_ok {
+        list_timeout
+    } else {
+        cargo_compile_timeout_for(spec)
+    };
+    let list_out = run_command_with_timeout_tracked(
+        &mut list_cmd,
+        effective_timeout,
+        MAX_LIST_BYTES,
+        active_pgid,
+        active_pgids,
+    )?;
+    if list_out.cancelled {
+        return Err(
+            invalid("TEST_CANCELLED: cargo test --list child process group was terminated").into(),
+        );
+    }
+    if list_out.timed_out {
+        return Err(invalid(format!(
+            "cargo test --list timed out after {}s while scoping {context_label}",
+            effective_timeout.as_secs()
+        ))
+        .into());
+    }
+    if !list_out.status.success() {
+        let stdout_str = String::from_utf8_lossy(&list_out.stdout);
+        let stderr_str = String::from_utf8_lossy(&list_out.stderr);
+        let combined = match (stdout_str.trim().is_empty(), stderr_str.trim().is_empty()) {
+            (true, _) => stderr_str.to_string(),
+            (_, true) => stdout_str.to_string(),
+            (false, false) => format!("{}\n{}", stdout_str.trim(), stderr_str.trim()),
+        };
+        let excerpt = extract_cargo_error_excerpt(&combined, 4096);
+        let is_compile_err = combined.contains("error[E")
+            || combined.contains("could not compile")
+            || combined.contains("aborting due to");
+        if is_compile_err {
+            return Ok(RustTargetListOutcome::CompileFailed {
+                excerpt,
+                duration_ms: list_out.duration_ms.max(1),
+                exit_code: list_out.status.code().filter(|&c| c != 0).unwrap_or(101),
+            });
+        }
+        return Err(invalid(format!(
+            "cargo test --list failed while scoping {context_label}: {}",
+            truncate_str(&excerpt, 2048)
+        ))
+        .into());
+    }
+    if list_out.stdout.len() >= MAX_LIST_BYTES {
+        return Err(invalid(format!(
+            "cargo test --list output exceeded {MAX_LIST_BYTES} bytes while scoping {context_label}"
+        ))
+        .into());
+    }
+    let names = parse_libtest_listed_names(&list_out.stdout);
+    cache.insert(cache_key, names.clone());
+    Ok(RustTargetListOutcome::Listed(names))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_cargo_test_batch(
     spec: &Spec,
@@ -69,6 +333,9 @@ pub(super) fn execute_cargo_test_batch(
             .push(test_file.clone());
     }
     let mut crate_manifest_info: BTreeMap<String, CargoManifestTargets> = BTreeMap::new();
+    let mut crate_custom_path_flags: BTreeMap<String, bool> = BTreeMap::new();
+    let crate_mod_caches: std::cell::RefCell<BTreeMap<String, CrateModTreeCache>> =
+        std::cell::RefCell::new(BTreeMap::new());
     for crate_dir in files_by_crate.keys() {
         let workdir = if crate_dir.is_empty() {
             spec.root.clone()
@@ -76,7 +343,30 @@ pub(super) fn execute_cargo_test_batch(
             spec.root.join(crate_dir)
         };
         crate_manifest_info.insert(crate_dir.clone(), parse_cargo_manifest_targets(&workdir));
+        crate_custom_path_flags.insert(
+            crate_dir.clone(),
+            crate_uses_custom_mod_path(&spec.root, crate_dir),
+        );
     }
+    let resolve_child_owner_cached = |crate_dir: &str,
+                                      workdir: &Path,
+                                      manifest: &CargoManifestTargets,
+                                      rel_in: &str,
+                                      explicit_target: Option<&str>|
+     -> RustTargetChildOwnership {
+        let mut caches = crate_mod_caches.borrow_mut();
+        let entry = caches.entry(crate_dir.to_string()).or_default();
+        entry.resolve_child_target_ownership(workdir, manifest, rel_in, explicit_target)
+    };
+    let custom_mod_prefix_cached = |crate_dir: &str,
+                                    workdir: &Path,
+                                    manifest: &CargoManifestTargets,
+                                    rel_in: &str|
+     -> Option<String> {
+        let mut caches = crate_mod_caches.borrow_mut();
+        let entry = caches.entry(crate_dir.to_string()).or_default();
+        entry.custom_mod_prefix_for_file(workdir, manifest, rel_in)
+    };
     // Filter out files ONLY when ALL target identities owning the file are disabled (via
     // `test = false` or unsatisfied `required-features`) on default runs (`explicit_cargo_target.is_none()`),
     // so an enabled `[lib]`, `[[test]]`, or `[[bin]]` sharing the same path is NEVER dropped!
@@ -169,7 +459,7 @@ pub(super) fn execute_cargo_test_batch(
         {
             return true;
         }
-        match resolve_rust_child_target_ownership(&workdir, manifest, rel_in, explicit_cargo_target)
+        match resolve_child_owner_cached(crate_dir, &workdir, manifest, rel_in, explicit_cargo_target)
         {
             RustTargetChildOwnership::UniqueTest(target_name, _) => {
                 manifest.test_disabled.contains(&target_name)
@@ -504,8 +794,9 @@ pub(super) fn execute_cargo_test_batch(
         crate_files.retain(|tf| !is_feature_disabled_test_file(crate_dir, tf));
     }
 
-    let mut lib_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut lib_groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut individual_files: Vec<String> = Vec::new();
+    let mut skipped_orphan_files: BTreeSet<String> = BTreeSet::new();
 
     for test_file in dep_hashes.keys() {
         let crate_dir = rust_crate_dir_on_disk(&spec.root, test_file);
@@ -520,15 +811,16 @@ pub(super) fn execute_cargo_test_batch(
         let rel_in = rel_path_in_crate(&crate_dir, test_file);
         let manifest = crate_manifest_info.get(&crate_dir);
         let has_lib = manifest.is_some_and(|m| m.lib_path.is_some());
+        let is_lib_root = manifest
+            .and_then(|m| m.lib_path.as_deref())
+            .is_some_and(|lp| lp == rel_in);
         let is_custom_lib_crate = manifest
             .and_then(|m| m.lib_path.as_deref())
             .is_some_and(|lp| lp != "src/lib.rs");
         let is_custom_bin = manifest.is_some_and(|m| m.custom_bins.contains_key(rel_in));
         let is_custom_test = manifest.is_some_and(|m| m.custom_tests.contains_key(rel_in));
         let child_owner = manifest
-            .map(|m| {
-                resolve_rust_child_target_ownership(&workdir, m, rel_in, explicit_cargo_target)
-            })
+            .map(|m| resolve_child_owner_cached(&crate_dir, &workdir, m, rel_in, explicit_cargo_target))
             .unwrap_or(RustTargetChildOwnership::None);
         let is_non_lib_child = matches!(
             child_owner,
@@ -538,22 +830,74 @@ pub(super) fn execute_cargo_test_batch(
                 | RustTargetChildOwnership::Ambiguous
         );
         let autotests = manifest.is_none_or(|m| m.autotests);
+        let autobins = manifest.is_none_or(|m| m.autobins);
         let is_integration_owned = is_custom_test
             || (autotests
-                && rust_integration_test_owner(&spec.root, &crate_dir, test_file).is_some());
+                && rust_integration_test_owner(&spec.root, &crate_dir, test_file).is_some())
+            || matches!(child_owner, RustTargetChildOwnership::UniqueTest(_, _));
         let is_under_src = rel_in.starts_with("src/");
-        // Only group standard submodule files (`rust_module_filter_for_file(test_file).is_some()`)
-        // in crates WITHOUT `#[path]` overrides; crate roots (`src/lib.rs`) and `#[path]` crates
-        // run via `individual_files` (reusing the single `--no-run` precompilation) with exact
-        // per-file ownership scoping so an unselected sibling module can never run or fail the request.
-        let crate_has_custom_path = crate_uses_custom_mod_path(&spec.root, &crate_dir);
+        let is_auto_bin_root = autobins
+            && rel_in.strip_prefix("src/bin/").is_some_and(|bin_rel| {
+                !bin_rel.contains('/')
+                    || bin_rel
+                        .strip_suffix("/main.rs")
+                        .is_some_and(|d| !d.is_empty() && !d.contains('/'))
+            });
+        let is_crate_root_file = !is_integration_owned
+            && (is_lib_root
+                || is_custom_bin
+                || (rel_in == "src/main.rs" && manifest.is_some_and(|m| m.main_bin.is_some()))
+                || is_auto_bin_root);
+        let crate_has_custom_path = crate_custom_path_flags
+            .get(&crate_dir)
+            .copied()
+            .unwrap_or(false);
+        // Fail fast BEFORE precompiling if a non-root `.rs` file in a `#[path]` crate has no
+        // resolvable module owner: reject immediately when the user explicitly targeted that file,
+        // and skip unmounted dead/orphan `.rs` files when targeting a crate directory/workspace
+        // (matching `cargo test`, which never compiles unmounted files).
+        if crate_has_custom_path
+            && !is_integration_owned
+            && !is_crate_root_file
+            && matches!(child_owner, RustTargetChildOwnership::None)
+        {
+            let custom_pfx = manifest
+                .and_then(|m| custom_mod_prefix_cached(&crate_dir, &workdir, m, rel_in));
+            if custom_pfx.is_none() {
+                if orig_request_explicitly_named_file(orig_slice_for_unif, test_file) {
+                    return Err(invalid(format!(
+                        "UNRESOLVED_RUST_MOD_PATH: Cannot safely determine module ownership for {test_file} because the crate uses custom #[path] modules; target the owning crate root or mounted module explicitly."
+                    ))
+                    .into());
+                }
+                skipped_orphan_files.insert(test_file.clone());
+                continue;
+            }
+        }
+        // Batch BOTH standard crates AND `#[path]` crates (including `src/lib.rs` root tests!)
+        // into `lib_groups` whenever each module file resolves to a unique `[lib]` prefix, so
+        // whole-crate runs execute in ONE batched `--lib` invocation instead of splitting `lib.rs`
+        // or spawning `2N` sequential `cargo test` processes!
+        let resolved_lib_mod_prefix: Option<String> = if is_lib_root
+            && manifest.is_none_or(|m| m.lib_test_enabled)
+            && !is_custom_bin
+            && !is_custom_test
+        {
+            Some(String::new())
+        } else if crate_has_custom_path {
+            match &child_owner {
+                RustTargetChildOwnership::UniqueLib(pfx) => Some(pfx.clone()),
+                _ => None,
+            }
+        } else {
+            rust_module_filter_for_file(test_file)
+        };
         let lib_has_custom_harness =
             manifest.is_some_and(|m| m.harness_false_targets.contains("lib"));
         let is_lib_unit = !has_explicit_node
             && !has_k_or_harness_flags
             && is_under_src
-            && rust_module_filter_for_file(test_file).is_some()
-            && !crate_has_custom_path
+            && resolved_lib_mod_prefix.is_some()
             && !lib_has_custom_harness
             && !is_integration_owned
             && !is_custom_bin
@@ -563,14 +907,22 @@ pub(super) fn execute_cargo_test_batch(
             && test_file != "src/main.rs"
             && !test_file.contains("src/bin/")
             && has_lib;
-        if is_lib_unit {
+        if is_lib_unit
+            && let Some(mod_pfx) = resolved_lib_mod_prefix
+        {
             lib_groups
                 .entry(crate_dir)
                 .or_default()
-                .push(test_file.clone());
+                .push((test_file.clone(), mod_pfx));
         } else {
             individual_files.push(test_file.clone());
         }
+    }
+    if !skipped_orphan_files.is_empty() {
+        for crate_files in files_by_crate.values_mut() {
+            crate_files.retain(|tf| !skipped_orphan_files.contains(tf));
+        }
+        files_by_crate.retain(|_, v| !v.is_empty());
     }
 
     // When a crate has multiple cargo test invocations (e.g. `--lib` unit tests plus one or more
@@ -685,7 +1037,7 @@ pub(super) fn execute_cargo_test_batch(
             let rel_in = rel_path_in_crate(crate_dir, tf);
             let child_owner = manifest
                 .map(|m| {
-                    resolve_rust_child_target_ownership(&workdir, m, rel_in, explicit_cargo_target)
+                    resolve_child_owner_cached(crate_dir, &workdir, m, rel_in, explicit_cargo_target)
                 })
                 .unwrap_or(RustTargetChildOwnership::None);
             let bin_is_feature_eligible = |bn: &str| -> bool {
@@ -938,178 +1290,130 @@ pub(super) fn execute_cargo_test_batch(
         }
     }
 
+    let mut listed_tests_cache: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+
     for (crate_dir, group_files) in lib_groups {
         if group_files.len() <= 1 {
-            individual_files.extend(group_files);
+            individual_files.extend(group_files.into_iter().map(|(tf, _)| tf));
             continue;
         }
         if precompiled_failed_crates.contains_key(&crate_dir) {
-            individual_files.extend(group_files);
+            individual_files.extend(group_files.into_iter().map(|(tf, _)| tf));
             continue;
         }
-        let uses_custom_mod_path = crate_uses_custom_mod_path(&spec.root, &crate_dir);
         let run_started_unix_ms = now_unix_ms();
         let workdir = if crate_dir.is_empty() {
             spec.root.clone()
         } else {
             spec.root.join(&crate_dir)
         };
-        // Always execute via `cargo test` (reusing the already-precompiled artifacts in `target/`)
-        // rather than invoking the test binary directly, so Cargo faithfully provides its full
-        // runtime environment (`CARGO_MANIFEST_DIR`, `CARGO_PKG_*`, `CARGO_BIN_EXE_*`,
-        // `LD_LIBRARY_PATH`, `[env]`, and `[target.*].runner`).
-        let direct_lib_exe: Option<PathBuf> = None;
-        let _ = cargo_config_disables_direct_exe(&spec.root, &crate_dir);
-        let mut command = if let Some(ref exe_path) = direct_lib_exe {
-            let mut cmd = Command::new(exe_path);
-            cmd.current_dir(&workdir);
-            apply_cargo_exec_env(&mut cmd, source_label);
-            if let Some(k) = k_expr
-                && !k.trim().is_empty()
+        let (grp_cargo_extra, grp_harness_extra): (&[String], &[String]) =
+            match extra_args.iter().position(|a| a == "--") {
+                Some(sep_idx) => (&extra_args[..sep_idx], &extra_args[sep_idx + 1..]),
+                None => (extra_args, &[]),
+            };
+        let grp_extra_has_pkg = grp_cargo_extra.iter().any(|a| {
+            a == "-p"
+                || a == "--package"
+                || a.starts_with("-p=")
+                || a.starts_with("--package=")
+        });
+        let (grp_cwd, grp_pkg_for_cwd): (&Path, Option<String>) =
+            if let Some(ref ecwd) = explicit_cargo_cwd
+                && ecwd != &workdir
+                && !grp_extra_has_pkg
+                && let Some(pn) = cargo_manifest_package_name(&workdir)
             {
-                cmd.arg(k);
-            }
-            if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
-                cmd.arg("--ignored");
-            }
-            if k_expr.is_none_or(|k| k.trim().is_empty())
-                && !uses_custom_mod_path
-                && let Some(module_filters) = group_files
-                    .iter()
-                    .map(|tf| rust_module_filter_for_file(tf))
-                    .collect::<Option<Vec<String>>>()
-                && !module_filters.is_empty()
+                (ecwd.as_path(), Some(pn))
+            } else if !grp_extra_has_pkg
+                && is_cargo_workspace_root(&spec.root)
+                && let Some(pn) = cargo_manifest_package_name(&workdir)
             {
-                cmd.args(&module_filters);
-            }
-            cmd
-        } else {
-            let (grp_cargo_extra, grp_harness_extra): (&[String], &[String]) =
-                match extra_args.iter().position(|a| a == "--") {
-                    Some(sep_idx) => (&extra_args[..sep_idx], &extra_args[sep_idx + 1..]),
-                    None => (extra_args, &[]),
-                };
-            let grp_extra_has_pkg = grp_cargo_extra
-                .iter()
-                .any(|a| a == "-p" || a == "--package" || a.starts_with("-p=") || a.starts_with("--package="));
-            let (grp_cwd, grp_pkg_for_cwd): (&Path, Option<String>) =
-                if let Some(ref ecwd) = explicit_cargo_cwd
-                    && ecwd != &workdir
-                    && !grp_extra_has_pkg
-                    && let Some(pn) = cargo_manifest_package_name(&workdir)
-                {
-                    (ecwd.as_path(), Some(pn))
-                } else if !grp_extra_has_pkg
-                    && is_cargo_workspace_root(&spec.root)
-                    && let Some(pn) = cargo_manifest_package_name(&workdir)
-                {
-                    (workdir.as_path(), Some(pn))
-                } else {
-                    (workdir.as_path(), None)
-                };
-            let mut cmd = Command::new(program);
-            cmd.current_dir(grp_cwd);
-            apply_cargo_exec_env(&mut cmd, source_label);
-            cmd.args(base_args);
-            cmd.arg("test").arg("--lib");
-            if let Some(ref pn) = grp_pkg_for_cwd {
-                cmd.arg("-p").arg(pn);
-            }
-            if let Some(k) = k_expr
-                && !k.trim().is_empty()
-            {
-                cmd.arg(k);
-            }
-            for arg in grp_cargo_extra {
-                cmd.arg(arg);
-            }
-            let mut harness_args = Vec::new();
-            if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
-                harness_args.push("--ignored".to_string());
-            }
-            let mut fallback_to_individual = false;
-            if k_expr.is_none_or(|k| k.trim().is_empty())
-                && grp_harness_extra.is_empty()
-                && !uses_custom_mod_path
-                && let Some(module_filters) = group_files
-                    .iter()
-                    .map(|tf| rust_module_filter_for_file(tf))
-                    .collect::<Option<Vec<String>>>()
-                && !module_filters.is_empty()
-            {
-                // Enumerate `-- --list` and pass `-- --exact` with exact prefix-matched test names
-                // so libtest substring matching (e.g. `a::` matching `qa::test`) can never execute
-                // or fail on unrelated sibling modules.
-                let mut list_cmd = Command::new(program);
-                list_cmd.current_dir(grp_cwd);
-                apply_cargo_exec_env(&mut list_cmd, source_label);
-                list_cmd.args(base_args);
-                list_cmd.arg("test").arg("--lib");
-                if let Some(ref pn) = grp_pkg_for_cwd {
-                    list_cmd.arg("-p").arg(pn);
-                }
-                for arg in grp_cargo_extra {
-                    list_cmd.arg(arg);
-                }
-                list_cmd.arg("--").arg("--list");
-                const MAX_GRP_LIST_BYTES: usize = 8 * 1024 * 1024;
-                let list_out = run_command_with_timeout_tracked(
-                    &mut list_cmd,
-                    timeout,
-                    MAX_GRP_LIST_BYTES,
-                    active_pgid,
-                    active_pgids,
-                )?;
-                if list_out.cancelled {
-                    return Err(invalid(
-                        "TEST_CANCELLED: cargo test --list child process group was terminated",
-                    )
-                    .into());
-                }
-                if list_out.timed_out {
-                    return Err(invalid(format!(
-                        "cargo test --list timed out after {}s while scoping grouped lib modules",
-                        timeout.as_secs()
-                    ))
-                    .into());
-                }
-                if list_out.status.success() && list_out.stdout.len() < MAX_GRP_LIST_BYTES {
+                (workdir.as_path(), Some(pn))
+            } else {
+                (workdir.as_path(), None)
+            };
+        let mut harness_args = Vec::new();
+        if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
+            harness_args.push("--ignored".to_string());
+        }
+        let has_lib_root = group_files.iter().any(|(_, pfx)| pfx.is_empty());
+        let module_filters: Vec<&str> = group_files
+            .iter()
+            .map(|(_, pfx)| pfx.as_str())
+            .filter(|pfx| !pfx.is_empty())
+            .collect();
+        let selected_prefix_set: BTreeSet<&str> = module_filters.iter().copied().collect();
+        let mut exact_chunks: Option<Vec<Vec<String>>> = None;
+        let mut compile_fail_outcome: Option<(String, u64, i32)> = None;
+        if k_expr.is_none_or(|k| k.trim().is_empty())
+            && grp_harness_extra.is_empty()
+            && (has_lib_root || !module_filters.is_empty())
+        {
+            // Enumerate `-- --list` ONCE (via the precompiled test binary when available) and pass
+            // `-- --exact` with exact prefix-matched test names so libtest substring matching
+            // (e.g. `a::` matching `qa::test`) can never execute or fail on unrelated modules.
+            // When 100% of listed tests are selected, run WITHOUT `--exact` to avoid passing
+            // thousands of test names on the command line (eliminating `ARG_MAX` / `E2BIG`!).
+            let lib_flag = vec!["--lib".to_string()];
+            match list_rust_target_tests(
+                &mut listed_tests_cache,
+                spec,
+                &crate_dir,
+                "lib",
+                Some(&RustArtifactKind::Lib),
+                &precompiled_executables,
+                precompiled_duration_ms.contains_key(&crate_dir),
+                program,
+                base_args,
+                grp_cwd,
+                grp_pkg_for_cwd.as_deref(),
+                &lib_flag,
+                grp_cargo_extra,
+                source_label,
+                timeout,
+                active_pgid,
+                active_pgids,
+                "grouped lib modules",
+            )? {
+                RustTargetListOutcome::Listed(listed_names) => {
                     let mut excluded_child_prefixes: Vec<String> = Vec::new();
                     let mut group_ambiguous_prefixes: Vec<(String, String)> = Vec::new();
-                    for tf in &group_files {
-                        if let Some(mod_pfx) = rust_module_filter_for_file(tf) {
-                            let (child_pfxs, amb_pfxs) =
-                                sibling_module_prefixes_and_ambiguity_for_root(
-                                    &spec.root,
-                                    &crate_dir,
-                                    tf,
-                                );
-                            for cp in child_pfxs {
-                                excluded_child_prefixes.push(format!("{mod_pfx}{cp}"));
-                            }
-                            for ap in amb_pfxs {
-                                group_ambiguous_prefixes.push((format!("{mod_pfx}{ap}"), tf.clone()));
+                    for (tf, mod_pfx) in &group_files {
+                        let (child_pfxs, amb_pfxs) =
+                            sibling_module_prefixes_and_ambiguity_for_root(
+                                &spec.root,
+                                &crate_dir,
+                                tf,
+                            );
+                        for cp in child_pfxs {
+                            let full_cp = format!("{mod_pfx}{cp}");
+                            if !selected_prefix_set.contains(full_cp.as_str()) {
+                                excluded_child_prefixes.push(full_cp);
                             }
                         }
+                        for ap in amb_pfxs {
+                            group_ambiguous_prefixes.push((format!("{mod_pfx}{ap}"), tf.clone()));
+                        }
                     }
-                    let listed = String::from_utf8_lossy(&list_out.stdout);
                     let mut exact_names: Vec<String> = Vec::new();
-                    for line in listed.lines() {
-                        let Some(name) = line.trim().strip_suffix(": test") else {
-                            continue;
-                        };
-                        let best_selected_len = module_filters
+                    for name in &listed_names {
+                        let best_mod_len = module_filters
                             .iter()
-                            .filter(|pfx| name.starts_with(pfx.as_str()))
-                            .map(String::len)
+                            .filter(|pfx| name.starts_with(**pfx))
+                            .map(|pfx| pfx.len())
                             .max()
                             .unwrap_or(0);
+                        let best_selected_len = if best_mod_len > 0 {
+                            best_mod_len
+                        } else if has_lib_root {
+                            1
+                        } else {
+                            0
+                        };
                         if best_selected_len == 0 {
                             continue;
                         }
-                        // Fail closed when a listed test matches an ambiguous conditional
-                        // inline+external module overlap on a selected file (unless owned by a
-                        // strictly more specific selected descendant).
                         if let Some((_, owner_file)) = group_ambiguous_prefixes
                             .iter()
                             .filter(|(ap, _)| {
@@ -1122,9 +1426,6 @@ pub(super) fn execute_cargo_test_batch(
                             ))
                             .into());
                         }
-                        // Longest-prefix precedence: if `a.rs` (`a::`) and `a/b/c.rs` (`a::b::c::`)
-                        // are selected while intermediate `a/b.rs` (`a::b::`) is excluded,
-                        // `a::b::c::t` has best_selected_len (9) > best_excluded_len (6) and is KEPT!
                         let best_excluded_len = excluded_child_prefixes
                             .iter()
                             .filter(|ex| name.starts_with(ex.as_str()))
@@ -1132,34 +1433,80 @@ pub(super) fn execute_cargo_test_batch(
                             .max()
                             .unwrap_or(0);
                         if best_selected_len > best_excluded_len {
-                            exact_names.push(name.to_string());
+                            exact_names.push(name.clone());
                         }
                     }
-                    harness_args.push("--exact".to_string());
-                    if !exact_names.is_empty() {
-                        harness_args.extend(exact_names);
+                    let all_tests_selected =
+                        !listed_names.is_empty() && exact_names.len() == listed_names.len();
+                    if all_tests_selected {
+                        // Every test in the `--lib` binary is selected: run unfiltered!
+                        exact_chunks = None;
+                    } else if exact_names.is_empty() {
+                        exact_chunks = Some(vec![vec!["__tctx_no_matching_lib_tests__".to_string()]]);
                     } else {
-                        // `-- --list` succeeded with 0 matching tests in selected modules; pass an
-                        // unmatchable exact filter so libtest never falls back to running substring
-                        // matches like `qa::test` for `a::`.
-                        harness_args.push("__tctx_no_matching_lib_tests__".to_string());
+                        const MAX_EXACT_ARGV_BYTES: usize = 64 * 1024;
+                        exact_chunks =
+                            Some(chunk_exact_test_names(&exact_names, MAX_EXACT_ARGV_BYTES));
                     }
-                } else {
-                    // Never fall back to substring `module_filters`; split into safely scoped
-                    // individual runs instead.
-                    fallback_to_individual = true;
+                }
+                RustTargetListOutcome::CompileFailed {
+                    excerpt,
+                    duration_ms,
+                    exit_code,
+                } => {
+                    compile_fail_outcome = Some((excerpt, duration_ms, exit_code));
                 }
             }
-            if fallback_to_individual {
-                individual_files.extend(group_files);
-                continue;
+        }
+        if let Some((excerpt, dur_ms, fail_code)) = compile_fail_outcome {
+            let now = now_unix_ms();
+            let snippet = truncate_str(&excerpt, 8192);
+            if !snippet.trim().is_empty() {
+                all_outputs.push(snippet.clone());
             }
-            harness_args.extend(grp_harness_extra.iter().cloned());
-            if !harness_args.is_empty() {
-                cmd.arg("--");
-                cmd.args(&harness_args);
+            for (idx, (tf, _)) in group_files.into_iter().enumerate() {
+                let Some(dep_hash) = dep_hashes.get(&tf) else {
+                    continue;
+                };
+                records.push(CachedTestRecord {
+                    test_file: tf.clone(),
+                    dep_hash: dep_hash.clone(),
+                    outcome: TestOutcome::Error,
+                    passed: 0,
+                    failed: 0,
+                    skipped: 0,
+                    errors: if idx == 0 { 1 } else { 0 },
+                    duration_ms: if idx == 0 { dur_ms.max(1) } else { 1 },
+                    failed_nodeids: vec![format!("compile:{tf}")],
+                    output_snippet: snippet.clone(),
+                    updated_unix_ms: now,
+                    source: source_label.to_string(),
+                    environment_hash: environment_hash.to_string(),
+                    tctx_version: env!("CARGO_PKG_VERSION").to_string(),
+                    runner_mode: "cargo_test_batch".to_string(),
+                    started_unix_ms: run_started_unix_ms,
+                    completed_unix_ms: now,
+                    dynamic_dependencies: Vec::new(),
+                    dynamic_dependencies_complete: false,
+                    node_results: BTreeMap::new(),
+                    external_module_stamps: BTreeMap::new(),
+                    exit_code: Some(fail_code),
+                });
             }
-            cmd
+            continue;
+        }
+        harness_args.extend(grp_harness_extra.iter().cloned());
+
+        let group_file_refs: Vec<&str> = group_files.iter().map(|(tf, _)| tf.as_str()).collect();
+        let direct_lib_exe: Option<PathBuf> = if grp_cargo_extra.is_empty()
+            && can_use_direct_rust_exe(&spec.root, &crate_dir, &workdir, &group_file_refs)
+        {
+            precompiled_executables
+                .get(&(crate_dir.clone(), RustArtifactKind::Lib))
+                .filter(|p| p.is_file())
+                .cloned()
+        } else {
+            None
         };
         // Once `--no-run` precompilation has already succeeded for this crate, enforce the
         // test execution `timeout` (not the 600s `compile_timeout`) so a hanging Rust test
@@ -1172,56 +1519,108 @@ pub(super) fn execute_cargo_test_batch(
             compile_timeout
         };
         const CARGO_TEST_MAX_BYTES: usize = 2 * 1024 * 1024;
-        let output = run_command_with_timeout_tracked(
-            &mut command,
-            group_timeout,
-            CARGO_TEST_MAX_BYTES,
-            active_pgid,
-            active_pgids,
-        )?;
-        if output.timed_out {
-            return Err(invalid(format!(
-                "cargo test execution timed out after {}s",
-                group_timeout.as_secs()
-            ))
-            .into());
-        }
-        if output.cancelled {
-            return Err(
-                invalid("TEST_CANCELLED: cargo test child process group was terminated").into(),
-            );
-        }
-        let output_truncated = output.stdout.len() >= CARGO_TEST_MAX_BYTES
-            || output.stderr.len() >= CARGO_TEST_MAX_BYTES;
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let stderr_str = String::from_utf8_lossy(&output.stderr);
-        let combined_out = match (stdout_str.trim().is_empty(), stderr_str.trim().is_empty()) {
-            (true, _) => stderr_str.to_string(),
-            (_, true) => stdout_str.to_string(),
-            (false, false) => format!("{}\n{}", stdout_str.trim(), stderr_str.trim()),
+        let run_chunks: Vec<Option<Vec<String>>> = match exact_chunks {
+            Some(chunks) => chunks.into_iter().map(Some).collect(),
+            None => vec![None],
         };
+        let mut combined_out = String::new();
+        let mut total_group_dur_ms = 0u64;
+        let mut overall_success = true;
+        let mut output_truncated = false;
+        let mut group_exit_code = 101i32;
+        for chunk_opt in run_chunks {
+            let mut chunk_harness = harness_args.clone();
+            if let Some(ref names) = chunk_opt {
+                chunk_harness.push("--exact".to_string());
+                chunk_harness.extend(names.iter().cloned());
+            }
+            let mut command = if let Some(ref exe_path) = direct_lib_exe {
+                let mut cmd = Command::new(exe_path);
+                cmd.current_dir(&workdir);
+                apply_direct_rust_exe_env(&mut cmd, &workdir, source_label);
+                if let Some(k) = k_expr
+                    && !k.trim().is_empty()
+                {
+                    cmd.arg(k);
+                }
+                cmd.args(&chunk_harness);
+                cmd
+            } else {
+                let mut cmd = Command::new(program);
+                cmd.current_dir(grp_cwd);
+                apply_cargo_exec_env(&mut cmd, source_label);
+                cmd.args(base_args);
+                cmd.arg("test").arg("--lib");
+                if let Some(ref pn) = grp_pkg_for_cwd {
+                    cmd.arg("-p").arg(pn);
+                }
+                if let Some(k) = k_expr
+                    && !k.trim().is_empty()
+                {
+                    cmd.arg(k);
+                }
+                for arg in grp_cargo_extra {
+                    cmd.arg(arg);
+                }
+                if !chunk_harness.is_empty() {
+                    cmd.arg("--");
+                    cmd.args(&chunk_harness);
+                }
+                cmd
+            };
+            let output = run_command_with_timeout_tracked(
+                &mut command,
+                group_timeout,
+                CARGO_TEST_MAX_BYTES,
+                active_pgid,
+                active_pgids,
+            )?;
+            if output.timed_out {
+                return Err(invalid(format!(
+                    "cargo test execution timed out after {}s",
+                    group_timeout.as_secs()
+                ))
+                .into());
+            }
+            if output.cancelled {
+                return Err(
+                    invalid("TEST_CANCELLED: cargo test child process group was terminated").into(),
+                );
+            }
+            total_group_dur_ms = total_group_dur_ms.saturating_add(output.duration_ms);
+            if output.stdout.len() >= CARGO_TEST_MAX_BYTES
+                || output.stderr.len() >= CARGO_TEST_MAX_BYTES
+            {
+                output_truncated = true;
+            }
+            if !output.status.success() {
+                overall_success = false;
+                group_exit_code = output.status.code().filter(|&c| c != 0).unwrap_or(101);
+            }
+            let stdout_str = String::from_utf8_lossy(&output.stdout);
+            let stderr_str = String::from_utf8_lossy(&output.stderr);
+            let piece = match (stdout_str.trim().is_empty(), stderr_str.trim().is_empty()) {
+                (true, _) => stderr_str.to_string(),
+                (_, true) => stdout_str.to_string(),
+                (false, false) => format!("{}\n{}", stdout_str.trim(), stderr_str.trim()),
+            };
+            if !piece.trim().is_empty() {
+                if !combined_out.is_empty() {
+                    combined_out.push('\n');
+                }
+                combined_out.push_str(&piece);
+            }
+        }
         let snippet = truncate_str(&combined_out, 8192);
         if !snippet.trim().is_empty() {
             all_outputs.push(snippet.clone());
         }
-        let overall_success = output.status.success();
-        let mut demuxed = if uses_custom_mod_path {
-            // Run the crate's `--lib` suite ONCE and conservatively attribute its file-level
-            // outcome to each grouped file while suppressing per-node cache entries (since
-            // renamed `#[path = "..."]` module names prevent exact file->node attribution).
-            let per_file_dur = (output.duration_ms / (group_files.len().max(1) as u64)).max(1);
-            group_files
-                .iter()
-                .map(|tf| {
-                    let mut stats =
-                        parse_cargo_test_output(&combined_out, tf, per_file_dur, overall_success);
-                    stats.node_results.clear();
-                    (tf.clone(), stats)
-                })
-                .collect()
-        } else {
-            demux_cargo_lib_output(&combined_out, &group_files, output.duration_ms, overall_success)
-        };
+        let mut demuxed = demux_cargo_lib_output_with_prefixes(
+            &combined_out,
+            &group_files,
+            total_group_dur_ms,
+            overall_success,
+        );
         let crate_total_files = files_by_crate
             .get(&crate_dir)
             .map_or(group_files.len(), Vec::len)
@@ -1236,11 +1635,10 @@ pub(super) fn execute_cargo_test_batch(
             0
         };
         let now = now_unix_ms();
-        let group_exit_code = output.status.code().filter(|&c| c != 0).unwrap_or(101);
         let mut group_recorded_failure = false;
         let mut first_unreported_group_file: Option<(String, String)> = None;
         let mut first_group_file: Option<(String, String)> = None;
-        for test_file in group_files {
+        for (test_file, mod_pfx) in group_files {
             let Some(dep_hash) = dep_hashes.get(&test_file) else {
                 continue;
             };
@@ -1274,7 +1672,7 @@ pub(super) fn execute_cargo_test_batch(
                 && stats.failed == 0
                 && stats.skipped == 0
                 && stats.errors == 0
-                && rust_module_filter_for_file(&test_file).is_some();
+                && !mod_pfx.is_empty();
             let outcome = if stats.failed > 0 {
                 TestOutcome::Failed
             } else if stats.errors > 0 {
@@ -1316,11 +1714,7 @@ pub(super) fn execute_cargo_test_batch(
                 dynamic_dependencies: Vec::new(),
                 dynamic_dependencies_complete: overall_success
                     && !output_truncated
-                    && !(stats.passed == 0
-                        && stats.failed == 0
-                        && stats.skipped == 0
-                        && stats.errors == 0
-                        && rust_module_filter_for_file(&test_file).is_some()),
+                    && !zero_test_filtered,
                 node_results: stats.node_results,
                 external_module_stamps: BTreeMap::new(),
                 exit_code: if outcome.is_green() || outcome == TestOutcome::Skipped {
@@ -1345,7 +1739,7 @@ pub(super) fn execute_cargo_test_batch(
                 failed: 0,
                 skipped: 0,
                 errors: 1,
-                duration_ms: output.duration_ms.max(1),
+                duration_ms: total_group_dur_ms.max(1),
                 failed_nodeids: vec![format!("cargo_process_exit:{err_tf}")],
                 output_snippet: snippet.clone(),
                 updated_unix_ms: now,
@@ -1654,6 +2048,18 @@ pub(super) fn execute_cargo_test_batch(
         None
     };
 
+    struct PendingDirectExecJob {
+        test_file: String,
+        dep_hash: String,
+        workdir: PathBuf,
+        exe_path: PathBuf,
+        args: Vec<String>,
+        seq_timeout: Duration,
+        clear_node_results: bool,
+        has_filter_for_zero_check: bool,
+    }
+    let mut pending_direct_jobs: Vec<PendingDirectExecJob> = Vec::new();
+
     for test_file in &sequential_files {
         let Some(dep_hash) = dep_hashes.get(test_file) else {
             continue;
@@ -1738,7 +2144,7 @@ pub(super) fn execute_cargo_test_batch(
         };
         let child_owner = manifest
             .map(|m| {
-                resolve_rust_child_target_ownership(&workdir, m, rel_in, explicit_cargo_target)
+                resolve_child_owner_cached(&crate_dir, &workdir, m, rel_in, explicit_cargo_target)
             })
             .unwrap_or(RustTargetChildOwnership::None);
         let autotests = manifest.is_none_or(|m| m.autotests);
@@ -1759,7 +2165,10 @@ pub(super) fn execute_cargo_test_batch(
             ))
             .into());
         }
-        let seq_custom_mod_path = crate_uses_custom_mod_path(&spec.root, &crate_dir);
+        let seq_custom_mod_path = crate_custom_path_flags
+            .get(&crate_dir)
+            .copied()
+            .unwrap_or(false);
         // Resolve integration test ownership preferring explicit `[[test]]` / `autotests`-gated
         // auto-discovered roots and the actual `mod` tree (which handles `[[test]] path = "..."`
         // children AND `#[path = "real.rs"] mod renamed;` inside `tests/<name>/main.rs`).
@@ -1949,62 +2358,56 @@ pub(super) fn execute_cargo_test_batch(
                     } else {
                         (workdir.as_path(), None)
                     };
+                let multi_artifact_kind = match target_flag_args.as_slice() {
+                    [a] if a == "--lib" => Some(RustArtifactKind::Lib),
+                    [a, b] if a == "--bin" => Some(RustArtifactKind::Bin(b.clone())),
+                    [a, b] if a == "--test" => Some(RustArtifactKind::IntegrationTest(b.clone())),
+                    _ => None,
+                };
+                let multi_list_cache_key = if !target_id_key.is_empty() {
+                    target_id_key.clone()
+                } else {
+                    target_flag_args.join(" ")
+                };
                 let matched_names: Option<Vec<String>> = if is_custom_harness {
                     // `harness = false` targets do not emit standard libtest `: test` lines under
                     // `-- --list`: delegate direct execution rather than skipping!
                     None
                 } else {
-                    let mut list_cmd = Command::new(program);
-                    list_cmd.current_dir(multi_cwd);
-                    apply_cargo_exec_env(&mut list_cmd, source_label);
-                    list_cmd.args(base_args);
-                    list_cmd.arg("test");
-                    if let Some(ref pn) = multi_pkg_for_cwd {
-                        list_cmd.arg("-p").arg(pn);
-                    }
-                    for tfa in target_flag_args {
-                        list_cmd.arg(tfa);
-                    }
-                    for arg in cargo_extra_args {
-                        list_cmd.arg(arg);
-                    }
-                    list_cmd.arg("--").arg("--list");
-                    const MAX_MULTI_LIST_BYTES: usize = 8 * 1024 * 1024;
-                    let list_out = run_command_with_timeout_tracked(
-                        &mut list_cmd,
+                    let listed_names = match list_rust_target_tests(
+                        &mut listed_tests_cache,
+                        spec,
+                        &crate_dir,
+                        &multi_list_cache_key,
+                        multi_artifact_kind.as_ref(),
+                        &precompiled_executables,
+                        precompiled_duration_ms.contains_key(&crate_dir),
+                        program,
+                        base_args,
+                        multi_cwd,
+                        multi_pkg_for_cwd.as_deref(),
+                        target_flag_args,
+                        cargo_extra_args,
+                        source_label,
                         timeout,
-                        MAX_MULTI_LIST_BYTES,
                         active_pgid,
                         active_pgids,
-                    )?;
-                    if list_out.cancelled {
-                        return Err(invalid(
-                            "TEST_CANCELLED: cargo test --list child process group was terminated",
-                        )
-                        .into());
-                    }
-                    if list_out.timed_out {
-                        return Err(invalid(format!(
-                            "cargo test --list timed out after {}s while scoping targets for {test_file}",
-                            timeout.as_secs()
-                        ))
-                        .into());
-                    }
-                    if !list_out.status.success() {
-                        let err_text = String::from_utf8_lossy(&list_out.stderr);
-                        return Err(invalid(format!(
-                            "cargo test --list failed for {} ({test_file}): {}",
-                            target_flag_args.join(" "),
-                            truncate_str(err_text.trim(), 512)
-                        ))
-                        .into());
-                    }
-                    if list_out.stdout.len() >= MAX_MULTI_LIST_BYTES {
-                        return Err(invalid(format!(
-                            "cargo test --list output exceeded {MAX_MULTI_LIST_BYTES} bytes while scoping --bins for {test_file}"
-                        ))
-                        .into());
-                    }
+                        &format!("{} ({test_file})", target_flag_args.join(" ")),
+                    )? {
+                        RustTargetListOutcome::Listed(names) => names,
+                        RustTargetListOutcome::CompileFailed {
+                            excerpt,
+                            duration_ms,
+                            exit_code: _,
+                        } => {
+                            all_ok = false;
+                            merged_errors += 1;
+                            merged_duration = merged_duration.saturating_add(duration_ms);
+                            merged_failed_ids.push(format!("compile:{test_file}"));
+                            merged_snips.push(excerpt);
+                            continue;
+                        }
+                    };
                     let qual_child_pfxs: Vec<String> = raw_child_pfxs
                         .iter()
                         .map(|p| match mod_pfx_opt.as_deref() {
@@ -2019,12 +2422,8 @@ pub(super) fn execute_cargo_test_batch(
                             None => p.clone(),
                         })
                         .collect();
-                    let listed = String::from_utf8_lossy(&list_out.stdout);
                     let mut names_vec: Vec<String> = Vec::new();
-                    for line in listed.lines() {
-                        let Some(name) = line.trim().strip_suffix(": test") else {
-                            continue;
-                        };
+                    for name in &listed_names {
                         if let Some(mod_pfx) = mod_pfx_opt
                             && !name.starts_with(mod_pfx.as_str())
                         {
@@ -2076,7 +2475,7 @@ pub(super) fn execute_cargo_test_batch(
                                 continue;
                             }
                         }
-                        names_vec.push(name.to_string());
+                        names_vec.push(name.clone());
                     }
                     if names_vec.is_empty() {
                         continue;
@@ -2313,7 +2712,7 @@ pub(super) fn execute_cargo_test_batch(
         } else if let Some(ref pfx) = resolved_lib_child {
             Some(pfx.clone())
         } else if seq_custom_mod_path {
-            custom_mod_prefix_for_file(&spec.root, &crate_dir, test_file)
+            manifest.and_then(|m| custom_mod_prefix_cached(&crate_dir, &workdir, m, rel_in))
         } else {
             rust_module_filter_for_file(test_file)
         };
@@ -2433,35 +2832,33 @@ pub(super) fn execute_cargo_test_batch(
             } else {
                 (workdir.as_path(), None)
             };
-        let mut command = if using_nextest
-            && let Some(ref nx) = nextest_cmd
-            && let Some((nx_prog, nx_base)) = nx.split_first()
-        {
-            let mut cmd = Command::new(nx_prog);
-            cmd.current_dir(cmd_cwd);
-            apply_cargo_exec_env(&mut cmd, source_label);
-            cmd.args(nx_base);
-            cmd.arg("run").arg("--no-fail-fast");
-            if let Some(ref pn) = cmd_pkg_for_cwd {
-                cmd.arg("-p").arg(pn);
-            }
-            cmd
+        let single_artifact_kind: Option<RustArtifactKind> = if single_target_id_key == "lib" {
+            Some(RustArtifactKind::Lib)
+        } else if let Some(b) = single_target_id_key.strip_prefix("bin:") {
+            Some(RustArtifactKind::Bin(b.to_string()))
         } else {
-            let mut cmd = Command::new(program);
-            cmd.current_dir(cmd_cwd);
-            apply_cargo_exec_env(&mut cmd, source_label);
-            cmd.args(base_args);
-            cmd.arg("test");
-            if let Some(ref pn) = cmd_pkg_for_cwd {
-                cmd.arg("-p").arg(pn);
-            }
-            cmd
+            single_target_id_key
+                .strip_prefix("test:")
+                .map(|t| RustArtifactKind::IntegrationTest(t.to_string()))
         };
-        apply_target_args(&mut command);
+        let single_target_flag_args: Vec<String> = {
+            let mut probe = Command::new("probe");
+            apply_target_args(&mut probe);
+            probe
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let single_list_cache_key = if !single_target_id_key.is_empty() {
+            single_target_id_key.clone()
+        } else {
+            single_target_flag_args.join(" ")
+        };
 
         // Scope explicit per-file node selectors, `-k` filters, standalone `--exact`, module-
         // prefixed files (`file_mod_prefix.is_some()`), AND target roots with declared external
         // child modules strictly to tests owned by `test_file` via `-- --list` + `-- --exact`.
+        // Uses the precompiled test binary directly (~5ms, cached per target) whenever available.
         // Skip `-- --list` for `harness = false` targets (which do not emit `: test` lines).
         let mut exact_node_matches: Option<Vec<String>> = None;
         if (!explicit_node_filters.is_empty()
@@ -2472,63 +2869,72 @@ pub(super) fn execute_cargo_test_batch(
             || !ambiguous_mod_prefixes.is_empty())
             && !using_nextest
             && !is_single_custom_harness
-            && (!seq_custom_mod_path || file_mod_prefix.is_some() || is_crate_root_file || is_integration_test)
+            && (!seq_custom_mod_path
+                || file_mod_prefix.is_some()
+                || is_crate_root_file
+                || is_integration_test)
         {
-            let mut list_cmd = Command::new(program);
-            list_cmd.current_dir(cmd_cwd);
-            apply_cargo_exec_env(&mut list_cmd, source_label);
-            list_cmd.args(base_args);
-            list_cmd.arg("test");
-            if let Some(ref pn) = cmd_pkg_for_cwd {
-                list_cmd.arg("-p").arg(pn);
-            }
-            apply_target_args(&mut list_cmd);
-            for arg in cargo_extra_args {
-                list_cmd.arg(arg);
-            }
-            list_cmd.arg("--").arg("--list");
-            const MAX_CARGO_LIST_BYTES: usize = 8 * 1024 * 1024;
-            let list_out = run_command_with_timeout_tracked(
-                &mut list_cmd,
+            let listed_names = match list_rust_target_tests(
+                &mut listed_tests_cache,
+                spec,
+                &crate_dir,
+                &single_list_cache_key,
+                single_artifact_kind.as_ref(),
+                &precompiled_executables,
+                precompiled_duration_ms.contains_key(&crate_dir),
+                program,
+                base_args,
+                cmd_cwd,
+                cmd_pkg_for_cwd.as_deref(),
+                &single_target_flag_args,
+                cargo_extra_args,
+                source_label,
                 timeout,
-                MAX_CARGO_LIST_BYTES,
                 active_pgid,
                 active_pgids,
-            )?;
-            if list_out.cancelled {
-                return Err(invalid(
-                    "TEST_CANCELLED: cargo test --list child process group was terminated",
-                )
-                .into());
-            }
-            if list_out.timed_out {
-                return Err(invalid(format!(
-                    "cargo test --list timed out after {}s while scoping selectors for {test_file}",
-                    timeout.as_secs()
-                ))
-                .into());
-            }
-            if !list_out.status.success() {
-                let err_text = String::from_utf8_lossy(&list_out.stderr);
-                return Err(invalid(format!(
-                    "cargo test --list failed while scoping selectors for {test_file}: {}",
-                    truncate_str(err_text.trim(), 512)
-                ))
-                .into());
-            }
-            if list_out.stdout.len() >= MAX_CARGO_LIST_BYTES {
-                return Err(invalid(format!(
-                    "cargo test --list output exceeded {MAX_CARGO_LIST_BYTES} bytes while scoping selectors for {test_file}"
-                ))
-                .into());
-            }
-            let listed = String::from_utf8_lossy(&list_out.stdout);
+                &format!("selectors for {test_file}"),
+            )? {
+                RustTargetListOutcome::Listed(names) => names,
+                RustTargetListOutcome::CompileFailed {
+                    excerpt,
+                    duration_ms,
+                    exit_code,
+                } => {
+                    let now = now_unix_ms();
+                    let snippet = truncate_str(&excerpt, 8192);
+                    if !snippet.trim().is_empty() {
+                        all_outputs.push(snippet.clone());
+                    }
+                    records.push(CachedTestRecord {
+                        test_file: test_file.clone(),
+                        dep_hash: dep_hash.clone(),
+                        outcome: TestOutcome::Error,
+                        passed: 0,
+                        failed: 0,
+                        skipped: 0,
+                        errors: 1,
+                        duration_ms: duration_ms.max(1),
+                        failed_nodeids: vec![format!("compile:{test_file}")],
+                        output_snippet: snippet,
+                        updated_unix_ms: now,
+                        source: source_label.to_string(),
+                        environment_hash: environment_hash.to_string(),
+                        tctx_version: env!("CARGO_PKG_VERSION").to_string(),
+                        runner_mode: "cargo_test".to_string(),
+                        started_unix_ms: run_started_unix_ms,
+                        completed_unix_ms: now,
+                        dynamic_dependencies: Vec::new(),
+                        dynamic_dependencies_complete: false,
+                        node_results: BTreeMap::new(),
+                        external_module_stamps: BTreeMap::new(),
+                        exit_code: Some(exit_code),
+                    });
+                    continue;
+                }
+            };
             let mut matched = Vec::new();
             let mut matched_selectors: BTreeSet<&str> = BTreeSet::new();
-            for line in listed.lines() {
-                let Some(name) = line.trim().strip_suffix(": test") else {
-                    continue;
-                };
+            for name in &listed_names {
                 if let Some(ref mod_pfx) = file_mod_prefix
                     && !name.starts_with(mod_pfx.as_str())
                 {
@@ -2604,7 +3010,7 @@ pub(super) fn execute_cargo_test_batch(
                         continue;
                     }
                 }
-                matched.push(name.to_string());
+                matched.push(name.clone());
             }
             if !explicit_node_filters.is_empty() {
                 let missing: Vec<&str> = explicit_node_filters
@@ -2674,69 +3080,158 @@ pub(super) fn execute_cargo_test_batch(
         } else {
             None
         };
-        if using_nextest {
-            if let Some(ref f) = single_fallback_filter
-                && !f.trim().is_empty()
-            {
-                command.arg(f);
-            }
-            for arg in extra_args {
-                command.arg(arg);
-            }
-            if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
-                command.arg("--run-ignored").arg("ignored-only");
-            }
-        } else if let Some(ref exact_names) = exact_node_matches {
-            // Merge all libtest harness arguments under ONE single `--` separator so existing
-            // `--` flags in `extra_args` (e.g. `["--", "--nocapture"]`) never turn `--exact`
-            // into a positional filter!
-            for arg in cargo_extra_args {
-                command.arg(arg);
-            }
-            command.arg("--").arg("--exact");
-            for name in exact_names {
-                command.arg(name);
-            }
-            if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
-                command.arg("--ignored");
-            }
-            for arg in harness_extra_args {
-                // `--exact` was already emitted above and consumed during `-- --list` resolution;
-                // passing it a second time causes libtest to reject the invocation.
-                if arg == "--exact" {
-                    continue;
-                }
-                command.arg(arg);
-            }
+        let direct_seq_exe: Option<PathBuf> = if !using_nextest
+            && !is_single_custom_harness
+            && cargo_extra_args.is_empty()
+            && let Some(ref kind) = single_artifact_kind
+            && can_use_direct_rust_exe(&spec.root, &crate_dir, &workdir, &[test_file.as_str()])
+        {
+            precompiled_executables
+                .get(&(crate_dir.clone(), kind.clone()))
+                .filter(|p| p.is_file())
+                .cloned()
         } else {
-            if explicit_node_filters.len() == 1 {
-                command.arg(&explicit_node_filters[0]);
-            } else if let Some(ref f) = single_fallback_filter
-                && !f.trim().is_empty()
-            {
-                command.arg(f);
-            }
-            for arg in cargo_extra_args {
-                command.arg(arg);
-            }
-            let needs_harness_sep = explicit_node_filters.len() > 1
-                || mark_expr.is_some_and(|m| m == "ignore" || m == "ignored")
-                || !harness_extra_args.is_empty();
-            if needs_harness_sep {
-                command.arg("--");
-                if explicit_node_filters.len() > 1 {
-                    for f in &explicit_node_filters {
-                        command.arg(f);
-                    }
-                }
+            None
+        };
+        if let Some(ref exe_path) = direct_seq_exe {
+            let mut direct_args: Vec<String> = Vec::new();
+            if let Some(ref exact_names) = exact_node_matches {
+                direct_args.push("--exact".to_string());
+                direct_args.extend(exact_names.iter().cloned());
                 if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
-                    command.arg("--ignored");
+                    direct_args.push("--ignored".to_string());
                 }
                 for arg in harness_extra_args {
-                    command.arg(arg);
+                    if arg != "--exact" {
+                        direct_args.push(arg.clone());
+                    }
+                }
+            } else {
+                if !explicit_node_filters.is_empty() {
+                    direct_args.extend(explicit_node_filters.iter().cloned());
+                } else if let Some(ref f) = single_fallback_filter
+                    && !f.trim().is_empty()
+                {
+                    direct_args.push(f.clone());
+                }
+                if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
+                    direct_args.push("--ignored".to_string());
+                }
+                direct_args.extend(harness_extra_args.iter().cloned());
+            }
+            let seq_timeout = if precompiled_duration_ms.contains_key(&crate_dir) {
+                timeout
+            } else {
+                compile_timeout
+            };
+            let clear_node_results = (seq_custom_mod_path
+                && explicit_node_filters.is_empty()
+                && file_mod_prefix.is_none())
+                || (explicit_node_filters.is_empty()
+                    && exact_node_matches.is_none()
+                    && (!root_sibling_prefixes.is_empty() || !ambiguous_mod_prefixes.is_empty()));
+            let has_filter_for_zero_check = file_mod_prefix.is_some()
+                || rust_module_filter_for_file(test_file).is_some()
+                || !explicit_node_filters.is_empty()
+                || k_expr.is_some_and(|k| !k.trim().is_empty());
+            pending_direct_jobs.push(PendingDirectExecJob {
+                test_file: test_file.clone(),
+                dep_hash: dep_hash.clone(),
+                workdir,
+                exe_path: exe_path.clone(),
+                args: direct_args,
+                seq_timeout,
+                clear_node_results,
+                has_filter_for_zero_check,
+            });
+            continue;
+        }
+        let mut command = {
+            let mut cmd = if using_nextest
+                && let Some(ref nx) = nextest_cmd
+                && let Some((nx_prog, nx_base)) = nx.split_first()
+            {
+                let mut c = Command::new(nx_prog);
+                c.current_dir(cmd_cwd);
+                apply_cargo_exec_env(&mut c, source_label);
+                c.args(nx_base);
+                c.arg("run").arg("--no-fail-fast");
+                if let Some(ref pn) = cmd_pkg_for_cwd {
+                    c.arg("-p").arg(pn);
+                }
+                c
+            } else {
+                let mut c = Command::new(program);
+                c.current_dir(cmd_cwd);
+                apply_cargo_exec_env(&mut c, source_label);
+                c.args(base_args);
+                c.arg("test");
+                if let Some(ref pn) = cmd_pkg_for_cwd {
+                    c.arg("-p").arg(pn);
+                }
+                c
+            };
+            apply_target_args(&mut cmd);
+            if using_nextest {
+                if let Some(ref f) = single_fallback_filter
+                    && !f.trim().is_empty()
+                {
+                    cmd.arg(f);
+                }
+                for arg in extra_args {
+                    cmd.arg(arg);
+                }
+                if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
+                    cmd.arg("--run-ignored").arg("ignored-only");
+                }
+            } else if let Some(ref exact_names) = exact_node_matches {
+                for arg in cargo_extra_args {
+                    cmd.arg(arg);
+                }
+                cmd.arg("--").arg("--exact");
+                for name in exact_names {
+                    cmd.arg(name);
+                }
+                if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
+                    cmd.arg("--ignored");
+                }
+                for arg in harness_extra_args {
+                    if arg == "--exact" {
+                        continue;
+                    }
+                    cmd.arg(arg);
+                }
+            } else {
+                if explicit_node_filters.len() == 1 {
+                    cmd.arg(&explicit_node_filters[0]);
+                } else if let Some(ref f) = single_fallback_filter
+                    && !f.trim().is_empty()
+                {
+                    cmd.arg(f);
+                }
+                for arg in cargo_extra_args {
+                    cmd.arg(arg);
+                }
+                let needs_harness_sep = explicit_node_filters.len() > 1
+                    || mark_expr.is_some_and(|m| m == "ignore" || m == "ignored")
+                    || !harness_extra_args.is_empty();
+                if needs_harness_sep {
+                    cmd.arg("--");
+                    if explicit_node_filters.len() > 1 {
+                        for f in &explicit_node_filters {
+                            cmd.arg(f);
+                        }
+                    }
+                    if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
+                        cmd.arg("--ignored");
+                    }
+                    for arg in harness_extra_args {
+                        cmd.arg(arg);
+                    }
                 }
             }
-        }
+            cmd
+        };
 
         let seq_timeout = if precompiled_duration_ms.contains_key(&crate_dir) {
             timeout
@@ -2848,6 +3343,173 @@ pub(super) fn execute_cargo_test_batch(
                 Some(output.status.code().filter(|&c| c != 0).unwrap_or(101))
             },
         });
+    }
+
+    if !pending_direct_jobs.is_empty() {
+        let is_bg = source_label == "background";
+        let active_fg = ACTIVE_FOREGROUND_RUNS.load(Ordering::Acquire);
+        let thread_budget = crate::pressure::effective_cargo_build_jobs(is_bg, active_fg)
+            .unwrap_or_else(|| crate::pressure::effective_parallel_workers(4))
+            .max(1);
+        let workers = crate::pressure::effective_parallel_workers(4)
+            .min(thread_budget)
+            .min(pending_direct_jobs.len())
+            .max(1);
+        let threads_per_worker = (thread_budget / workers).max(1);
+        let chunk_size = pending_direct_jobs.len().div_ceil(workers).max(1);
+        let run_one_job = |job: &PendingDirectExecJob| -> Result<(CachedTestRecord, String)> {
+            let started_ms = now_unix_ms();
+            let mut cmd = Command::new(&job.exe_path);
+            cmd.current_dir(&job.workdir);
+            apply_direct_rust_exe_env(&mut cmd, &job.workdir, source_label);
+            if workers > 1 {
+                let per_str = threads_per_worker.to_string();
+                if std::env::var_os("RUST_TEST_THREADS").is_none() {
+                    cmd.env("RUST_TEST_THREADS", &per_str);
+                }
+                if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+                    cmd.env("RAYON_NUM_THREADS", &per_str);
+                }
+            }
+            cmd.args(&job.args);
+            const CARGO_DIRECT_MAX_BYTES: usize = 2 * 1024 * 1024;
+            let output = run_command_with_timeout_tracked(
+                &mut cmd,
+                job.seq_timeout,
+                CARGO_DIRECT_MAX_BYTES,
+                if workers == 1 { active_pgid } else { None },
+                active_pgids,
+            )?;
+            if output.timed_out {
+                return Err(invalid(format!(
+                    "cargo test execution timed out after {}s",
+                    job.seq_timeout.as_secs()
+                ))
+                .into());
+            }
+            if output.cancelled {
+                return Err(invalid(
+                    "TEST_CANCELLED: cargo test child process group was terminated",
+                )
+                .into());
+            }
+            let output_truncated = output.stdout.len() >= CARGO_DIRECT_MAX_BYTES
+                || output.stderr.len() >= CARGO_DIRECT_MAX_BYTES;
+            let stdout_str = String::from_utf8_lossy(&output.stdout);
+            let stderr_str = String::from_utf8_lossy(&output.stderr);
+            let combined_out = match (stdout_str.trim().is_empty(), stderr_str.trim().is_empty()) {
+                (true, _) => stderr_str.to_string(),
+                (_, true) => stdout_str.to_string(),
+                (false, false) => format!("{}\n{}", stdout_str.trim(), stderr_str.trim()),
+            };
+            let snippet = truncate_str(&combined_out, 8192);
+            let overall_success = output.status.success();
+            let mut stats = parse_cargo_test_output(
+                &combined_out,
+                &job.test_file,
+                output.duration_ms,
+                overall_success,
+            );
+            if output_truncated || job.clear_node_results {
+                stats.node_results.clear();
+            }
+            let zero_test_filtered = stats.passed == 0
+                && stats.failed == 0
+                && stats.skipped == 0
+                && stats.errors == 0
+                && job.has_filter_for_zero_check;
+            let outcome = if stats.failed > 0 {
+                TestOutcome::Failed
+            } else if stats.errors > 0 {
+                TestOutcome::Error
+            } else if stats.passed > 0 && stats.skipped == 0 {
+                TestOutcome::Passed
+            } else if (stats.skipped > 0 || zero_test_filtered) && overall_success {
+                TestOutcome::Skipped
+            } else if overall_success {
+                TestOutcome::Passed
+            } else {
+                TestOutcome::Failed
+            };
+            let now = now_unix_ms();
+            Ok((
+                CachedTestRecord {
+                    test_file: job.test_file.clone(),
+                    dep_hash: job.dep_hash.clone(),
+                    outcome,
+                    passed: stats.passed,
+                    failed: stats.failed,
+                    skipped: stats.skipped,
+                    errors: stats.errors,
+                    duration_ms: stats.duration_ms,
+                    failed_nodeids: stats.failed_nodeids,
+                    output_snippet: if outcome.is_green() {
+                        String::new()
+                    } else {
+                        snippet.clone()
+                    },
+                    updated_unix_ms: now,
+                    source: source_label.to_string(),
+                    environment_hash: environment_hash.to_string(),
+                    tctx_version: env!("CARGO_PKG_VERSION").to_string(),
+                    runner_mode: "cargo_test".to_string(),
+                    started_unix_ms: started_ms,
+                    completed_unix_ms: now,
+                    dynamic_dependencies: Vec::new(),
+                    dynamic_dependencies_complete: !zero_test_filtered && !output_truncated,
+                    node_results: stats.node_results,
+                    external_module_stamps: BTreeMap::new(),
+                    exit_code: if outcome.is_green() || outcome == TestOutcome::Skipped {
+                        None
+                    } else {
+                        Some(output.status.code().filter(|&c| c != 0).unwrap_or(101))
+                    },
+                },
+                snippet,
+            ))
+        };
+        if workers <= 1 {
+            for job in &pending_direct_jobs {
+                let (rec, snippet) = run_one_job(job)?;
+                if !snippet.trim().is_empty() {
+                    all_outputs.push(snippet);
+                }
+                records.push(rec);
+            }
+        } else {
+            let run_one_job_ref = &run_one_job;
+            let chunk_results: Vec<Result<Vec<(CachedTestRecord, String)>>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = pending_direct_jobs
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || -> Result<Vec<(CachedTestRecord, String)>> {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for job in chunk {
+                                    out.push(run_one_job_ref(job)?);
+                                }
+                                Ok(out)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .map_err(|_| invalid("direct rust test worker panicked").into())
+                                .and_then(|r| r)
+                        })
+                        .collect()
+                });
+            for chunk_res in chunk_results {
+                for (rec, snippet) in chunk_res? {
+                    if !snippet.trim().is_empty() {
+                        all_outputs.push(snippet);
+                    }
+                    records.push(rec);
+                }
+            }
+        }
     }
 
     Ok((records, all_outputs.join("\n")))

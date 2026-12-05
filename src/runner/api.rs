@@ -669,7 +669,7 @@ impl ManagedRoot {
             // Avoid blocking read-only test_affected on heavy `cargo clippy --all-targets`;
             // enqueue uncached Rust files for background clippy when background execution is enabled.
             let mut guard = self.lock_state();
-            let bg_enabled = guard.spec.policy.background_enabled;
+            let bg_enabled = guard.spec.policy.background_enabled && !rust_background_paused();
             let mut uncached_rs = false;
             for f in &rs_lint_changed {
                 if let Some(node) = guard.graph.files.get(f)

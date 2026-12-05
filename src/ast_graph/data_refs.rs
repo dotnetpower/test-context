@@ -146,7 +146,22 @@ impl DependencyGraph {
                 .iter()
                 .filter_map(|s| s.strip_prefix("fe_raw_url_fs:"))
                 .collect();
+            let rs_embed_parent_refs: std::collections::HashSet<&str> = node
+                .parsed
+                .defined_symbols
+                .iter()
+                .filter_map(|s| s.strip_prefix("rust_raw_embed:"))
+                .collect();
+            let rs_embed_crate_refs: std::collections::HashSet<&str> = node
+                .parsed
+                .defined_symbols
+                .iter()
+                .filter_map(|s| s.strip_prefix("rust_raw_embed_crate:"))
+                .collect();
             let is_rs_source = src_path.ends_with(".rs");
+            let is_rs_build_script = src_path == "build.rs" || src_path.ends_with("/build.rs");
+            let strict_rust_io = self.rust_strict_dynamic_io
+                || std::env::var_os("TCTX_RUST_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
             let is_py_source = src_path.ends_with(".py");
             let mut candidates = BTreeSet::new();
             let mut missing_candidates = BTreeSet::new();
@@ -256,11 +271,22 @@ impl DependencyGraph {
                 let is_cwd_runtime_io = cwd_raw_fs_refs.contains(data_ref.as_str());
                 let is_url_source_only =
                     url_raw_fs_refs.contains(data_ref.as_str()) && !is_cwd_runtime_io;
+                let is_rs_parent_only = is_rs_source
+                    && rs_embed_parent_refs.contains(data_ref.as_str())
+                    && !rs_embed_crate_refs.contains(data_ref.as_str())
+                    && !is_cwd_runtime_io;
+                let is_rs_crate_only = is_rs_source
+                    && rs_embed_crate_refs.contains(data_ref.as_str())
+                    && !rs_embed_parent_refs.contains(data_ref.as_str())
+                    && !is_cwd_runtime_io;
                 let mut escaped_ref_exists = false;
                 let mut any_base_inside = false;
-                if is_url_source_only {
-                    // `fe_raw_url_fs:` comes from WHATWG `new URL(..., import.meta.url)` and
-                    // resolves EXCLUSIVELY relative to the source file's containing directory.
+                if is_url_source_only || is_rs_parent_only {
+                    // `fe_raw_url_fs:` (WHATWG `new URL(..., import.meta.url)`) AND Rust
+                    // `include_str!`/`include_bytes!` (`rust_raw_embed:`) resolve EXCLUSIVELY
+                    // relative to the source file's containing directory (`parent`). Never test
+                    // `workspace.root.join(data_ref)` for these, or valid in-repo `../assets/...`
+                    // paths would falsely escape `workspace.root`!
                     if raw_path_traverses_symlink(&workspace.root.join(parent), data_ref) {
                         escaped_ref_exists = true;
                     } else if let Some(norm_rel) = normalize_lexical_rel(&parent.join(data_ref)) {
@@ -268,6 +294,29 @@ impl DependencyGraph {
                         consider_ref(norm_rel, &mut candidates, &mut missing_candidates);
                     } else {
                         escaped_ref_exists = true;
+                    }
+                } else if is_rs_crate_only {
+                    // `concat!(env!("CARGO_MANIFEST_DIR"), "/...")` resolves EXCLUSIVELY relative
+                    // to the owning Cargo crate directory (`rs_crate_dirs`).
+                    for base_dir in &rs_crate_dirs {
+                        let abs_base = if base_dir.is_empty() {
+                            workspace.root.clone()
+                        } else {
+                            workspace.root.join(base_dir)
+                        };
+                        let rel_joined = if base_dir.is_empty() {
+                            std::path::PathBuf::from(data_ref)
+                        } else {
+                            Path::new(base_dir).join(data_ref)
+                        };
+                        if raw_path_traverses_symlink(&abs_base, data_ref) {
+                            escaped_ref_exists = true;
+                        } else if let Some(norm_base) = normalize_lexical_rel(&rel_joined) {
+                            any_base_inside = true;
+                            consider_ref(norm_base, &mut candidates, &mut missing_candidates);
+                        } else {
+                            escaped_ref_exists = true;
+                        }
                     }
                 } else {
                     if raw_path_traverses_symlink(&workspace.root, data_ref) {
@@ -325,12 +374,22 @@ impl DependencyGraph {
                     escaped_ref_exists = true;
                 }
                 drop(consider_ref);
-                if !is_c_cpp_source && !is_py_source && (ref_budget_exceeded || escaped_ref_exists) {
-                    // Scope per-file untrackable data_ref issues to `src_path` rather than
-                    // disabling caching globally for unrelated tests in the workspace.
-                    // Python files rely on Zygote's runtime `sys.addaudithook` to detect actual
-                    // reads of ignored/external files rather than poisoning on string constants.
-                    self.untrackable_data_ref_files.insert(src_path.clone());
+                if !is_c_cpp_source
+                    && !is_py_source
+                    && (ref_budget_exceeded || escaped_ref_exists)
+                {
+                    // For Rust in default mode (`rust_strict_dynamic_io == false`), fail closed on
+                    // compile-time embeds (`include_str!`/`include_bytes!`) and `build.rs` directives,
+                    // while treating runtime literal `fs::read("data/...")` / string constants pointing
+                    // to excluded runtime dirs consistently with dynamic `fs::read(var)`.
+                    let rs_must_fail_closed = !is_rs_source
+                        || strict_rust_io
+                        || is_rs_build_script
+                        || is_rs_parent_only
+                        || is_rs_crate_only;
+                    if rs_must_fail_closed {
+                        self.untrackable_data_ref_files.insert(src_path.clone());
+                    }
                 }
                 // Also resolve workspace package-based tsconfig `extends` (e.g. `@acme/config`,
                 // `@acme/config/base`, respecting package.json `tsconfig` and exact/wildcard `exports`).

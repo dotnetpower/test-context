@@ -258,7 +258,7 @@ pub(super) fn crate_uses_custom_mod_path(root: &Path, crate_dir: &str) -> bool {
         };
         for entry in entries.flatten() {
             scanned += 1;
-            if scanned > 1_024 {
+            if scanned > 16_384 {
                 // Fail closed on huge source trees if we couldn't finish scanning.
                 return true;
             }
@@ -1023,6 +1023,428 @@ pub(super) fn resolve_rust_mod_prefixes_from_root(
     (results, ambiguous)
 }
 
+/// Pre-indexed module tree rooted at a single Cargo target root (`src/lib.rs`, `src/main.rs`,
+/// integration test root, etc.), built in one DFS pass and reused across all queried files in a
+/// crate so large crates (500+ modules) never re-read every `.rs` file per target.
+#[derive(Debug, Default)]
+pub(super) struct RustModTreeIndex {
+    pub(super) prefixes_by_file: BTreeMap<String, Vec<String>>,
+    pub(super) ambiguous_files: BTreeSet<String>,
+    pub(super) global_ambiguous: bool,
+}
+
+impl RustModTreeIndex {
+    pub(super) fn build(crate_root: &Path, root_rel: &str) -> Self {
+        let norm_root = root_rel.trim_start_matches("./").replace('\\', "/");
+        let mut index = Self::default();
+        // (cur_rel, cur_pfx, is_crate_root, depth, inherited_ambiguity, ancestor_files)
+        let mut stack: Vec<(String, String, bool, usize, bool, Vec<String>)> = vec![(
+            norm_root.clone(),
+            String::new(),
+            true,
+            0,
+            false,
+            vec![norm_root],
+        )];
+        let mut visited: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::with_capacity(64);
+        let mut source_cache: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::with_capacity(64);
+        while let Some((cur_rel, cur_pfx, is_crate_root, depth, inherited_amb, chain)) = stack.pop()
+        {
+            if depth > 64 {
+                index.global_ambiguous = true;
+                continue;
+            }
+            if !visited.insert((cur_rel.clone(), cur_pfx.clone())) {
+                continue;
+            }
+            let Some(source) = source_cache
+                .entry(cur_rel.clone())
+                .or_insert_with(|| {
+                    std::fs::read(crate_root.join(&cur_rel))
+                        .ok()
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                })
+                .as_deref()
+            else {
+                continue;
+            };
+            let (ext_mods, inline_prefixes) = extract_rust_external_mods_with_ancestry(source);
+            let cur_path = Path::new(&cur_rel);
+            let cur_dir = cur_path
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let cur_stem = cur_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let is_mod_dir_root = is_crate_root || cur_stem == "mod";
+            let join_dir = |base: &str, rel: &str| -> String {
+                let clean = rel.trim_start_matches("./").replace('\\', "/");
+                if base.is_empty() {
+                    clean
+                } else {
+                    format!("{base}/{clean}")
+                }
+            };
+            for m in &ext_mods {
+                let mut local_full = String::new();
+                let mut any_inline_anc_cond = false;
+                for (anc, _, anc_cond) in &m.inline_ancestors {
+                    local_full.push_str(anc);
+                    local_full.push_str("::");
+                    any_inline_anc_cond |= *anc_cond;
+                }
+                local_full.push_str(&m.name);
+                local_full.push_str("::");
+                let collides_with_inline = inline_prefixes.contains(&local_full);
+                let branch_amb = inherited_amb
+                    || collides_with_inline
+                    || m.is_conditional_path
+                    || any_inline_anc_cond;
+                let next_pfx = format!("{cur_pfx}{local_full}");
+
+                let initial_base = if is_mod_dir_root {
+                    cur_dir.clone()
+                } else {
+                    join_dir(&cur_dir, cur_stem)
+                };
+                let mut base_dirs: Vec<String> = vec![initial_base];
+                for (anc_name, anc_paths, anc_cond) in &m.inline_ancestors {
+                    let mut next_dirs = Vec::new();
+                    for bd in &base_dirs {
+                        if anc_paths.is_empty() {
+                            next_dirs.push(join_dir(bd, anc_name));
+                        } else {
+                            for ap in anc_paths {
+                                next_dirs.push(join_dir(bd, ap));
+                            }
+                            if *anc_cond {
+                                next_dirs.push(join_dir(bd, anc_name));
+                            }
+                        }
+                    }
+                    next_dirs.sort();
+                    next_dirs.dedup();
+                    base_dirs = next_dirs;
+                }
+
+                let mut candidates: Vec<String> = Vec::new();
+                if !m.custom_paths.is_empty() {
+                    let path_bases: Vec<&str> = if m.inline_ancestors.is_empty() {
+                        vec![cur_dir.as_str()]
+                    } else {
+                        base_dirs.iter().map(String::as_str).collect()
+                    };
+                    for pb in path_bases {
+                        for pa in &m.custom_paths {
+                            let norm_pa = pa.trim_start_matches("./").replace('\\', "/");
+                            candidates.push(join_dir(pb, &norm_pa));
+                        }
+                    }
+                    if m.is_conditional_path {
+                        for bd in &base_dirs {
+                            candidates.push(join_dir(bd, &format!("{}.rs", m.name)));
+                            candidates.push(join_dir(bd, &format!("{}/mod.rs", m.name)));
+                        }
+                    }
+                } else {
+                    for bd in &base_dirs {
+                        candidates.push(join_dir(bd, &format!("{}.rs", m.name)));
+                        candidates.push(join_dir(bd, &format!("{}/mod.rs", m.name)));
+                    }
+                }
+                candidates.sort();
+                candidates.dedup();
+                for cand in candidates {
+                    let Some(norm_cand) =
+                        crate::ast_graph::normalize_lexical_rel(Path::new(&cand))
+                    else {
+                        continue;
+                    };
+                    if crate_root.join(&norm_cand).is_file() {
+                        let entry = index
+                            .prefixes_by_file
+                            .entry(norm_cand.clone())
+                            .or_default();
+                        if !entry.contains(&next_pfx) {
+                            entry.push(next_pfx.clone());
+                        }
+                        if branch_amb {
+                            index.ambiguous_files.insert(norm_cand.clone());
+                        }
+                        if chain.contains(&norm_cand) {
+                            index.global_ambiguous = true;
+                            index.ambiguous_files.insert(norm_cand);
+                        } else if !visited.contains(&(norm_cand.clone(), next_pfx.clone())) {
+                            let mut next_chain = chain.clone();
+                            next_chain.push(norm_cand.clone());
+                            stack.push((
+                                norm_cand,
+                                next_pfx.clone(),
+                                false,
+                                depth + 1,
+                                branch_amb,
+                                next_chain,
+                            ));
+                        }
+                    } else if branch_amb {
+                        // Even when a conditional candidate does not exist on disk, record it if
+                        // someone explicitly queries that path.
+                        index.ambiguous_files.insert(norm_cand);
+                    }
+                }
+            }
+        }
+        for pfxs in index.prefixes_by_file.values_mut() {
+            pfxs.sort();
+            pfxs.dedup();
+        }
+        index
+    }
+
+    pub(super) fn lookup(&self, target_rel: &str) -> (&[String], bool) {
+        let norm_target = target_rel.trim_start_matches("./").replace('\\', "/");
+        let pfxs = self
+            .prefixes_by_file
+            .get(&norm_target)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let amb = self.global_ambiguous || self.ambiguous_files.contains(&norm_target);
+        (pfxs, amb)
+    }
+}
+
+/// Per-crate cached module tree indexes for all Cargo target roots (`[lib]`, `[[bin]]`, `[[test]]`),
+/// eliminating O(N^2) filesystem rescans when batching or resolving ownership for many files.
+#[derive(Debug, Default)]
+pub(super) struct CrateModTreeCache {
+    roots: std::collections::HashMap<String, RustModTreeIndex>,
+    auto_bins: Option<Vec<(String, String)>>,
+    auto_flat_tests: Option<Vec<(String, String)>>,
+}
+
+impl CrateModTreeCache {
+    fn index_for_root(&mut self, crate_root: &Path, root_rel: &str) -> &RustModTreeIndex {
+        let key = root_rel.trim_start_matches("./").replace('\\', "/");
+        self.roots
+            .entry(key.clone())
+            .or_insert_with(|| RustModTreeIndex::build(crate_root, &key))
+    }
+
+    fn auto_bins(&mut self, crate_root: &Path) -> Vec<(String, String)> {
+        self.auto_bins
+            .get_or_insert_with(|| auto_discovered_rust_bin_roots(crate_root))
+            .clone()
+    }
+
+    fn auto_flat_tests(&mut self, crate_root: &Path) -> Vec<(String, String)> {
+        self.auto_flat_tests
+            .get_or_insert_with(|| {
+                let mut out = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(crate_root.join("tests")) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file()
+                            && p.extension().and_then(|e| e.to_str()) == Some("rs")
+                            && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                            && let Some(stem) = fname.strip_suffix(".rs")
+                        {
+                            out.push((format!("tests/{fname}"), stem.to_string()));
+                        }
+                    }
+                }
+                out.sort();
+                out
+            })
+            .clone()
+    }
+
+    pub(super) fn resolve_child_target_ownership(
+        &mut self,
+        crate_root: &Path,
+        manifest: &CargoManifestTargets,
+        rel_in: &str,
+        explicit_cargo_target: Option<&str>,
+    ) -> RustTargetChildOwnership {
+        let restrict_lib = explicit_cargo_target == Some("lib");
+        let restrict_bins = explicit_cargo_target == Some("bins");
+        let restrict_bin_name = explicit_cargo_target.and_then(|t| t.strip_prefix("bin:"));
+        let restrict_test_name = explicit_cargo_target.and_then(|t| t.strip_prefix("test:"));
+        let include_lib = restrict_lib || explicit_cargo_target.is_none();
+        let include_bins =
+            restrict_bins || restrict_bin_name.is_some() || explicit_cargo_target.is_none();
+        let include_tests = restrict_test_name.is_some() || explicit_cargo_target.is_none();
+
+        let mut owners: Vec<(u8, String, String)> = Vec::new();
+        let mut any_ambiguous = false;
+        if include_lib
+            && let Some(ref lp) = manifest.lib_path
+        {
+            let idx = self.index_for_root(crate_root, lp);
+            let (pfxs, amb) = idx.lookup(rel_in);
+            any_ambiguous |= amb;
+            for pfx in pfxs {
+                owners.push((0, String::new(), pfx.clone()));
+            }
+        }
+        if include_bins {
+            for (bin_root, bin_names) in &manifest.custom_bins {
+                for bin_name in bin_names {
+                    if restrict_bin_name.is_some_and(|wanted| wanted != bin_name.as_str()) {
+                        continue;
+                    }
+                    let idx = self.index_for_root(crate_root, bin_root);
+                    let (pfxs, amb) = idx.lookup(rel_in);
+                    any_ambiguous |= amb;
+                    for pfx in pfxs {
+                        owners.push((1, bin_name.clone(), pfx.clone()));
+                    }
+                }
+            }
+            if manifest.autobins {
+                let auto_bins = self.auto_bins(crate_root);
+                for (bin_root, bin_name) in auto_bins {
+                    if restrict_bin_name.is_some_and(|wanted| wanted != bin_name.as_str()) {
+                        continue;
+                    }
+                    if bin_root != rel_in && !manifest.custom_bins.contains_key(&bin_root) {
+                        let idx = self.index_for_root(crate_root, &bin_root);
+                        let (pfxs, amb) = idx.lookup(rel_in);
+                        any_ambiguous |= amb;
+                        for pfx in pfxs {
+                            owners.push((1, bin_name.clone(), pfx.clone()));
+                        }
+                    }
+                }
+            }
+            if let Some(ref main_name) = manifest.main_bin
+                && restrict_bin_name.is_none_or(|wanted| wanted == main_name.as_str())
+                && crate_root.join("src/main.rs").is_file()
+                && !manifest.custom_bins.contains_key("src/main.rs")
+            {
+                let idx = self.index_for_root(crate_root, "src/main.rs");
+                let (pfxs, amb) = idx.lookup(rel_in);
+                any_ambiguous |= amb;
+                for pfx in pfxs {
+                    owners.push((1, main_name.clone(), pfx.clone()));
+                }
+            }
+        }
+        if include_tests {
+            for (test_root, test_names) in &manifest.custom_tests {
+                for test_name in test_names {
+                    if restrict_test_name.is_some_and(|wanted| wanted != test_name.as_str()) {
+                        continue;
+                    }
+                    let idx = self.index_for_root(crate_root, test_root);
+                    let (pfxs, amb) = idx.lookup(rel_in);
+                    any_ambiguous |= amb;
+                    for pfx in pfxs {
+                        owners.push((2, test_name.clone(), pfx.clone()));
+                    }
+                }
+            }
+            if manifest.autotests
+                && let Some(rest) = rel_in.strip_prefix("tests/")
+            {
+                if let Some((dir_name, _)) = rest.split_once('/')
+                    && restrict_test_name.is_none_or(|wanted| wanted == dir_name)
+                {
+                    let nested_root = format!("tests/{dir_name}/main.rs");
+                    if crate_root.join(&nested_root).is_file() {
+                        let idx = self.index_for_root(crate_root, &nested_root);
+                        let (pfxs, amb) = idx.lookup(rel_in);
+                        any_ambiguous |= amb;
+                        for pfx in pfxs {
+                            owners.push((2, dir_name.to_string(), pfx.clone()));
+                        }
+                    }
+                }
+                let flat_tests = self.auto_flat_tests(crate_root);
+                for (root_rel, stem) in flat_tests {
+                    if restrict_test_name.is_none_or(|wanted| wanted == stem.as_str())
+                        && root_rel != rel_in
+                    {
+                        let idx = self.index_for_root(crate_root, &root_rel);
+                        let (pfxs, amb) = idx.lookup(rel_in);
+                        any_ambiguous |= amb;
+                        for pfx in pfxs {
+                            owners.push((2, stem.clone(), pfx.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if any_ambiguous {
+            return RustTargetChildOwnership::Ambiguous;
+        }
+        owners.sort();
+        owners.dedup();
+        match owners.as_slice() {
+            [] => RustTargetChildOwnership::None,
+            [(0, _, pfx)] => RustTargetChildOwnership::UniqueLib(pfx.clone()),
+            [(1, bin, pfx)] => RustTargetChildOwnership::UniqueBin(bin.clone(), pfx.clone()),
+            [(2, test, pfx)] => RustTargetChildOwnership::UniqueTest(test.clone(), pfx.clone()),
+            slice
+                if explicit_cargo_target == Some("bins")
+                    && slice.iter().all(|(kind, _, _)| *kind == 1) =>
+            {
+                RustTargetChildOwnership::MultipleBins(
+                    slice
+                        .iter()
+                        .map(|(_, bin, pfx)| (bin.clone(), pfx.clone()))
+                        .collect(),
+                )
+            }
+            _ => RustTargetChildOwnership::Ambiguous,
+        }
+    }
+
+    pub(super) fn custom_mod_prefix_for_file(
+        &mut self,
+        crate_root: &Path,
+        manifest: &CargoManifestTargets,
+        rel_in: &str,
+    ) -> Option<String> {
+        let mut matches = Vec::new();
+        let mut any_ambiguous = false;
+        let mut roots: Vec<String> = Vec::new();
+        if let Some(ref lp) = manifest.lib_path {
+            roots.push(lp.clone());
+        }
+        if manifest.main_bin.is_some() && crate_root.join("src/main.rs").is_file() {
+            roots.push("src/main.rs".to_string());
+        }
+        if manifest.autobins {
+            for (bin_root, _) in self.auto_bins(crate_root) {
+                roots.push(bin_root);
+            }
+        }
+        for bin_root in manifest.custom_bins.keys() {
+            roots.push(bin_root.clone());
+        }
+        for root_file in roots {
+            let idx = self.index_for_root(crate_root, &root_file);
+            let (pfxs, amb) = idx.lookup(rel_in);
+            any_ambiguous |= amb;
+            matches.extend(pfxs.iter().cloned());
+        }
+        if any_ambiguous {
+            return None;
+        }
+        matches.sort();
+        matches.dedup();
+        if matches.len() == 1 {
+            matches.into_iter().next()
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) fn auto_discovered_rust_bin_roots(crate_root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let bin_dir = crate_root.join("src/bin");
@@ -1252,50 +1674,6 @@ pub(super) fn rust_file_is_shared_across_targets(root: &Path, test_file: &str) -
         return true;
     }
     matches!(child_ownership, RustTargetChildOwnership::Ambiguous)
-}
-
-/// Attempts to uniquely resolve the declared module prefix (e.g. `renamed::`) for `test_file`
-/// when its crate uses `#[path = "..."]` module overrides. Returns `None` if ambiguous/unresolved.
-pub(super) fn custom_mod_prefix_for_file(root: &Path, crate_dir: &str, test_file: &str) -> Option<String> {
-    let crate_root = if crate_dir.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(crate_dir)
-    };
-    let crate_rel = rel_path_in_crate(crate_dir, test_file);
-    let manifest = parse_cargo_manifest_targets(&crate_root);
-    let mut matches = Vec::new();
-    let mut any_ambiguous = false;
-    let mut roots: Vec<String> = Vec::new();
-    if let Some(ref lp) = manifest.lib_path {
-        roots.push(lp.clone());
-    }
-    if manifest.main_bin.is_some() && crate_root.join("src/main.rs").is_file() {
-        roots.push("src/main.rs".to_string());
-    }
-    if manifest.autobins {
-        for (bin_root, _) in auto_discovered_rust_bin_roots(&crate_root) {
-            roots.push(bin_root);
-        }
-    }
-    for bin_root in manifest.custom_bins.keys() {
-        roots.push(bin_root.clone());
-    }
-    for root_file in roots {
-        let (pfxs, amb) = resolve_rust_mod_prefixes_from_root(&crate_root, &root_file, crate_rel);
-        any_ambiguous |= amb;
-        matches.extend(pfxs);
-    }
-    if any_ambiguous {
-        return None;
-    }
-    matches.sort();
-    matches.dedup();
-    if matches.len() == 1 {
-        matches.into_iter().next()
-    } else {
-        None
-    }
 }
 
 /// Resolves the owning Cargo `--test <target>` name (and optional submodule prefix) for a Rust

@@ -1806,3 +1806,112 @@ fn ast_snapshot_hashes_lossless_os_bytes_and_rejects_duplicate_paths() {
         "2-hop Rust barrel tree-shaking must isolate unrelated sibling modules"
     );
 }
+
+#[test]
+fn rust_dynamic_io_cacheable_by_default_and_strict_opt_in() {
+    let mut graph = DependencyGraph::new();
+    graph.insert_file_bytes(
+        "Cargo.toml",
+        b"[package]\nname = \"io_demo\"\nversion = \"0.1.0\"\n",
+    );
+    graph.insert_file_bytes(
+        "src/io_util.rs",
+        b"use std::fs;\npub fn load(p: &str) -> String { fs::read_to_string(p).unwrap_or_default() }\n",
+    );
+    graph.insert_file_bytes(
+        "src/temp_only.rs",
+        b"use std::env;\n#[test]\nfn test_scratch() { let _ = env::temp_dir(); }\n",
+    );
+    graph.insert_file_bytes(
+        "src/dyn_inc.rs",
+        b"include!(some_macro!());\n#[test]\nfn test_inc() {}\n",
+    );
+    graph.insert_file_bytes(
+        "src/outdir_inc.rs",
+        b"include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n#[test]\nfn test_outdir() {}\n",
+    );
+    graph.insert_file_bytes(
+        "build.rs",
+        b"fn main() {\n    println!(\"cargo:rerun-if-changed=templates\");\n    println!(\"cargo:rerun-if-changed=templates/{}\", \"a.html\");\n}\n",
+    );
+    graph.insert_file_bytes(
+        "src/lib.rs",
+        b"pub mod io_util;\npub mod temp_only;\npub mod dyn_inc;\npub mod outdir_inc;\n",
+    );
+    graph.insert_file_bytes(
+        "tests/uses_io.rs",
+        b"use io_demo::io_util::load;\n#[test]\nfn test_load() { let _ = load(\"x\"); }\n",
+    );
+    graph.recompute_edges();
+
+    // Default mode: standard `fs::read_to_string(var)`, `temp_dir()`, `OUT_DIR` codegen include!,
+    // and directory-covered `cargo:rerun-if-changed=templates/{}` remain cacheable while truly
+    // dynamic `include!(some_macro!())` stays fail-closed untrackable.
+    assert!(!graph.untrackable_tests.contains("tests/uses_io.rs"));
+    assert!(!graph.untrackable_tests.contains("src/temp_only.rs"));
+    assert!(!graph.untrackable_tests.contains("src/outdir_inc.rs"));
+    assert!(graph.untrackable_tests.contains("src/dyn_inc.rs"));
+
+    // Uncovered dynamic `cargo:rerun-if-changed={}` must still mark `rust_dynamic_include`.
+    let uncovered_build = parse_rust_source("fn main() { println!(\"cargo:rerun-if-changed={}\", p); }\n");
+    assert!(uncovered_build.defined_symbols.contains(&"rust_dynamic_include".to_string()));
+
+    // Strict opt-in mode (`rust_strict_dynamic_io = true`): dynamic fs calls and OUT_DIR includes
+    // mark dependent tests untrackable, while pure `temp_dir()` still only requires `rust_dynamic_env`.
+    graph.rust_strict_dynamic_io = true;
+    graph.refresh_untrackable_tests();
+    assert!(graph.untrackable_tests.contains("tests/uses_io.rs"));
+    assert!(graph.untrackable_tests.contains("src/outdir_inc.rs"));
+    assert!(!graph.untrackable_tests.contains("src/temp_only.rs"));
+    assert!(graph.untrackable_tests.contains("src/dyn_inc.rs"));
+
+    // Diagnostic reasons surfaced via `file_graph_info`
+    let dyn_info = graph.file_graph_info("src/dyn_inc.rs").unwrap();
+    assert!(!dyn_info.cacheable);
+    assert!(
+        dyn_info
+            .untrackable_reasons
+            .iter()
+            .any(|r| r.contains("rust_dynamic_include")),
+        "{:?}",
+        dyn_info.untrackable_reasons
+    );
+
+    // Rust `include_str!("../assets/a.js")` resolves strictly relative to the `.rs` file's parent
+    // (NOT workspace root!) so valid in-repo parent-relative embeds remain cacheable.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("sub_crate/src")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("sub_crate/assets")).unwrap();
+    std::fs::write(
+        tmp.path().join("sub_crate/Cargo.toml"),
+        "[package]\nname = \"sub_crate\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("sub_crate/assets/app.js"),
+        "export const x = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("sub_crate/src/lib.rs"),
+        "pub const JS: &str = include_str!(\"../assets/app.js\");\npub const FMT: &str = \"{}/0001_init.sql\";\npub const RULE_STR: &str = \"cargo:rerun-if-changed=src\";\npub fn read_ignored() -> String { std::fs::read_to_string(\"data/runtime.json\").unwrap_or_default() }\n#[test]\nfn test_embed() { assert!(!JS.is_empty()); }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp.path().join("data")).unwrap();
+    std::fs::write(tmp.path().join("data/runtime.json"), "{}\n").unwrap();
+    let ws = Workspace::new_with_excludes(
+        tmp.path(),
+        vec![],
+        vec![],
+        vec!["data/**".to_string()],
+        true,
+    )
+    .unwrap();
+    let ws_graph = DependencyGraph::build(&ws, &MemoryPolicy::default()).unwrap();
+    let embed_info = ws_graph.file_graph_info("sub_crate/src/lib.rs").unwrap();
+    assert!(
+        embed_info.cacheable,
+        "valid ../assets include_str!, non-build.rs rerun string, and excluded runtime fs::read must remain cacheable in default mode: {:?}",
+        embed_info.untrackable_reasons
+    );
+}

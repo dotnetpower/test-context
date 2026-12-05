@@ -95,6 +95,97 @@ fn end_to_end_polyglot_rust_python_ruff_frontend_and_worktree_gc() {
     assert_eq!(rust_node_hit.passed, 1);
     assert_eq!(rust_node_hit.executed_files_count, 0);
 
+    // Rust `-k` filter hit serves directly from cached `node_results` without re-running cargo!
+    let rust_k_hit = rust_managed
+        .run_tests(&TestRunRequest {
+            targets: vec!["src/calc.rs".to_string()],
+            k: Some("test_mul_unit".to_string()),
+            ..TestRunRequest::default()
+        })
+        .unwrap();
+    assert_eq!(rust_k_hit.mode, "instant_cache_hit");
+    assert_eq!(rust_k_hit.passed, 1);
+    assert_eq!(rust_k_hit.executed_files_count, 0);
+
+    // Rust build/feature-flag variant (`--all-features`) caches in its own partition!
+    let feat_first = rust_managed
+        .run_tests(&TestRunRequest {
+            targets: vec!["src/calc.rs".to_string()],
+            pytest_args: vec!["--all-features".to_string()],
+            ..TestRunRequest::default()
+        })
+        .unwrap();
+    assert_eq!(feat_first.status, "passed");
+    assert_eq!(feat_first.executed_files_count, 1);
+    let feat_second = rust_managed
+        .run_tests(&TestRunRequest {
+            targets: vec!["src/calc.rs".to_string()],
+            pytest_args: vec!["--all-features".to_string()],
+            ..TestRunRequest::default()
+        })
+        .unwrap();
+    assert_eq!(feat_second.mode, "instant_cache_hit");
+    assert_eq!(feat_second.passed, 1);
+    assert_eq!(feat_second.executed_files_count, 0);
+
+    // Custom `#[path]` crate with an unmounted orphan `.rs` file: directory runs batch mounted
+    // modules and skip the orphan (matching `cargo test`), while targeting the orphan explicitly
+    // fails fast with `UNRESOLVED_RUST_MOD_PATH`.
+    write_file(
+        &rust_repo,
+        "src/lib.rs",
+        "pub mod calc;\n#[path = \"renamed_src.rs\"]\npub mod aliased;\n",
+    );
+    write_file(
+        &rust_repo,
+        "src/renamed_src.rs",
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn test_aliased_ok() { assert_eq!(2 + 2, 4); }\n}\n",
+    );
+    write_file(
+        &rust_repo,
+        "src/orphan_dead.rs",
+        "#[test]\nfn test_never_mounted() { panic!(\"should never run\"); }\n",
+    );
+    let _ = rust_managed.sync(false);
+    let dir_custom_path = rust_managed
+        .run_tests(&TestRunRequest {
+            targets: vec!["src".to_string()],
+            language_filter: Some("rust".to_string()),
+            ..TestRunRequest::default()
+        })
+        .unwrap();
+    assert_eq!(dir_custom_path.status, "passed");
+    // Includes `src/calc.rs`, `#[path]`-mounted `src/renamed_src.rs`, and affected `tests/calc_integration.rs`,
+    // while cleanly skipping unmounted `src/orphan_dead.rs`.
+    assert_eq!(dir_custom_path.passed, 3);
+    assert!(
+        !dir_custom_path
+            .executed_files
+            .iter()
+            .any(|f| f.test_file == "src/orphan_dead.rs"),
+        "unmounted orphan file must not be executed on directory target"
+    );
+
+    let orphan_explicit_err = rust_managed
+        .run_tests(&TestRunRequest {
+            targets: vec!["src/orphan_dead.rs".to_string()],
+            language_filter: Some("rust".to_string()),
+            ..TestRunRequest::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        orphan_explicit_err.contains("UNRESOLVED_RUST_MOD_PATH"),
+        "{orphan_explicit_err}"
+    );
+
+    // Clean up extra custom-path/orphan files before continuing the delta checks below.
+    std::fs::remove_file(rust_repo.join("src/renamed_src.rs")).unwrap();
+    std::fs::remove_file(rust_repo.join("src/orphan_dead.rs")).unwrap();
+    write_file(&rust_repo, "src/lib.rs", "pub mod calc;\n");
+    let _ = rust_managed.sync(false);
+    let _ = rust_managed.run_tests(&TestRunRequest::default()).unwrap();
+
     // Editing `src/calc.rs` invalidates only the 2 Rust test files while keeping `tests/test_py_side.py` cached!
     write_file(
         &rust_repo,

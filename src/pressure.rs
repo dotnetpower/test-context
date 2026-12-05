@@ -47,6 +47,7 @@ pub struct PressureSnapshot {
 #[derive(Clone, Copy, Debug)]
 struct RawSystemMetrics {
     cpus: usize,
+    quota_cpus: usize,
     load_1m: f64,
     load_ratio_percent: f64,
     cpu_psi_avg10: f64,
@@ -156,13 +157,82 @@ fn read_cgroup_memory_available_percent(buf: &mut [u8; 4096]) -> Option<f64> {
     None
 }
 
-fn read_self_rss_ratio_percent_with_buf(buf: &mut [u8; 4096]) -> Option<f64> {
-    let max_rss_mb: u64 = std::env::var("TCTX_MAX_RSS_MB")
+fn read_cgroup_memory_limit_bytes(buf: &mut [u8; 4096]) -> Option<u64> {
+    if let Some(max_raw) = read_small_file_into("/sys/fs/cgroup/memory.max", buf)
+        && let Ok(max_bytes) = max_raw.trim().parse::<u64>()
+        && max_bytes > 0
+        && max_bytes < (1u64 << 50)
+    {
+        return Some(max_bytes);
+    }
+    if let Some(limit_raw) =
+        read_small_file_into("/sys/fs/cgroup/memory/memory.limit_in_bytes", buf)
+        && let Ok(limit_bytes) = limit_raw.trim().parse::<u64>()
+        && limit_bytes > 0
+        && limit_bytes < (1u64 << 50)
+    {
+        return Some(limit_bytes);
+    }
+    None
+}
+
+fn read_host_total_memory_bytes(buf: &mut [u8; 4096]) -> Option<u64> {
+    let raw = read_small_file_into("/proc/meminfo", buf)?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&k| k > 0)?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+#[must_use]
+pub fn read_effective_total_memory_bytes() -> Option<u64> {
+    let mut buf = [0u8; 4096];
+    let host = read_host_total_memory_bytes(&mut buf);
+    let cgroup = read_cgroup_memory_limit_bytes(&mut buf);
+    match (host, cgroup) {
+        (Some(h), Some(c)) => Some(h.min(c)),
+        (Some(h), None) => Some(h),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+/// Computes a host-relative daemon RSS budget (~8% of effective total RAM, clamped to
+/// 512 MiB..=4096 MiB) so small laptops and large workstations each get an appropriate ceiling.
+#[must_use]
+pub fn compute_relative_max_rss_bytes(total_mem_bytes: Option<u64>) -> u64 {
+    const MIN_RSS: u64 = 512 * 1024 * 1024;
+    const MAX_RSS: u64 = 4096 * 1024 * 1024;
+    const FALLBACK_RSS: u64 = 1024 * 1024 * 1024;
+    match total_mem_bytes {
+        Some(total) if total > 0 => ((total / 100) * 8).clamp(MIN_RSS, MAX_RSS),
+        _ => FALLBACK_RSS,
+    }
+}
+
+#[must_use]
+pub fn effective_max_daemon_rss_bytes() -> u64 {
+    if let Some(configured) = std::env::var("TCTX_MAX_RSS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|mb| (128..=16_384).contains(mb))
-        .unwrap_or(1024);
-    let max_rss_kb = max_rss_mb.saturating_mul(1024);
+        .and_then(|mb| mb.checked_mul(1024 * 1024))
+    {
+        return configured;
+    }
+    static RELATIVE_RSS: OnceLock<u64> = OnceLock::new();
+    *RELATIVE_RSS.get_or_init(|| compute_relative_max_rss_bytes(read_effective_total_memory_bytes()))
+}
+
+fn read_self_rss_ratio_percent_with_buf(buf: &mut [u8; 4096]) -> Option<f64> {
+    let max_rss_kb = effective_max_daemon_rss_bytes() / 1024;
     let status = read_small_file_into("/proc/self/status", buf)?;
     let rss_kb = status
         .lines()
@@ -178,11 +248,28 @@ fn read_self_rss_ratio_percent_with_buf(buf: &mut [u8; 4096]) -> Option<f64> {
     }
 }
 
+fn read_host_online_cpus(fallback: usize) -> usize {
+    #[cfg(unix)]
+    {
+        let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        if let Ok(u) = usize::try_from(n)
+            && u > 0
+        {
+            return u;
+        }
+    }
+    fallback.max(1)
+}
+
 fn read_raw_system_metrics_uncached() -> RawSystemMetrics {
-    let cpus = std::thread::available_parallelism()
+    // `available_parallelism()` reflects cgroup `CPUQuota` (e.g. 8 cores under `CPUQuota=800%`),
+    // while `/proc/loadavg` reports system-wide load across ALL host online CPUs (`host_cpus`).
+    // Separating them prevents double-penalizing both `load_ratio_percent` and relative job budgets!
+    let quota_cpus = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .max(1);
+    let cpus = read_host_online_cpus(quota_cpus).max(quota_cpus);
     let mut stack_buf = [0u8; 4096];
     let load_1m = read_small_file_into("/proc/loadavg", &mut stack_buf)
         .and_then(parse_loadavg_1m)
@@ -218,6 +305,7 @@ fn read_raw_system_metrics_uncached() -> RawSystemMetrics {
     };
     RawSystemMetrics {
         cpus,
+        quota_cpus,
         load_1m,
         load_ratio_percent,
         cpu_psi_avg10,
@@ -471,12 +559,64 @@ pub fn effective_frontend_max_workers() -> Option<usize> {
 }
 
 #[must_use]
+pub fn classify_memory_pressure_level(
+    mem_available_percent: f64,
+    mem_psi_avg10: f64,
+    self_rss_ratio_percent: f64,
+) -> PressureLevel {
+    let mem_avail = if mem_available_percent.is_finite() {
+        mem_available_percent.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let mem_psi = if mem_psi_avg10.is_finite() {
+        mem_psi_avg10.max(0.0)
+    } else {
+        15.0
+    };
+    let host_mem = if mem_avail < 10.0 || mem_psi >= 30.0 {
+        PressureLevel::Critical
+    } else if mem_avail < 15.0 || mem_psi >= 15.0 {
+        PressureLevel::High
+    } else if mem_avail < 25.0 || mem_psi >= 5.0 {
+        PressureLevel::Elevated
+    } else {
+        PressureLevel::Normal
+    };
+    let rss_level = if !self_rss_ratio_percent.is_finite() || self_rss_ratio_percent >= 90.0 {
+        PressureLevel::Critical
+    } else if self_rss_ratio_percent >= 75.0 {
+        PressureLevel::High
+    } else if self_rss_ratio_percent >= 60.0 {
+        PressureLevel::Elevated
+    } else {
+        PressureLevel::Normal
+    };
+    host_mem.max(rss_level)
+}
+
+#[must_use]
+pub fn current_memory_pressure_level() -> PressureLevel {
+    if !adaptive_enabled() {
+        return PressureLevel::Normal;
+    }
+    let m = sampled_metrics();
+    classify_memory_pressure_level(
+        m.mem_available_percent,
+        m.mem_psi_avg10,
+        m.self_rss_ratio_percent,
+    )
+}
+
+#[must_use]
 pub fn effective_max_resident_roots(configured: usize) -> usize {
     let base = configured.max(1);
     if !adaptive_enabled() {
         return base;
     }
-    match current_pressure_level() {
+    // Scale resident root slots strictly by MEMORY pressure (never CPU spikes), preventing
+    // 8–9s full-workspace reload thrashing when ample RAM is available during active builds.
+    match current_memory_pressure_level() {
         PressureLevel::Normal | PressureLevel::Elevated => base,
         PressureLevel::High => (base / 2).max(2).min(base),
         PressureLevel::Critical => (base / 4).max(2).min(base),
@@ -493,16 +633,18 @@ pub fn compute_cargo_build_jobs(
     let cpus = cpus.max(1);
     let base = if is_background {
         match level {
-            PressureLevel::Normal => (cpus / 4).clamp(1, 4),
-            PressureLevel::Elevated => (cpus / 8).clamp(1, 2),
+            PressureLevel::Normal => ((cpus * 15) / 100).clamp(1, 4),
+            PressureLevel::Elevated => ((cpus * 10) / 100).clamp(1, 2),
             PressureLevel::High | PressureLevel::Critical => 1,
         }
     } else {
+        // Host-relative CPU budget: cap tctx to ~40% of host cores at Normal (leaving ~60% for
+        // interactive/primary workloads), scaling smoothly down to ~30% / ~20% / ~15%.
         let tier_jobs = match level {
-            PressureLevel::Normal => ((cpus * 3) / 4).clamp(1, 12),
-            PressureLevel::Elevated => (cpus / 2).clamp(1, 8),
-            PressureLevel::High => (cpus / 4).clamp(1, 4),
-            PressureLevel::Critical => (cpus / 8).clamp(1, 2),
+            PressureLevel::Normal => ((cpus * 40 + 50) / 100).clamp(1, 16),
+            PressureLevel::Elevated => ((cpus * 30 + 50) / 100).clamp(1, 12),
+            PressureLevel::High => ((cpus * 20 + 50) / 100).clamp(1, 8),
+            PressureLevel::Critical => ((cpus * 15 + 50) / 100).clamp(1, 4),
         };
         if active_fg_runs > 1 {
             (tier_jobs / active_fg_runs).max(1)
@@ -514,9 +656,39 @@ pub fn compute_cargo_build_jobs(
 }
 
 #[must_use]
+pub fn compute_indexer_workers(cpus: usize, level: PressureLevel) -> usize {
+    let cpus = cpus.max(1);
+    match level {
+        PressureLevel::Normal => (cpus / 4).clamp(1, 6),
+        PressureLevel::Elevated => (cpus / 5).clamp(1, 4),
+        PressureLevel::High => (cpus / 8).clamp(1, 2),
+        PressureLevel::Critical => 1,
+    }
+}
+
+#[must_use]
+pub fn effective_indexer_workers() -> usize {
+    let m = sampled_metrics();
+    if !adaptive_enabled() {
+        return (m.cpus / 4).clamp(1, 6).min(m.quota_cpus).max(1);
+    }
+    compute_indexer_workers(m.cpus, current_pressure_level())
+        .min(m.quota_cpus)
+        .max(1)
+}
+
+#[must_use]
 pub fn effective_cargo_build_jobs(is_background: bool, active_fg_runs: usize) -> Option<usize> {
     if std::env::var_os("CARGO_BUILD_JOBS").is_some() {
         return None;
+    }
+    if !is_background
+        && let Some(fg_override) = std::env::var("TCTX_FG_CARGO_JOBS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+    {
+        return Some(fg_override);
     }
     let env_cap = std::env::var("TCTX_MAX_CARGO_JOBS")
         .ok()
@@ -531,7 +703,9 @@ pub fn effective_cargo_build_jobs(is_background: bool, active_fg_runs: usize) ->
     }
     let m = sampled_metrics();
     let level = current_pressure_level();
-    let mut jobs = compute_cargo_build_jobs(m.cpus, level, is_background, active_fg_runs);
+    let mut jobs = compute_cargo_build_jobs(m.cpus, level, is_background, active_fg_runs)
+        .min(m.quota_cpus)
+        .max(1);
     if let Some(cap) = env_cap {
         jobs = jobs.min(cap).max(1);
     }
@@ -719,11 +893,11 @@ pub fn effective_edit_quiescence_ms(recent_fs_events: u64) -> u64 {
 #[must_use]
 pub fn effective_child_nice_increment() -> i32 {
     if !adaptive_enabled() {
-        return 0;
+        return 4;
     }
     match current_pressure_level() {
-        PressureLevel::Normal => 0,
-        PressureLevel::Elevated => 5,
+        PressureLevel::Normal => 4,
+        PressureLevel::Elevated => 6,
         PressureLevel::High => 10,
         PressureLevel::Critical => 12,
     }
@@ -968,5 +1142,35 @@ mod tests {
         assert_eq!(compute_safety_scan_interval_secs(PressureLevel::Elevated, 14_000), 1_200);
         assert_eq!(compute_safety_scan_interval_secs(PressureLevel::High, 14_000), 1_800);
         assert_eq!(compute_safety_scan_interval_secs(PressureLevel::Critical, 14_000), 2_400);
+
+        // Relative host scaling across diverse machine profiles (4-core 8GB laptop vs 20-core 64GB workstation)
+        assert_eq!(compute_cargo_build_jobs(4, PressureLevel::Normal, false, 1), 2);
+        assert_eq!(compute_cargo_build_jobs(8, PressureLevel::Normal, false, 1), 3);
+        assert_eq!(compute_cargo_build_jobs(20, PressureLevel::Normal, false, 1), 8);
+        assert_eq!(compute_cargo_build_jobs(20, PressureLevel::Critical, false, 1), 3);
+        assert_eq!(compute_indexer_workers(4, PressureLevel::Normal), 1);
+        assert_eq!(compute_indexer_workers(20, PressureLevel::Normal), 5);
+        assert_eq!(compute_indexer_workers(20, PressureLevel::Critical), 1);
+        assert_eq!(
+            compute_relative_max_rss_bytes(Some(8 * 1024 * 1024 * 1024)),
+            (8 * 1024 * 1024 * 1024 / 100) * 8
+        );
+        assert_eq!(
+            compute_relative_max_rss_bytes(Some(2 * 1024 * 1024 * 1024)),
+            512 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_relative_max_rss_bytes(Some(128 * 1024 * 1024 * 1024)),
+            4096 * 1024 * 1024
+        );
+        // Memory pressure stays Normal when RAM is ample regardless of CPU spikes
+        assert_eq!(
+            classify_memory_pressure_level(64.0, 0.0, 20.0),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            classify_memory_pressure_level(8.0, 0.0, 20.0),
+            PressureLevel::Critical
+        );
     }
 }
