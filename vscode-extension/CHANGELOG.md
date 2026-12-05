@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6
+
+- Overhaul Rust execution and caching: batch `#[path]` crates and `src/lib.rs` into single `--lib` runs via pre-indexed `CrateModTreeCache`, raise the 256-module cap, chunk `>64KB` `--exact` argv lists, reuse precompiled test binaries for cached per-target `--list` and parallel direct execution (including pure codegen `build.rs` crates), and preserve actionable `error[E...]` diagnostics.
+- Restore Rust cacheability across large workspaces: make `rust_dynamic_io` opt-in (`rust_strict_dynamic_io`), support `OUT_DIR` codegen includes, covered `build.rs` `rerun-if-changed` directives, parent/crate-scoped `include_str!`/`include_bytes!` resolution, `CACHEDIR.TAG` build-pool auto-exclusion, `-k` node cache serving, canonical Cargo feature-flag variant cache keys, and `cacheable`/`untrackable_reasons` diagnostics in `test_graph`.
+- Add host-relative CPU and memory budgeting (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, indexer workers, daemon RSS, and `install.sh` systemd `CPUQuota`/`MemoryHigh`/`MemoryMax`) with cgroup-aware host core detection, memory-only root eviction, and `TCTX_PAUSE_RUST_BACKGROUND` (covering background Clippy).
+- Wire MCP `notifications/cancelled` (and client disconnect EOF) to daemon `test_cancel` and emit periodic `notifications/progress` heartbeats during long builds.
+
 ## 0.1.5
 
 - Complete multi-round hardening across the Rust backend, polyglot AST dependency graph, Warm Pytest Zygote, CLI drop-in runners, and VS Code native extension, and decompose monolithic Rust/TypeScript source files (`ast_graph`, `runner`, `zygote`, `cli`, `daemon`, `cache`, `workspace`, `rootResolver`, `nativeTools`) into cohesive SRP submodules (extracting `zygote_worker.py` via `include_str!`).
