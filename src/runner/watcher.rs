@@ -786,7 +786,51 @@ impl ManagedRoot {
                 file_name,
                 Some("Cargo.toml" | "clippy.toml" | ".clippy.toml")
             ) {
-                invalidate_all_rust = true;
+                let cfg_dir = Path::new(rel_str)
+                    .parent()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let is_root_or_workspace = cfg_dir.is_empty()
+                    || (file_name == Some("Cargo.toml")
+                        && parse_cargo_workspace_manifest(&guard.workspace.root.join(&cfg_dir))
+                            .has_workspace);
+                if is_root_or_workspace {
+                    invalidate_all_rust = true;
+                } else {
+                    touched_rust_crates.insert(cfg_dir.clone());
+                    // Also invalidate crates whose Rust sources transitively depend on `cfg_dir`
+                    // so downstream crates pick up manifest/feature/lint changes without wiping
+                    // unrelated workspace members' clippy caches.
+                    let crate_prefix = format!("{cfg_dir}/");
+                    let mut seen_ids: std::collections::HashSet<u32> =
+                        std::collections::HashSet::new();
+                    let mut queue: std::collections::VecDeque<u32> =
+                        std::collections::VecDeque::new();
+                    for (idx, path) in guard.graph.file_index_to_path.iter().enumerate() {
+                        if path.starts_with(&crate_prefix) && path.ends_with(".rs") {
+                            let id = idx as u32;
+                            if seen_ids.insert(id) {
+                                queue.push_back(id);
+                            }
+                        }
+                    }
+                    while let Some(cur) = queue.pop_front() {
+                        if let Some(revs) = guard.graph.reverse_adj.get(cur as usize) {
+                            for &rev in revs {
+                                if seen_ids.insert(rev) {
+                                    if let Some(rev_path) =
+                                        guard.graph.file_index_to_path.get(rev as usize)
+                                        && rev_path.ends_with(".rs")
+                                    {
+                                        touched_rust_crates
+                                            .insert(crate::ast_graph::rust_crate_dir(rev_path));
+                                    }
+                                    queue.push_back(rev);
+                                }
+                            }
+                        }
+                    }
+                }
             } else if matches!(
                 file_name,
                 Some("biome.json" | "biome.jsonc" | "tsconfig.json")
@@ -795,18 +839,12 @@ impl ManagedRoot {
             {
                 invalidate_all_fe = true;
             } else if rel_str.ends_with(".rs") {
-                touched_rust_crates.insert(crate::ast_graph::rust_crate_dir(rel_str));
+                touched_rust_crates.insert(rust_crate_dir_on_disk(&guard.workspace.root, rel_str));
                 guard.ruff_cache.remove(rel_str);
-                if guard.graph.files.contains_key(rel_str) {
-                    guard.pending_ruff_files.insert(rel_str.clone());
-                }
-            } else if rel_str.ends_with(".py")
-                || crate::ast_graph::is_frontend_source_path(rel_str)
-            {
+                if guard.graph.files.contains_key(rel_str) { guard.pending_ruff_files.insert(rel_str.clone()); }
+            } else if rel_str.ends_with(".py") || crate::ast_graph::is_frontend_source_path(rel_str) {
                 guard.ruff_cache.remove(rel_str);
-                if guard.graph.files.contains_key(rel_str) {
-                    guard.pending_ruff_files.insert(rel_str.clone());
-                }
+                if guard.graph.files.contains_key(rel_str) { guard.pending_ruff_files.insert(rel_str.clone()); }
             }
         }
         if invalidate_all_py {
@@ -814,30 +852,21 @@ impl ManagedRoot {
             guard.ruff_py_config_gen = guard.ruff_py_config_gen.saturating_add(1);
         }
         if invalidate_all_fe {
-            guard
-                .ruff_cache
-                .retain(|k, _| !crate::ast_graph::is_frontend_source_path(k));
+            guard.ruff_cache.retain(|k, _| !crate::ast_graph::is_frontend_source_path(k));
             guard.ruff_fe_config_gen = guard.ruff_fe_config_gen.saturating_add(1);
         }
         if invalidate_all_rust {
             guard.ruff_cache.retain(|k, _| !k.ends_with(".rs"));
             guard.ruff_rs_config_gen = guard.ruff_rs_config_gen.saturating_add(1);
-            for gen_val in guard.ruff_crate_generations.values_mut() {
-                *gen_val = gen_val.saturating_add(1);
-            }
+            for gen_val in guard.ruff_crate_generations.values_mut() { *gen_val = gen_val.saturating_add(1); }
         } else if !touched_rust_crates.is_empty() {
+            let root_ref = guard.workspace.root.clone();
             for crate_dir in &touched_rust_crates {
-                let entry = guard
-                    .ruff_crate_generations
-                    .entry(crate_dir.clone())
-                    .or_insert(0);
+                let entry = guard.ruff_crate_generations.entry(crate_dir.clone()).or_insert(0);
                 *entry = entry.saturating_add(1);
             }
             guard.ruff_cache.retain(|file_part, _| {
-                if !file_part.ends_with(".rs") {
-                    return true;
-                }
-                !touched_rust_crates.contains(&crate::ast_graph::rust_crate_dir(file_part))
+                !file_part.ends_with(".rs") || !touched_rust_crates.contains(&rust_crate_dir_on_disk(&root_ref, file_part))
             });
         }
     }
@@ -1728,32 +1757,67 @@ impl ManagedRoot {
     /// environment hash for each Rust test in `executed_files` so post-execution validation can
     /// distinguish brand-new `Cargo.lock` creation from concurrent edits to source/config/env.
     /// Computes a live fingerprint covering ALL indexed workspace files (Rust sources, Cargo
-    /// manifests/locks, configs, AND `include_str!`/`include_bytes!`/referenced fixture files)
-    /// plus `raw_embedded_files`, external Cargo/Rust environment hash, and unreadable files so
-    /// ANY source or fixture edit during a custom-harness or doctest check triggers
-    /// `SOURCE_CHANGED_DURING_TEST`.
+    pub(super) fn collect_rust_crate_scope_paths(guard: &RootState, crate_dir: &str) -> Vec<String> {
+        let norm_crate = if crate_dir == "." { "" } else { crate_dir.trim_matches('/') };
+        let crate_pfx = if norm_crate.is_empty() { String::new() } else { format!("{norm_crate}/") };
+        let (mut scope_dirs, mut anc) = (BTreeSet::new(), norm_crate.to_string());
+        loop {
+            scope_dirs.insert(anc.clone());
+            if anc.is_empty() { break; }
+            anc = anc.rsplit_once('/').map_or(String::new(), |(p, _)| p.to_string());
+        }
+        let (mut seed_ids, mut out) = (Vec::new(), BTreeSet::new());
+        for (idx, p) in guard.graph.file_index_to_path.iter().enumerate() {
+            let in_crate = if crate_pfx.is_empty() {
+                rust_crate_dir_on_disk(&guard.workspace.root, p).is_empty()
+            } else { p.starts_with(&crate_pfx) };
+            if in_crate { out.insert(p.clone()); seed_ids.push(idx as u32); }
+        }
+        let mut seen: std::collections::HashSet<u32> = seed_ids.iter().copied().collect();
+        let mut q: VecDeque<u32> = seed_ids.into_iter().collect();
+        while let Some(cur) = q.pop_front() {
+            if let Some(deps) = guard.graph.forward_adj.get(cur as usize) {
+                for &d in deps {
+                    if seen.insert(d) {
+                        if let Some(dp) = guard.graph.file_index_to_path.get(d as usize) {
+                            out.insert(dp.clone());
+                            if dp.ends_with(".rs") { scope_dirs.insert(rust_crate_dir_on_disk(&guard.workspace.root, dp)); }
+                        }
+                        q.push_back(d);
+                    }
+                }
+            }
+        }
+        for cfg_path in guard.graph.config_hashes.keys() {
+            let fname = Path::new(cfg_path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let is_cargo_dot = crate::workspace::is_cargo_dot_config_rel(Path::new(cfg_path));
+            if !(crate::workspace::RUST_CONFIG_FILES.contains(&fname) || is_cargo_dot) { continue; }
+            let raw_p = Path::new(cfg_path).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            let cfg_dir = if is_cargo_dot { raw_p.strip_suffix("/.cargo").or_else(|| (raw_p == ".cargo").then_some("")).unwrap_or(&raw_p) } else { raw_p.as_str() };
+            if scope_dirs.contains(cfg_dir) { out.insert(cfg_path.clone()); }
+        }
+        out.into_iter().collect()
+    }
+
     pub(super) fn snapshot_rust_crate_fingerprint(guard: &RootState, crate_dir: &str) -> String {
         let mut buf: Vec<u8> = Vec::new();
-        buf.extend_from_slice(b"crate=");
-        buf.extend_from_slice(crate_dir.as_bytes());
-        buf.extend_from_slice(b"\0env=");
-        buf.extend_from_slice(guard.graph.non_python_environment_hash.as_bytes());
+        buf.extend_from_slice(b"crate="); buf.extend_from_slice(crate_dir.as_bytes());
+        buf.extend_from_slice(b"\0env="); buf.extend_from_slice(guard.graph.non_python_environment_hash.as_bytes());
         buf.push(0);
-        for (path, node) in &guard.graph.files {
-            buf.extend_from_slice(path.as_bytes());
-            buf.push(b'=');
-            buf.extend_from_slice(node.sha256.as_bytes());
-            buf.push(0);
+        for path in Self::collect_rust_crate_scope_paths(guard, crate_dir) {
+            if let Some(node) = guard.graph.files.get(&path) {
+                buf.extend_from_slice(path.as_bytes()); buf.push(b'='); buf.extend_from_slice(node.sha256.as_bytes()); buf.push(0);
+            }
         }
         for path in &guard.graph.raw_embedded_files {
-            buf.extend_from_slice(b"raw:");
-            buf.extend_from_slice(path.as_bytes());
-            buf.push(0);
+            if crate_dir.is_empty() || crate_dir == "." || path.starts_with(&format!("{crate_dir}/")) {
+                buf.extend_from_slice(b"raw:"); buf.extend_from_slice(path.as_bytes()); buf.push(0);
+            }
         }
         for u in &guard.unreadable_files {
-            buf.extend_from_slice(b"unreadable:");
-            buf.extend_from_slice(u.as_bytes());
-            buf.push(0);
+            if crate_dir.is_empty() || crate_dir == "." || u.starts_with(&format!("{crate_dir}/")) {
+                buf.extend_from_slice(b"unreadable:"); buf.extend_from_slice(u.as_bytes()); buf.push(0);
+            }
         }
         sha256_hex(&buf)
     }

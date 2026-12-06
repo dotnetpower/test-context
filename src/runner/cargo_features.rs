@@ -1274,14 +1274,15 @@ pub fn compute_cargo_enabled_features(
     (all_features, closure)
 }
 
-/// Collects all Cargo workspace crate directories implied by a request (from test files, explicit
-/// package-directory targets even when testless, AND all workspace members on a full-workspace run
-/// when `invocation_targets` is empty) so testless packages that enable features never disappear!
-pub(super) fn requested_workspace_crate_dirs(
+/// Collects ALL Cargo crate directories implied by a request — preserving explicitly requested
+/// excluded or nested independent workspace crates for per-crate uncovered/testless checks, while
+/// honoring `[workspace] default-members` on empty target requests.
+pub(super) fn requested_cargo_crate_dirs(
     root: &Path,
     invocation_targets: &[String],
     test_files: &[String],
 ) -> Vec<String> {
+    let ws = parse_cargo_workspace_manifest(root);
     let mut dirs: BTreeSet<String> = BTreeSet::new();
     for tf in test_files {
         if tf.ends_with(".rs") {
@@ -1290,8 +1291,11 @@ pub(super) fn requested_workspace_crate_dirs(
         }
     }
     if invocation_targets.is_empty() {
-        for m in discover_cargo_workspace_member_dirs(root, false) {
-            dirs.insert(m);
+        let default_only = !ws.default_members.is_empty();
+        for m in discover_cargo_workspace_member_dirs(root, default_only) {
+            if !ws.has_workspace || crate_is_root_workspace_member(root, &m) {
+                dirs.insert(m);
+            }
         }
     } else {
         for raw_t in invocation_targets {
@@ -1307,20 +1311,22 @@ pub(super) fn requested_workspace_crate_dirs(
                     if cargo_manifest_has_package(root) {
                         dirs.insert(".".to_string());
                     }
-                    if cargo_manifest_has_workspace(root) {
+                    if ws.has_workspace {
                         for m in discover_cargo_workspace_member_dirs(root, false) {
-                            dirs.insert(m);
+                            if crate_is_root_workspace_member(root, &m) {
+                                dirs.insert(m);
+                            }
                         }
                     }
                 }
             } else if root.join(base).join("Cargo.toml").is_file() {
                 dirs.insert(base.to_string());
-            } else if root.join(base).is_dir() && cargo_manifest_has_workspace(root) {
-                // Include ALL workspace member crates located underneath a requested parent
-                // directory (e.g. `targets: ["crates"]` includes testless `crates/b` as well!).
+            } else if root.join(base).is_dir() && ws.has_workspace {
                 let pfx = format!("{base}/");
                 for m in discover_cargo_workspace_member_dirs(root, false) {
-                    if m == base || m.starts_with(&pfx) {
+                    if (m == base || m.starts_with(&pfx))
+                        && crate_is_root_workspace_member(root, &m)
+                    {
                         dirs.insert(m);
                     }
                 }
@@ -1330,10 +1336,104 @@ pub(super) fn requested_workspace_crate_dirs(
     dirs.into_iter().collect()
 }
 
+/// Collects root-workspace member crate directories implied by a request (filtering out
+/// `[workspace] exclude` and nested independent workspaces so unified `-p` invocations never fail).
+pub(super) fn requested_workspace_crate_dirs(
+    root: &Path,
+    invocation_targets: &[String],
+    test_files: &[String],
+) -> Vec<String> {
+    let ws = parse_cargo_workspace_manifest(root);
+    requested_cargo_crate_dirs(root, invocation_targets, test_files)
+        .into_iter()
+        .filter(|d| !ws.has_workspace || crate_is_root_workspace_member(root, d))
+        .collect()
+}
+
+/// Parses an inline TOML dependency table `{ ... }` to check whether it actually sets `features`,
+/// `default-features`, or `default_features` keys (preventing false positives on paths or package
+/// names containing the substring `"features"`), whether `workspace = true`, and any explicit
+/// `package = "..."` rename.
+fn inline_table_has_feature_override(raw_val: &str) -> (bool, bool, Option<String>) {
+    let trimmed = strip_toml_comment_outside_quotes(raw_val).trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return (false, false, None);
+    };
+    let (mut has_feat, mut uses_ws, mut renamed_pkg) = (false, false, None);
+    for entry in split_toml_top_level_commas(inner) {
+        if let Some((ek, ev)) = split_toml_kv_outside_quotes(entry) {
+            let key = unquote_toml_scalar(ek.trim()).unwrap_or_else(|| ek.trim().to_string());
+            match key.as_str() {
+                "features" | "default-features" | "default_features" => has_feat = true,
+                "workspace" if ev.trim() == "true" => uses_ws = true,
+                "package" => {
+                    if let Some(p) = unquote_toml_scalar(ev.trim()) {
+                        renamed_pkg = Some(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (has_feat, uses_ws, renamed_pkg)
+}
+
+/// Parses `[features] default = [...]` entries in a crate manifest and returns any dependency
+/// names whose features are activated by default (`"dep/feat"`, `"dep?/feat"`, or `"dep:dep"`).
+fn parse_crate_default_feature_activations(manifest_text: &str) -> Vec<String> {
+    let (mut out, mut raw_items, mut in_features, mut collecting_default) =
+        (Vec::new(), Vec::new(), false, false);
+    for raw in manifest_text.lines() {
+        let line = strip_toml_comment_outside_quotes(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !collecting_default
+            && let Some(h) = normalize_toml_table_header(line)
+        {
+            in_features = h == "[features]";
+            continue;
+        }
+        if !in_features {
+            continue;
+        }
+        if collecting_default {
+            parse_toml_string_array_items(line, &mut raw_items);
+            if toml_contains_unquoted_char(line, b']') {
+                collecting_default = false;
+            }
+            continue;
+        }
+        if let Some((k, v)) = split_toml_kv_outside_quotes(line)
+            && unquote_toml_scalar(k.trim()).as_deref().unwrap_or(k.trim()) == "default"
+        {
+            parse_toml_string_array_items(v, &mut raw_items);
+            if toml_contains_unquoted_char(v, b'[') && !toml_contains_unquoted_char(v, b']') {
+                collecting_default = true;
+            }
+        }
+    }
+    for item in raw_items {
+        if let Some((dep, _)) = item.split_once('/') {
+            let clean = dep.trim_end_matches('?').trim();
+            if !clean.is_empty() {
+                out.push(clean.to_string());
+            }
+        } else if let Some(dep) = item.strip_prefix("dep:") {
+            let clean = dep.trim();
+            if !clean.is_empty() {
+                out.push(clean.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Checks whether a multi-package workspace invocation requires unified Cargo feature resolution
 /// (either CLI feature flags like `--features`/`-F`/`--no-default-features`/`--all-features` were
-/// passed — which can be valid for one package and invalid for another — OR ANY selected package
-/// depends on another selected package, which can unify default/optional features in Cargo).
+/// passed, OR one selected package activates/disables features on another selected package, OR
+/// two or more selected packages share a dependency where at least one applies a local `features`
+/// or `default-features` override that can unify differently across split `-p` invocations).
 pub fn workspace_needs_unified_cargo_features(
     workspace_root: &Path,
     selected_bases: &[String],
@@ -1342,9 +1442,6 @@ pub fn workspace_needs_unified_cargo_features(
     if selected_bases.len() < 2 {
         return false;
     }
-    // 1. Any CLI feature flag on a multi-package run must stay unified so package-specific
-    //    features (e.g. `--features foo` defined on package A but not B) or `--no-default-features`
-    //    never fail or diverge under split per-package invocations!
     if extra_args.iter().take_while(|a| a.as_str() != "--").any(|a| {
         matches!(
             a.as_str(),
@@ -1354,9 +1451,6 @@ pub fn workspace_needs_unified_cargo_features(
     }) {
         return true;
     }
-    // 2. Any dependency between two selected workspace packages OR ANY shared/transitive
-    //    dependency (when >= 2 selected packages declare dependencies, they can share a common
-    //    dependency C whose features unify across A and B in Cargo!) requires unified execution.
     let selected_names: BTreeSet<String> = selected_bases
         .iter()
         .filter_map(|b| {
@@ -1368,10 +1462,8 @@ pub fn workspace_needs_unified_cargo_features(
             cargo_manifest_package_name(&dir)
         })
         .collect();
-    // Also resolve renamed `[workspace.dependencies]` aliases in `workspace_root/Cargo.toml`
-    // (e.g. `alias = { package = "b", path = "crates/b" }` inherited via `alias.workspace = true`)
-    // so member crates inheriting a renamed alias are recognized as depending on `b`!
-    let mut selected_or_ws_alias_names = selected_names.clone();
+    let mut ws_alias_to_real: BTreeMap<String, String> = BTreeMap::new();
+    let mut ws_dep_has_feature_override: BTreeSet<String> = BTreeSet::new();
     if let Some(ws_text) = read_normalized_cargo_toml(workspace_root) {
         let mut in_ws_deps = false;
         let mut cur_ws_dep_alias: Option<String> = None;
@@ -1389,29 +1481,56 @@ pub fn workspace_needs_unified_cargo_features(
                 continue;
             }
             if let Some(ref alias) = cur_ws_dep_alias
-                && let Some((k, v)) = line.split_once('=')
-                && k.trim() == "package"
-                && let Some(real_pkg) = unquote_toml_scalar(v)
-                && selected_names.contains(&real_pkg)
+                && let Some((k, v)) = split_toml_kv_outside_quotes(line)
             {
-                selected_or_ws_alias_names.insert(alias.clone());
-            } else if in_ws_deps && let Some((k, v)) = line.split_once('=') {
-                let alias_key = k.trim().trim_matches('"').trim_matches('\'');
-                if v.contains("package")
-                    && selected_names
-                        .iter()
-                        .any(|n| v.contains(&format!("\"{n}\"")) || v.contains(&format!("'{n}'")))
+                let kt = unquote_toml_scalar(k.trim()).unwrap_or_else(|| k.trim().to_string());
+                if kt == "package"
+                    && let Some(real_pkg) = unquote_toml_scalar(v)
                 {
-                    selected_or_ws_alias_names.insert(alias_key.to_string());
+                    ws_alias_to_real.insert(alias.clone(), real_pkg);
+                } else if matches!(
+                    kt.as_str(),
+                    "features" | "default-features" | "default_features"
+                ) {
+                    ws_dep_has_feature_override.insert(alias.clone());
+                }
+            } else if in_ws_deps
+                && let Some((k, v)) = split_toml_kv_outside_quotes(line)
+            {
+                let segs = split_toml_dotted_key(k);
+                let Some(alias_key) = segs.first().cloned() else {
+                    continue;
+                };
+                if segs.get(1).is_some_and(|s| {
+                    matches!(
+                        s.as_str(),
+                        "features" | "default-features" | "default_features"
+                    )
+                }) {
+                    ws_dep_has_feature_override.insert(alias_key);
+                } else if segs.get(1).map(String::as_str) == Some("package") {
+                    if let Some(real_pkg) = unquote_toml_scalar(v) {
+                        ws_alias_to_real.insert(alias_key, real_pkg);
+                    }
+                } else {
+                    let (has_feat, _, renamed) = inline_table_has_feature_override(v);
+                    if has_feat {
+                        ws_dep_has_feature_override.insert(alias_key.clone());
+                    }
+                    if let Some(real_pkg) = renamed {
+                        ws_alias_to_real.insert(alias_key, real_pkg);
+                    }
                 }
             }
         }
     }
     let strict_unified =
         std::env::var_os("TCTX_CARGO_STRICT_UNIFIED").is_some_and(|v| v == "1");
+    let mut dep_usage: BTreeMap<String, (usize, bool, bool, bool)> = BTreeMap::new();
+    let mut has_inter_pkg_feature_override = false;
     let mut pkgs_with_any_dep = 0usize;
-    let mut pkgs_with_explicit_feature_config = 0usize;
     let mut has_direct_inter_pkg_dep = false;
+
     for base in selected_bases {
         let dir = if base == "." {
             workspace_root.to_path_buf()
@@ -1423,10 +1542,9 @@ pub fn workspace_needs_unified_cargo_features(
         };
         let mut in_root = true;
         let mut in_deps = false;
-        let mut in_dep_subtable = false;
-        let mut in_features_table = false;
-        let mut this_pkg_has_dep = false;
-        let mut this_pkg_has_explicit_features = false;
+        let mut cur_table_dep: Option<String> = None;
+        let mut crate_deps: BTreeMap<String, (Option<String>, bool, bool)> = BTreeMap::new();
+
         for raw in text.lines() {
             let line = strip_toml_comment_outside_quotes(raw).trim();
             if line.is_empty() {
@@ -1434,44 +1552,37 @@ pub fn workspace_needs_unified_cargo_features(
             }
             if let Some(h) = normalize_toml_table_header(line) {
                 in_root = false;
-                in_features_table = h == "[features]";
                 in_deps = matches!(
                     h.as_str(),
                     "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]"
-                ) || h.ends_with(".dependencies]")
-                    || h.ends_with(".dev-dependencies]")
-                    || h.ends_with(".build-dependencies]");
+                ) || (h != "[workspace.dependencies]"
+                    && (h.ends_with(".dependencies]")
+                        || h.ends_with(".dev-dependencies]")
+                        || h.ends_with(".build-dependencies]")));
                 let table_dep = h
                     .strip_prefix('[')
                     .and_then(|s| s.strip_suffix(']'))
                     .and_then(|s| s.rsplit_once('.'))
                     .and_then(|(pfx, dep)| {
-                        (pfx.ends_with("dependencies"))
+                        (pfx != "workspace.dependencies" && pfx.ends_with("dependencies"))
                             .then(|| dep.trim_matches('"').trim_matches('\'').to_string())
                     });
-                in_dep_subtable = table_dep.is_some();
                 if let Some(ref d) = table_dep {
-                    this_pkg_has_dep = true;
-                    if selected_or_ws_alias_names.contains(d) {
-                        has_direct_inter_pkg_dep = true;
-                    }
+                    crate_deps.entry(d.clone()).or_insert((None, false, false));
                 }
+                cur_table_dep = table_dep;
                 continue;
             }
-            if in_features_table && line.contains('=') {
-                this_pkg_has_explicit_features = true;
-                continue;
-            }
-            if in_root && let Some((k, v)) = split_toml_kv_outside_quotes(line) {
-                // Support root-level dotted TOML dependencies (`dependencies.b = { ... }`,
-                // `dev-dependencies.b.features = [...]`, `target.'cfg(target_os = "linux")'.dependencies.b = ...`).
+            if in_root
+                && let Some((k, v)) = split_toml_kv_outside_quotes(line)
+            {
                 let segs = split_toml_dotted_key(k);
-                let dep_seg: Option<&str> = if segs.len() >= 2
+                let (dep_seg, sub_seg) = if segs.len() >= 2
                     && matches!(
                         segs[0].as_str(),
                         "dependencies" | "dev-dependencies" | "build-dependencies"
                     ) {
-                    Some(segs[1].as_str())
+                    (Some(segs[1].as_str()), segs.get(2).map(String::as_str))
                 } else if segs.len() >= 4
                     && segs[0] == "target"
                     && matches!(
@@ -1479,82 +1590,164 @@ pub fn workspace_needs_unified_cargo_features(
                         "dependencies" | "dev-dependencies" | "build-dependencies"
                     )
                 {
-                    Some(segs[3].as_str())
+                    (Some(segs[3].as_str()), segs.get(4).map(String::as_str))
                 } else {
-                    None
+                    (None, None)
                 };
                 if let Some(dep_key) = dep_seg {
-                    this_pkg_has_dep = true;
-                    if k.contains("features") || v.contains("features") || v.contains("default-features") {
-                        this_pkg_has_explicit_features = true;
-                    }
-                    if selected_or_ws_alias_names.contains(dep_key) {
-                        has_direct_inter_pkg_dep = true;
-                    }
-                    if v.contains("package")
-                        && selected_names
-                            .iter()
-                            .any(|n| v.contains(&format!("\"{n}\"")) || v.contains(&format!("'{n}'")))
-                    {
-                        has_direct_inter_pkg_dep = true;
+                    let entry = crate_deps
+                        .entry(dep_key.to_string())
+                        .or_insert((None, false, false));
+                    if matches!(
+                        sub_seg,
+                        Some("features" | "default-features" | "default_features")
+                    ) {
+                        entry.1 = true;
+                    } else if sub_seg == Some("workspace") && v.trim() == "true" {
+                        entry.2 = true;
+                    } else if sub_seg == Some("package") {
+                        if let Some(real_pkg) = unquote_toml_scalar(v) {
+                            entry.0 = Some(real_pkg);
+                        }
+                    } else {
+                        let (has_feat, uses_ws, renamed) = inline_table_has_feature_override(v);
+                        if has_feat {
+                            entry.1 = true;
+                        }
+                        if uses_ws {
+                            entry.2 = true;
+                        }
+                        if let Some(real_pkg) = renamed {
+                            entry.0 = Some(real_pkg);
+                        }
                     }
                 }
                 continue;
             }
-            if in_dep_subtable && let Some((k, v)) = line.split_once('=') {
-                let kt = k.trim();
-                if matches!(kt, "features" | "default-features") {
-                    this_pkg_has_explicit_features = true;
-                }
-                if kt == "package"
+            if let Some(ref td) = cur_table_dep
+                && let Some((k, v)) = split_toml_kv_outside_quotes(line)
+            {
+                let kt = unquote_toml_scalar(k.trim()).unwrap_or_else(|| k.trim().to_string());
+                let entry = crate_deps
+                    .entry(td.clone())
+                    .or_insert((None, false, false));
+                if matches!(
+                    kt.as_str(),
+                    "features" | "default-features" | "default_features"
+                ) {
+                    entry.1 = true;
+                } else if kt == "workspace" && v.trim() == "true" {
+                    entry.2 = true;
+                } else if kt == "package"
                     && let Some(real_pkg) = unquote_toml_scalar(v)
-                    && selected_names.contains(&real_pkg)
                 {
-                    // Renamed table-form dependency `[dependencies.alias]\npackage = "b"`!
-                    has_direct_inter_pkg_dep = true;
+                    entry.0 = Some(real_pkg);
                 }
+                continue;
             }
-            if in_deps && let Some((k, v)) = line.split_once('=') {
-                this_pkg_has_dep = true;
-                if v.contains("features") || v.contains("default-features") {
-                    this_pkg_has_explicit_features = true;
-                }
-                // Handle dotted inline keys (`alias.workspace = true`, `foo.features = [...]`)!
-                let dep_key = k
-                    .trim()
-                    .split('.')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
-                if selected_or_ws_alias_names.contains(dep_key) {
-                    has_direct_inter_pkg_dep = true;
-                }
-                if v.contains("package")
-                    && selected_names
-                        .iter()
-                        .any(|n| v.contains(&format!("\"{n}\"")) || v.contains(&format!("'{n}'")))
-                {
-                    has_direct_inter_pkg_dep = true;
+            if in_deps
+                && let Some((k, v)) = split_toml_kv_outside_quotes(line)
+            {
+                let segs = split_toml_dotted_key(k);
+                let Some(dep_key) = segs.first().map(String::as_str) else {
+                    continue;
+                };
+                let sub_key = segs.get(1).map(String::as_str);
+                let entry = crate_deps
+                    .entry(dep_key.to_string())
+                    .or_insert((None, false, false));
+                if matches!(
+                    sub_key,
+                    Some("features" | "default-features" | "default_features")
+                ) {
+                    entry.1 = true;
+                } else if sub_key == Some("workspace") && v.trim() == "true" {
+                    entry.2 = true;
+                } else if sub_key == Some("package") {
+                    if let Some(real_pkg) = unquote_toml_scalar(v) {
+                        entry.0 = Some(real_pkg);
+                    }
+                } else {
+                    let (has_feat, uses_ws, renamed) = inline_table_has_feature_override(v);
+                    if has_feat {
+                        entry.1 = true;
+                    }
+                    if uses_ws {
+                        entry.2 = true;
+                    }
+                    if let Some(real_pkg) = renamed {
+                        entry.0 = Some(real_pkg);
+                    }
                 }
             }
         }
-        if this_pkg_has_dep {
+
+        for activated_dep in parse_crate_default_feature_activations(&text) {
+            if let Some(entry) = crate_deps.get_mut(&activated_dep) {
+                entry.1 = true;
+            } else {
+                let real_name = ws_alias_to_real
+                    .get(&activated_dep)
+                    .cloned()
+                    .unwrap_or(activated_dep);
+                if selected_names.contains(&real_name) {
+                    has_inter_pkg_feature_override = true;
+                }
+            }
+        }
+
+        if !crate_deps.is_empty() {
             pkgs_with_any_dep += 1;
         }
-        if this_pkg_has_explicit_features {
-            pkgs_with_explicit_feature_config += 1;
+        let mut seen_real_in_crate: BTreeSet<String> = BTreeSet::new();
+        for (alias, (explicit_real, local_override, uses_ws)) in crate_deps {
+            let real_name = explicit_real
+                .or_else(|| ws_alias_to_real.get(&alias).cloned())
+                .unwrap_or_else(|| alias.clone());
+            let ws_override = uses_ws && ws_dep_has_feature_override.contains(&alias);
+            if selected_names.contains(&real_name) {
+                has_direct_inter_pkg_dep = true;
+                if local_override || ws_override {
+                    has_inter_pkg_feature_override = true;
+                }
+            }
+            if seen_real_in_crate.insert(real_name.clone()) {
+                let u = dep_usage.entry(real_name).or_insert((0, false, false, false));
+                u.0 += 1;
+                if local_override {
+                    u.1 = true;
+                }
+                if ws_override {
+                    u.2 = true;
+                }
+                if !uses_ws {
+                    u.3 = true;
+                }
+            } else if let Some(u) = dep_usage.get_mut(&real_name) {
+                if local_override {
+                    u.1 = true;
+                }
+                if ws_override {
+                    u.2 = true;
+                }
+                if !uses_ws {
+                    u.3 = true;
+                }
+            }
         }
         if strict_unified && (has_direct_inter_pkg_dep || pkgs_with_any_dep >= 1) {
             return true;
         }
     }
-    // Only force unified multi-package execution (which disables per-file caching and cross-crate
-    // `.rs` scoping) when packages actually declare feature toggles that can diverge under
-    // Cargo feature unification (e.g. direct inter-crate dependency + `[features]`/explicit dep
-    // features), rather than whenever any workspace crate has any ordinary dependency!
-    has_direct_inter_pkg_dep && pkgs_with_explicit_feature_config >= 1
+
+    if has_inter_pkg_feature_override {
+        return true;
+    }
+    dep_usage.values().any(
+        |&(count, any_local_override, any_ws_override, any_non_ws)| {
+            count >= 2 && (any_local_override || (any_ws_override && any_non_ws))
+        },
+    )
 }
 
 /// Parses a `file://` or `path+file://` Cargo package URL (including `file://localhost/...` and

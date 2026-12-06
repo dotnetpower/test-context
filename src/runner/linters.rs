@@ -80,7 +80,7 @@ pub(super) fn authorized_clippy_fix_crates(
     let mut all_crates = BTreeSet::new();
     for k in all_files.keys() {
         if k.ends_with(".rs") {
-            all_crates.insert(crate::ast_graph::rust_crate_dir(k));
+            all_crates.insert(rust_crate_dir_on_disk(root, k));
         }
     }
     let mut authorized = BTreeSet::new();
@@ -283,6 +283,211 @@ pub(super) fn ensure_node_dir_in_path(command: &mut Command) {
     }
 }
 
+fn auto_discovered_named_subdir_targets(
+    workdir: &Path,
+    subdir: &str,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let dir = workdir.join(subdir);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_file()
+            && p.extension().and_then(|e| e.to_str()) == Some("rs")
+            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        {
+            out.push((format!("{subdir}/{stem}.rs"), stem.to_string()));
+        } else if p.is_dir()
+            && p.join("main.rs").is_file()
+            && let Some(stem) = p.file_name().and_then(|s| s.to_str())
+        {
+            out.push((format!("{subdir}/{stem}/main.rs"), stem.to_string()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Maps the modified/requested `.rs` files in a single crate to the minimal set of Cargo target
+/// flags (`--lib`, `--bin <name>`, `--test <name>`, `--example <name>`, `--bench <name>`) so
+/// `cargo clippy` NEVER compiles unrelated binaries, integration tests, examples, or benches.
+/// Returns `None` when every targeted file belongs exclusively to targets whose `required-features`
+/// are unsatisfied by default features (so clippy can safely skip rather than widen to `--all-targets`).
+fn matches_auto_subdir_target_root(workdir: &Path, subdir: &str, rel_in: &str) -> Option<String> {
+    let sub_rel = rel_in.strip_prefix(&format!("{subdir}/"))?;
+    let name = rust_bin_name_from_bin_rel(sub_rel)?;
+    let flat = format!("{subdir}/{name}.rs");
+    let nested = format!("{subdir}/{name}/main.rs");
+    if (rel_in == flat && workdir.join(&flat).is_file())
+        || ((rel_in == nested || rel_in.starts_with(&format!("{subdir}/{name}/")))
+            && workdir.join(&nested).is_file())
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+pub(super) fn resolve_clippy_target_args_for_files(
+    workdir: &Path,
+    crate_dir: &str,
+    group_files: &[String],
+) -> Option<Vec<String>> {
+    if group_files.is_empty() { return None; }
+    let manifest = parse_cargo_manifest_targets(workdir);
+    let mut mod_cache = CrateModTreeCache::default();
+    let mut target_tree_cache: std::collections::HashMap<String, BTreeSet<String>> = std::collections::HashMap::new();
+    let mut tree_contains = |root_rel: &str, needle: &str| -> bool {
+        let tree = target_tree_cache
+            .entry(root_rel.to_string())
+            .or_insert_with(|| collect_rust_target_tree_files(workdir, root_rel, false).into_iter().collect());
+        tree.contains(needle)
+    };
+    let bin_is_eligible = |bn: &str| manifest.custom_bin_required_features.get(bn).is_none_or(|rf| cargo_required_features_satisfied(workdir, rf, &[]));
+    let test_is_eligible = |tn: &str| manifest.custom_test_required_features.get(tn).is_none_or(|rf| cargo_required_features_satisfied(workdir, rf, &[]));
+    let example_is_eligible = |en: &str| manifest.custom_example_required_features.get(en).is_none_or(|rf| cargo_required_features_satisfied(workdir, rf, &[]));
+    let bench_is_eligible = |bn: &str| manifest.custom_bench_required_features.get(bn).is_none_or(|rf| cargo_required_features_satisfied(workdir, rf, &[]));
+
+    let (mut need_lib, mut need_all_bins, mut need_build_script, mut fallback_all_targets, mut saw_ineligible) = (false, false, false, false, false);
+    let (mut specific_bins, mut specific_tests, mut specific_examples, mut specific_benches) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+
+    for f in group_files {
+        let rel_in = rel_path_in_crate(crate_dir, f);
+        if manifest.build_script.as_deref() == Some(rel_in) { need_build_script = true; continue; }
+        let mut matched = false;
+        if manifest.lib_path.as_deref() == Some(rel_in) { need_lib = true; matched = true; }
+        if let Some(names) = manifest.custom_bins.get(rel_in) {
+            for bn in names { if bin_is_eligible(bn) { specific_bins.insert(bn.clone()); } else { saw_ineligible = true; } }
+            matched = true;
+        }
+        if let Some(names) = manifest.custom_tests.get(rel_in) {
+            for tn in names { if test_is_eligible(tn) { specific_tests.insert(tn.clone()); } else { saw_ineligible = true; } }
+            matched = true;
+        }
+        if let Some(names) = manifest.custom_examples.get(rel_in) {
+            for en in names { if example_is_eligible(en) { specific_examples.insert(en.clone()); } else { saw_ineligible = true; } }
+            matched = true;
+        }
+        if let Some(names) = manifest.custom_benches.get(rel_in) {
+            for bn in names { if bench_is_eligible(bn) { specific_benches.insert(bn.clone()); } else { saw_ineligible = true; } }
+            matched = true;
+        }
+        if !matched && rel_in == "src/main.rs" && let Some(ref mb) = manifest.main_bin {
+            if bin_is_eligible(mb) { specific_bins.insert(mb.clone()); } else { saw_ineligible = true; }
+            matched = true;
+        }
+        if !matched && manifest.autobins && let Some(bn) = matches_auto_subdir_target_root(workdir, "src/bin", rel_in) {
+            if bin_is_eligible(&bn) { specific_bins.insert(bn); } else { saw_ineligible = true; }
+            matched = true;
+        }
+        if !matched && manifest.autotests && let Some((tn, _)) = rust_integration_test_owner(workdir, "", rel_in) {
+            if test_is_eligible(&tn) { specific_tests.insert(tn); } else { saw_ineligible = true; }
+            matched = true;
+        }
+        if !matched && manifest.autoexamples && let Some(en) = matches_auto_subdir_target_root(workdir, "examples", rel_in) {
+            if example_is_eligible(&en) { specific_examples.insert(en); } else { saw_ineligible = true; }
+            matched = true;
+        }
+        if !matched && manifest.autobenches && let Some(bn) = matches_auto_subdir_target_root(workdir, "benches", rel_in) {
+            if bench_is_eligible(&bn) { specific_benches.insert(bn); } else { saw_ineligible = true; }
+            matched = true;
+        }
+        if matched { continue; }
+        match mod_cache.resolve_child_target_ownership(workdir, &manifest, rel_in, None) {
+            RustTargetChildOwnership::UniqueLib(_) => need_lib = true,
+            RustTargetChildOwnership::UniqueBin(bn, _) => {
+                if bn.is_empty() { need_all_bins = true; } else if bin_is_eligible(&bn) { specific_bins.insert(bn); } else { saw_ineligible = true; }
+            }
+            RustTargetChildOwnership::MultipleBins(bin_list) => {
+                for (bn, _) in bin_list {
+                    if bn.is_empty() { need_all_bins = true; } else if bin_is_eligible(&bn) { specific_bins.insert(bn); } else { saw_ineligible = true; }
+                }
+            }
+            RustTargetChildOwnership::UniqueTest(tn, _) => {
+                if test_is_eligible(&tn) { specific_tests.insert(tn); } else { saw_ineligible = true; }
+            }
+            RustTargetChildOwnership::Ambiguous => {
+                let mut narrowed = false;
+                if let Some(ref lp) = manifest.lib_path && tree_contains(lp, rel_in) { need_lib = true; narrowed = true; }
+                for (bn, root_rel) in collect_rust_bin_roots_and_names(workdir) {
+                    if tree_contains(&root_rel, rel_in) {
+                        if bin_is_eligible(&bn) { specific_bins.insert(bn); } else { saw_ineligible = true; }
+                        narrowed = true;
+                    }
+                }
+                for (tn, root_rel) in collect_rust_integration_test_roots_and_names(workdir) {
+                    if tree_contains(&root_rel, rel_in) {
+                        if test_is_eligible(&tn) { specific_tests.insert(tn); } else { saw_ineligible = true; }
+                        narrowed = true;
+                    }
+                }
+                if !narrowed { fallback_all_targets = true; }
+            }
+            RustTargetChildOwnership::None => {
+                if rel_in.starts_with("tests/") {
+                    let integ_targets = collect_rust_integration_test_roots_and_names(workdir);
+                    let mut linked = false;
+                    for (tn, root_rel) in &integ_targets {
+                        if tree_contains(root_rel, rel_in) {
+                            if test_is_eligible(tn) { specific_tests.insert(tn.clone()); } else { saw_ineligible = true; }
+                            linked = true;
+                        }
+                    }
+                    if !linked {
+                        if !integ_targets.is_empty() {
+                            for (tn, _) in integ_targets { if test_is_eligible(&tn) { specific_tests.insert(tn); } else { saw_ineligible = true; } }
+                        } else { fallback_all_targets = true; }
+                    }
+                } else if rel_in.starts_with("examples/") {
+                    let mut ex_roots: Vec<(String, String)> = manifest.custom_examples.iter().flat_map(|(p, ns)| ns.iter().map(move |n| (p.clone(), n.clone()))).collect();
+                    if manifest.autoexamples { ex_roots.extend(auto_discovered_named_subdir_targets(workdir, "examples")); }
+                    let mut linked = false;
+                    for (root_rel, en) in &ex_roots {
+                        if tree_contains(root_rel, rel_in) {
+                            if example_is_eligible(en) { specific_examples.insert(en.clone()); } else { saw_ineligible = true; }
+                            linked = true;
+                        }
+                    }
+                    if !linked { fallback_all_targets = true; }
+                } else if rel_in.starts_with("benches/") {
+                    let mut bench_roots: Vec<(String, String)> = manifest.custom_benches.iter().flat_map(|(p, ns)| ns.iter().map(move |n| (p.clone(), n.clone()))).collect();
+                    if manifest.autobenches { bench_roots.extend(auto_discovered_named_subdir_targets(workdir, "benches")); }
+                    let mut linked = false;
+                    for (root_rel, bn) in &bench_roots {
+                        if tree_contains(root_rel, rel_in) {
+                            if bench_is_eligible(bn) { specific_benches.insert(bn.clone()); } else { saw_ineligible = true; }
+                            linked = true;
+                        }
+                    }
+                    if !linked { fallback_all_targets = true; }
+                } else if rel_in.starts_with("src/") && manifest.lib_path.is_some() { need_lib = true; }
+                else if rel_in.starts_with("src/") && let Some(ref mb) = manifest.main_bin {
+                    if bin_is_eligible(mb) { specific_bins.insert(mb.clone()); } else { saw_ineligible = true; }
+                } else { fallback_all_targets = true; }
+            }
+        }
+    }
+    let has_any = need_lib || need_all_bins || !specific_bins.is_empty() || !specific_tests.is_empty() || !specific_examples.is_empty() || !specific_benches.is_empty();
+    if need_build_script && !has_any && !fallback_all_targets {
+        if manifest.lib_path.is_some() { need_lib = true; }
+        else if let Some((bn, _)) = collect_rust_bin_roots_and_names(workdir).into_iter().find(|(bn, _)| bin_is_eligible(bn)) { specific_bins.insert(bn); }
+        else if let Some((tn, _)) = collect_rust_integration_test_roots_and_names(workdir).into_iter().find(|(tn, _)| test_is_eligible(tn)) { specific_tests.insert(tn); }
+        else { fallback_all_targets = true; }
+    }
+    if fallback_all_targets { return Some(vec!["--all-targets".to_string()]); }
+    let mut args = Vec::new();
+    let mut seen_target_args: BTreeSet<(String, String)> = BTreeSet::new();
+    if need_lib && seen_target_args.insert(("--lib".to_string(), String::new())) { args.push("--lib".to_string()); }
+    if need_all_bins && seen_target_args.insert(("--bins".to_string(), String::new())) { args.push("--bins".to_string()); }
+    for bn in specific_bins { if seen_target_args.insert(("--bin".to_string(), bn.clone())) { args.push("--bin".to_string()); args.push(bn); } }
+    for tn in specific_tests { if seen_target_args.insert(("--test".to_string(), tn.clone())) { args.push("--test".to_string()); args.push(tn); } }
+    for en in specific_examples { if seen_target_args.insert(("--example".to_string(), en.clone())) { args.push("--example".to_string()); args.push(en); } }
+    for bn in specific_benches { if seen_target_args.insert(("--bench".to_string(), bn.clone())) { args.push("--bench".to_string()); args.push(bn); } }
+    if args.is_empty() { if saw_ineligible { None } else { Some(vec!["--all-targets".to_string()]) } } else { Some(args) }
+}
+
 pub(super) fn execute_clippy_check(
     spec: &Spec,
     rs_files: &[String],
@@ -302,80 +507,50 @@ pub(super) fn execute_clippy_check(
     };
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in rs_files {
-        let crate_dir = crate::ast_graph::rust_crate_dir(f);
-        groups.entry(crate_dir).or_default().push(f.clone());
+        groups.entry(rust_crate_dir_on_disk(&spec.root, f)).or_default().push(f.clone());
     }
     for (crate_dir, group_files) in groups {
-        let workdir = if crate_dir.is_empty() {
-            spec.root.clone()
-        } else {
-            spec.root.join(&crate_dir)
-        };
-        if !workdir.join("Cargo.toml").is_file() {
+        let workdir = if crate_dir.is_empty() { spec.root.clone() } else { spec.root.join(&crate_dir) };
+        if !workdir.join("Cargo.toml").is_file() || !cargo_manifest_has_package(&workdir) {
             checked.extend(group_files);
             continue;
         }
+        let Some(target_args) = resolve_clippy_target_args_for_files(&workdir, &crate_dir, &group_files) else {
+            checked.extend(group_files);
+            continue;
+        };
+        let manifest = parse_cargo_manifest_targets(&workdir);
         let mut command = Command::new(program);
         command.current_dir(&workdir);
         apply_cargo_exec_env(&mut command, "lint");
         command.args(base_args);
         command.arg("clippy");
-        if !crate_dir.is_empty()
-            && is_cargo_workspace_root(&spec.root)
-            && let Some(pkg_name) = cargo_manifest_package_name(&workdir)
+        if let Some(pkg_name) = cargo_manifest_package_name(&workdir)
+            && ((is_cargo_workspace_root(&spec.root) && crate_is_root_workspace_member(&spec.root, &crate_dir))
+                || has_enclosing_cargo_workspace(&workdir))
         {
             command.arg("-p").arg(pkg_name);
         }
-        command.arg("--all-targets");
-        command.arg("--no-deps");
-        command.arg("--quiet");
-        if fix {
-            command.arg("--fix");
-            command.arg("--allow-dirty");
-            command.arg("--allow-staged");
+        for ta in &target_args { command.arg(ta); }
+        if !fix && manifest.lib_test_enabled && target_args.len() == 1 && target_args[0] == "--lib" {
+            command.arg("--profile").arg("test");
         }
+        command.arg("--no-deps").arg("--quiet");
+        if fix { command.arg("--fix").arg("--allow-dirty").arg("--allow-staged"); }
         command.arg("--message-format=json");
         let clippy_timeout_secs = std::env::var("TCTX_CLIPPY_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&s| (10..=600).contains(&s))
+            .ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| (10..=600).contains(&s))
             .unwrap_or_else(|| spec.policy.pytest_timeout_secs.clamp(60, 180));
-        if let Ok(output) = run_command_with_timeout_tracked(
-            &mut command,
-            Duration::from_secs(clippy_timeout_secs),
-            4 * 1024 * 1024,
-            None,
-            active_pgids,
-        ) && !output.timed_out
-            && !output.cancelled
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let saw_json_line = text.lines().any(|l| {
-                let t = l.trim();
-                t.starts_with('{')
-                    && serde_json::from_str::<serde_json::Value>(t)
-                        .ok()
-                        .and_then(|v| v.get("reason").and_then(serde_json::Value::as_str).map(str::to_string))
-                        .is_some_and(|r| {
-                            matches!(
-                                r.as_str(),
-                                "compiler-message"
-                                    | "compiler-artifact"
-                                    | "build-finished"
-                                    | "build-script-executed"
-                            )
-                        })
-            });
-            if output.status.success() || saw_json_line {
-                for (file, diags) in parse_clippy_json_output_for_crate(
-                    &output.stdout,
-                    &spec.root,
-                    &crate_dir,
-                    &group_files,
-                ) {
-                    by_file.entry(file).or_default().extend(diags);
+        if let Ok(output) = run_command_with_timeout_tracked(&mut command, Duration::from_secs(clippy_timeout_secs), 4 * 1024 * 1024, None, active_pgids) {
+            if output.cancelled {
+                break;
+            }
+            if !output.timed_out {
+                let (parsed_diags, saw_json_line) = parse_clippy_json_output_for_crate_checked(&output.stdout, &spec.root, &crate_dir, &group_files);
+                if output.status.success() || saw_json_line {
+                    for (file, diags) in parsed_diags { by_file.entry(file).or_default().extend(diags); }
+                    checked.extend(group_files);
                 }
-                checked.extend(group_files);
             }
         }
     }
@@ -442,7 +617,17 @@ pub(super) fn parse_clippy_json_output_for_crate(
     crate_dir: &str,
     known_rel_files: &[String],
 ) -> BTreeMap<String, Vec<RuffDiagnostic>> {
+    parse_clippy_json_output_for_crate_checked(stdout, workspace_root, crate_dir, known_rel_files).0
+}
+
+pub(super) fn parse_clippy_json_output_for_crate_checked(
+    stdout: &[u8],
+    workspace_root: &Path,
+    crate_dir: &str,
+    known_rel_files: &[String],
+) -> (BTreeMap<String, Vec<RuffDiagnostic>>, bool) {
     let mut by_file: BTreeMap<String, Vec<RuffDiagnostic>> = BTreeMap::new();
+    let mut saw_json_line = false;
     let text = String::from_utf8_lossy(stdout);
     let root_str = workspace_root.to_string_lossy().replace('\\', "/");
     let root_prefix = format!("{}/", root_str.trim_end_matches('/'));
@@ -462,7 +647,13 @@ pub(super) fn parse_clippy_json_output_for_crate(
         let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
-        if val.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-message") {
+        let Some(reason) = val.get("reason").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if matches!(reason, "compiler-message" | "compiler-artifact" | "build-finished" | "build-script-executed") {
+            saw_json_line = true;
+        }
+        if reason != "compiler-message" {
             continue;
         }
         let Some(msg_obj) = val.get("message") else {
@@ -549,7 +740,7 @@ pub(super) fn parse_clippy_json_output_for_crate(
             fix_message: None,
         });
     }
-    by_file
+    (by_file, saw_json_line)
 }
 
 pub(super) fn execute_biome_check(

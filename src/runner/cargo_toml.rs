@@ -755,13 +755,301 @@ pub(super) fn read_normalized_cargo_toml(crate_root: &Path) -> Option<String> {
 }
 
 pub(super) fn is_cargo_workspace_root(root: &Path) -> bool {
+    parse_cargo_workspace_manifest(root).has_workspace
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CargoWorkspaceManifest {
+    pub(super) has_workspace: bool,
+    pub(super) has_package: bool,
+    pub(super) members: Vec<String>,
+    pub(super) default_members: Vec<String>,
+    pub(super) exclude: Vec<String>,
+}
+
+/// Parses `[workspace]` (`members`, `default-members`, `exclude`) and `[package]` presence from
+/// `root/Cargo.toml` with `FileStamp` caching.
+fn prune_manifest_cache_half<V>(map: &mut std::collections::HashMap<PathBuf, V>, cap: usize) {
+    if map.len() < cap { return; }
+    let mut keys: Vec<PathBuf> = map.keys().cloned().collect();
+    keys.sort();
+    let drop_n = keys.len() / 2;
+    for k in keys.into_iter().take(drop_n) { map.remove(&k); }
+}
+
+pub(super) fn toml_contains_unquoted_char(s: &str, needle: u8) -> bool {
+    let (bytes, mut in_dq, mut in_sq, mut i) = (s.as_bytes(), false, false, 0usize);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
+            if b == b'"' { in_dq = false; }
+        } else if in_sq {
+            if b == b'\'' { in_sq = false; }
+        } else if b == b'"' { in_dq = true; } else if b == b'\'' { in_sq = true; } else if b == needle { return true; }
+        i += 1;
+    }
+    false
+}
+
+pub(super) fn parse_cargo_workspace_manifest(root: &Path) -> CargoWorkspaceManifest {
+    type CachedWsEntry = (Option<crate::ast_graph::FileStamp>, CargoWorkspaceManifest);
+    static WS_MANIFEST_CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, CachedWsEntry>>> = OnceLock::new();
+    let stamp = file_stamp(&root.join("Cargo.toml"));
+    let cache = WS_MANIFEST_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if stamp.is_some()
+        && let Some((cs, cv)) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(root)
+        && *cs == stamp
+    { return cv.clone(); }
+    let parsed = parse_cargo_workspace_manifest_uncached(root);
+    if stamp.is_some() {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        prune_manifest_cache_half(&mut guard, 512);
+        guard.insert(root.to_path_buf(), (stamp, parsed.clone()));
+    }
+    parsed
+}
+
+fn parse_cargo_workspace_manifest_uncached(root: &Path) -> CargoWorkspaceManifest {
+    let mut out = CargoWorkspaceManifest::default();
     let Some(text) = read_normalized_cargo_toml(root) else {
-        return false;
+        return out;
     };
-    text.lines().any(|line| {
-        normalize_toml_table_header(line.trim())
-            .is_some_and(|h| h == "[workspace]" || h.starts_with("[workspace."))
-    })
+    let mut in_workspace = false;
+    let mut in_root = true;
+    let mut collecting: Option<&str> = None;
+
+    for raw in text.lines() {
+        let line = strip_toml_comment_outside_quotes(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if collecting.is_none()
+            && let Some(h) = normalize_toml_table_header(line)
+        {
+            in_root = false;
+            if h == "[workspace]" || h.starts_with("[workspace.") {
+                out.has_workspace = true;
+            }
+            in_workspace = h == "[workspace]";
+            if h == "[package]" {
+                out.has_package = true;
+            }
+            continue;
+        }
+        let target_vec = if let Some(col) = collecting {
+            Some((col, line))
+        } else if in_workspace && let Some((k, v)) = split_toml_kv_outside_quotes(line) {
+            let ws_key = unquote_toml_scalar(k.trim()).unwrap_or_else(|| k.trim().to_string());
+            match ws_key.as_str() {
+                "members" => Some(("members", v.trim())),
+                "default-members" => Some(("default-members", v.trim())),
+                "exclude" => Some(("exclude", v.trim())),
+                _ => None,
+            }
+        } else if in_root && let Some((k, v)) = split_toml_kv_outside_quotes(line) {
+            let segs = split_toml_dotted_key(k);
+            if segs.first().map(String::as_str) == Some("package") {
+                out.has_package = true;
+                None
+            } else if segs.first().map(String::as_str) == Some("workspace") {
+                out.has_workspace = true;
+                match segs.get(1).map(String::as_str) {
+                    Some("members") => Some(("members", v.trim())),
+                    Some("default-members") => Some(("default-members", v.trim())),
+                    Some("exclude") => Some(("exclude", v.trim())),
+                    _ => None,
+                }
+            } else { None }
+        } else { None };
+        if let Some((kind, slice)) = target_vec {
+            let mut items = Vec::new();
+            parse_toml_string_array_items(slice, &mut items);
+            let dest = match kind { "members" => &mut out.members, "default-members" => &mut out.default_members, _ => &mut out.exclude };
+            for item in items {
+                let norm = item.trim().trim_start_matches("./").trim_end_matches('/').replace('\\', "/");
+                if !norm.is_empty() || item.trim() == "." {
+                    dest.push(if norm.is_empty() { ".".to_string() } else { norm });
+                }
+            }
+            if toml_contains_unquoted_char(slice, b']') { collecting = None; } else if toml_contains_unquoted_char(slice, b'[') { collecting = Some(kind); }
+        }
+    }
+    out
+}
+
+struct CompiledExcludeMatchers {
+    exact_prefixes: Vec<String>,
+    globs: Vec<globset::GlobMatcher>,
+}
+
+impl CompiledExcludeMatchers {
+    fn new(exclude_patterns: &[String]) -> Self {
+        let (mut exact_prefixes, mut globs) = (Vec::new(), Vec::new());
+        for raw_pat in exclude_patterns {
+            let pat = raw_pat.trim().trim_start_matches("./").trim_end_matches('/').replace('\\', "/");
+            if pat.is_empty() || pat == "." { continue; }
+            if pat.contains(['*', '?', '[']) {
+                if let Ok(g) = globset::GlobBuilder::new(&pat).literal_separator(true).build() {
+                    globs.push(g.compile_matcher());
+                }
+            } else { exact_prefixes.push(pat); }
+        }
+        Self { exact_prefixes, globs }
+    }
+
+    fn is_excluded(&self, rel: &str) -> bool {
+        let norm = rel.trim().trim_start_matches("./").trim_end_matches('/').replace('\\', "/");
+        if norm.is_empty() || norm == "." { return false; }
+        if self.exact_prefixes.iter().any(|p| norm == *p || (norm.starts_with(p.as_str()) && norm.as_bytes().get(p.len()) == Some(&b'/'))) {
+            return true;
+        }
+        if !self.globs.is_empty() {
+            if self.globs.iter().any(|m| m.is_match(&norm)) { return true; }
+            let mut cur = Path::new(&norm).parent();
+            while let Some(anc) = cur {
+                let s = anc.to_string_lossy().replace('\\', "/");
+                if s.is_empty() { break; }
+                if self.globs.iter().any(|m| m.is_match(&s)) { return true; }
+                cur = anc.parent();
+            }
+        }
+        false
+    }
+}
+
+pub(super) fn cargo_workspace_path_is_excluded(rel: &str, exclude_patterns: &[String]) -> bool {
+    CompiledExcludeMatchers::new(exclude_patterns).is_excluded(rel)
+}
+
+pub(super) fn cargo_workspace_path_matches_patterns(rel: &str, patterns: &[String]) -> bool {
+    let norm = rel
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .replace('\\', "/");
+    let norm_cmp = if norm.is_empty() { "." } else { norm.as_str() };
+    for raw_pat in patterns {
+        let pat = raw_pat
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .replace('\\', "/");
+        let pat_cmp = if pat.is_empty() { "." } else { pat.as_str() };
+        if pat_cmp == norm_cmp {
+            return true;
+        }
+        if pat_cmp.contains(['*', '?', '['])
+            && let Ok(glob) = globset::GlobBuilder::new(pat_cmp)
+                .literal_separator(true)
+                .build()
+            && glob.compile_matcher().is_match(norm_cmp)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Expands Cargo `[workspace]` `members` or `default-members` patterns (including globs) relative
+/// to `root`, honoring `exclude_patterns` (exact, directory prefix, and glob) and pruning excluded
+/// subtrees early during directory traversal.
+pub(super) fn expand_cargo_workspace_patterns(
+    root: &Path,
+    patterns: &[String],
+    exclude_patterns: &[String],
+    include_root_pkg: bool,
+) -> Vec<String> {
+    const MAX_WS_GLOB_SCAN_DIRS: usize = 4_096;
+    let compiled_excludes = CompiledExcludeMatchers::new(exclude_patterns);
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    if include_root_pkg && root.join("Cargo.toml").is_file() { out.insert(".".to_string()); }
+    for raw_pat in patterns {
+        let clean = raw_pat.trim().trim_start_matches("./").trim_end_matches('/').replace('\\', "/");
+        if clean.is_empty() || clean == "." {
+            if include_root_pkg && root.join("Cargo.toml").is_file() { out.insert(".".to_string()); }
+            continue;
+        }
+        if clean.contains(['*', '?', '[']) {
+            if let Ok(glob) = globset::GlobBuilder::new(&clean).literal_separator(true).build() {
+                let matcher = glob.compile_matcher();
+                let (mut stack, mut scanned) = (vec![(root.to_path_buf(), 0usize)], 0usize);
+                while let Some((dir, depth)) = stack.pop() {
+                    if depth > 6 || scanned >= MAX_WS_GLOB_SCAN_DIRS { continue; }
+                    scanned += 1;
+                    let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue; };
+                        if !meta.file_type().is_symlink() && meta.is_dir() {
+                            if let Some(name) = p.file_name().and_then(|n| n.to_str()) && crate::exclusion_policy::is_excluded_dir_name(name) { continue; }
+                            if let Ok(rel) = p.strip_prefix(root) {
+                                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                                if compiled_excludes.is_excluded(&rel_s) { continue; }
+                                if matcher.is_match(&rel_s) && p.join("Cargo.toml").is_file() { out.insert(rel_s); continue; }
+                                stack.push((p, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !compiled_excludes.is_excluded(&clean) && root.join(&clean).join("Cargo.toml").is_file() {
+            out.insert(clean);
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn crate_member_membership_cached(workspace_root: &Path, norm: &str) -> bool {
+    type CachedMembers = (Option<crate::ast_graph::FileStamp>, BTreeSet<String>);
+    static WS_MEMBERS_SET_CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, CachedMembers>>> = OnceLock::new();
+    let canon_root = workspace_root.canonicalize().unwrap_or_else(|_| workspace_root.to_path_buf());
+    let stamp = file_stamp(&canon_root.join("Cargo.toml"));
+    let cache = WS_MEMBERS_SET_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if stamp.is_some()
+        && let Some((cs, members)) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&canon_root)
+        && *cs == stamp
+    { return members.contains(norm); }
+    let members: BTreeSet<String> = discover_cargo_workspace_member_dirs(&canon_root, false).into_iter().collect();
+    let found = members.contains(norm);
+    if stamp.is_some() {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        prune_manifest_cache_half(&mut guard, 256);
+        guard.insert(canon_root, (stamp, members));
+    }
+    found
+}
+
+pub(super) fn crate_is_root_workspace_member(workspace_root: &Path, crate_dir: &str) -> bool {
+    let ws = parse_cargo_workspace_manifest(workspace_root);
+    if !ws.has_workspace { return false; }
+    let norm = crate_dir.trim().trim_start_matches("./").trim_end_matches('/').replace('\\', "/");
+    if norm.is_empty() || norm == "." { return ws.has_package; }
+    if cargo_workspace_path_is_excluded(&norm, &ws.exclude) { return false; }
+    let member_dir = workspace_root.join(&norm);
+    if !member_dir.join("Cargo.toml").is_file() || parse_cargo_workspace_manifest(&member_dir).has_workspace { return false; }
+    if cargo_workspace_path_matches_patterns(&norm, &ws.members) { return true; }
+    crate_member_membership_cached(workspace_root, &norm)
+}
+
+pub(super) fn has_enclosing_cargo_workspace(crate_root: &Path) -> bool {
+    let canon_crate = crate_root.canonicalize().unwrap_or_else(|_| crate_root.to_path_buf());
+    if parse_cargo_workspace_manifest(&canon_crate).has_workspace { return true; }
+    let mut cur = canon_crate.parent();
+    while let Some(anc) = cur {
+        if anc.join("Cargo.toml").is_file() {
+            let ws = parse_cargo_workspace_manifest(anc);
+            if ws.has_workspace {
+                let canon_anc = anc.canonicalize().unwrap_or_else(|_| anc.to_path_buf());
+                if let Ok(rel) = canon_crate.strip_prefix(&canon_anc) {
+                    return !cargo_workspace_path_is_excluded(&rel.to_string_lossy().replace('\\', "/"), &ws.exclude);
+                }
+                return true;
+            }
+        }
+        cur = anc.parent();
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -770,10 +1058,14 @@ pub(super) struct CargoManifestTargets {
     pub(super) main_bin: Option<String>,
     pub(super) autobins: bool,
     pub(super) autotests: bool,
-    /// Crate-relative path of the library target (explicit `[lib] path = "..."` or default `"src/lib.rs"`).
+    pub(super) autoexamples: bool,
+    pub(super) autobenches: bool,
+    pub(super) has_workspace: bool,
+    pub(super) has_dynamic_lib_crate_type: bool,
+    pub(super) build_script: Option<String>,
     pub(super) lib_path: Option<String>,
-    /// Whether `[lib]` has default `cargo test` execution enabled (`test = false` sets this false).
     pub(super) lib_test_enabled: bool,
+    pub(super) test_enabled_examples: Vec<(String, Vec<String>)>,
     /// Explicit `[[bin]]` targets (normalized crate-relative path -> all declared bin names).
     pub(super) custom_bins: BTreeMap<String, Vec<String>>,
     /// `[[bin]]` target names explicitly disabled from default `cargo test` via `test = false`.
@@ -786,6 +1078,14 @@ pub(super) struct CargoManifestTargets {
     pub(super) test_disabled: BTreeSet<String>,
     /// `required-features` declared on `[[test]]` targets (test target name -> required features).
     pub(super) custom_test_required_features: BTreeMap<String, Vec<String>>,
+    /// Explicit `[[example]]` targets (normalized crate-relative path -> all declared example names).
+    pub(super) custom_examples: BTreeMap<String, Vec<String>>,
+    /// `required-features` declared on `[[example]]` targets (example target name -> required features).
+    pub(super) custom_example_required_features: BTreeMap<String, Vec<String>>,
+    /// Explicit `[[bench]]` targets (normalized crate-relative path -> all declared bench names).
+    pub(super) custom_benches: BTreeMap<String, Vec<String>>,
+    /// `required-features` declared on `[[bench]]` targets (bench target name -> required features).
+    pub(super) custom_bench_required_features: BTreeMap<String, Vec<String>>,
     /// Targets declared with `harness = false` (`"lib"`, `"bin:<name>"`, `"test:<name>"`) whose
     /// custom harness may not emit libtest `: test` lines under `-- --list`.
     pub(super) harness_false_targets: BTreeSet<String>,
@@ -798,14 +1098,24 @@ impl Default for CargoManifestTargets {
             main_bin: None,
             autobins: true,
             autotests: true,
+            autoexamples: true,
+            autobenches: true,
+            has_workspace: false,
+            has_dynamic_lib_crate_type: false,
+            build_script: None,
             lib_path: None,
             lib_test_enabled: true,
+            test_enabled_examples: Vec::new(),
             custom_bins: BTreeMap::new(),
             bin_test_disabled: BTreeSet::new(),
             custom_bin_required_features: BTreeMap::new(),
             custom_tests: BTreeMap::new(),
             test_disabled: BTreeSet::new(),
             custom_test_required_features: BTreeMap::new(),
+            custom_examples: BTreeMap::new(),
+            custom_example_required_features: BTreeMap::new(),
+            custom_benches: BTreeMap::new(),
+            custom_bench_required_features: BTreeMap::new(),
             harness_false_targets: BTreeSet::new(),
         }
     }
@@ -879,9 +1189,7 @@ pub(super) fn parse_cargo_manifest_targets(workdir: &Path) -> CargoManifestTarge
     let mut probed: Vec<(PathBuf, bool)> = Vec::new();
     let parsed = parse_cargo_manifest_targets_uncached(workdir, &mut probed);
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.len() > 256 {
-        guard.clear();
-    }
+    prune_manifest_cache_half(&mut guard, 512);
     guard.insert(workdir.to_path_buf(), (stamp, probed, parsed.clone()));
     parsed
 }
@@ -908,16 +1216,17 @@ fn parse_cargo_manifest_targets_uncached(
     let mut pkg_name: Option<String> = None;
     let mut autobins = true;
     let mut autotests = true;
+    let mut autoexamples = true;
+    let mut autobenches = true;
+    let mut has_workspace = false;
+    let mut build_explicit: Option<Option<String>> = None;
     let mut lib_explicit_path: Option<String> = None;
-    let mut lib_test_enabled = true;
-    let mut lib_harness_false = false;
+    let (mut lib_test_enabled, mut lib_harness_false, mut lib_has_dynamic_crate_type, mut collecting_lib_crate_types) = (true, false, false, false);
     type ParsedTargetEntry = (Option<String>, Option<String>, Vec<String>, bool, bool);
-    let mut bins: Vec<ParsedTargetEntry> = Vec::new();
-    let mut cur_bin: ParsedTargetEntry = (None, None, Vec::new(), true, false);
-    let mut collecting_bin_req_feats = false;
-    let mut tests: Vec<ParsedTargetEntry> = Vec::new();
-    let mut cur_test: ParsedTargetEntry = (None, None, Vec::new(), true, false);
-    let mut collecting_test_req_feats = false;
+    let (mut bins, mut cur_bin, mut collecting_bin_req_feats): (Vec<ParsedTargetEntry>, ParsedTargetEntry, bool) = (Vec::new(), (None, None, Vec::new(), true, false), false);
+    let (mut tests, mut cur_test, mut collecting_test_req_feats): (Vec<ParsedTargetEntry>, ParsedTargetEntry, bool) = (Vec::new(), (None, None, Vec::new(), true, false), false);
+    let (mut examples, mut cur_example, mut collecting_example_req_feats): (Vec<ParsedTargetEntry>, ParsedTargetEntry, bool) = (Vec::new(), (None, None, Vec::new(), false, false), false);
+    let (mut benches, mut cur_bench, mut collecting_bench_req_feats): (Vec<ParsedTargetEntry>, ParsedTargetEntry, bool) = (Vec::new(), (None, None, Vec::new(), true, false), false);
     let parse_toml_str_array = parse_toml_string_array_items;
 
     let norm_manifest_path = |raw: String| -> String {
@@ -931,46 +1240,72 @@ fn parse_cargo_manifest_targets_uncached(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if section == "[lib]" && collecting_lib_crate_types {
+            let code = strip_toml_comment_outside_quotes(line).trim();
+            let mut items = Vec::new();
+            parse_toml_str_array(code, &mut items);
+            if items.iter().any(|ct| ct == "cdylib" || ct == "dylib") { lib_has_dynamic_crate_type = true; }
+            if toml_contains_unquoted_char(code, b']') { collecting_lib_crate_types = false; }
+            continue;
+        }
         if section == "[[bin]]" && collecting_bin_req_feats {
             let code = strip_toml_comment_outside_quotes(line).trim();
             parse_toml_str_array(code, &mut cur_bin.2);
-            if code.contains(']') {
-                collecting_bin_req_feats = false;
-            }
+            if toml_contains_unquoted_char(code, b']') { collecting_bin_req_feats = false; }
             continue;
         }
         if section == "[[test]]" && collecting_test_req_feats {
             let code = strip_toml_comment_outside_quotes(line).trim();
             parse_toml_str_array(code, &mut cur_test.2);
-            if code.contains(']') {
-                collecting_test_req_feats = false;
-            }
+            if toml_contains_unquoted_char(code, b']') { collecting_test_req_feats = false; }
+            continue;
+        }
+        if section == "[[example]]" && collecting_example_req_feats {
+            let code = strip_toml_comment_outside_quotes(line).trim();
+            parse_toml_str_array(code, &mut cur_example.2);
+            if toml_contains_unquoted_char(code, b']') { collecting_example_req_feats = false; }
+            continue;
+        }
+        if section == "[[bench]]" && collecting_bench_req_feats {
+            let code = strip_toml_comment_outside_quotes(line).trim();
+            parse_toml_str_array(code, &mut cur_bench.2);
+            if toml_contains_unquoted_char(code, b']') { collecting_bench_req_feats = false; }
             continue;
         }
         if line.starts_with('[') {
+            collecting_lib_crate_types = false;
             if section == "[[bin]]" && (cur_bin.0.is_some() || cur_bin.1.is_some()) {
-                bins.push(std::mem::replace(
-                    &mut cur_bin,
-                    (None, None, Vec::new(), true, false),
-                ));
-            } else if section == "[[bin]]" {
-                cur_bin = (None, None, Vec::new(), true, false);
-            }
+                bins.push(std::mem::replace(&mut cur_bin, (None, None, Vec::new(), true, false)));
+            } else if section == "[[bin]]" { cur_bin = (None, None, Vec::new(), true, false); }
             if section == "[[test]]" && (cur_test.0.is_some() || cur_test.1.is_some()) {
-                tests.push(std::mem::replace(
-                    &mut cur_test,
+                tests.push(std::mem::replace(&mut cur_test, (None, None, Vec::new(), true, false)));
+            } else if section == "[[test]]" { cur_test = (None, None, Vec::new(), true, false); }
+            if section == "[[example]]" && (cur_example.0.is_some() || cur_example.1.is_some()) {
+                examples.push(std::mem::take(&mut cur_example));
+            } else if section == "[[example]]" { cur_example = (None, None, Vec::new(), false, false); }
+            if section == "[[bench]]" && (cur_bench.0.is_some() || cur_bench.1.is_some()) {
+                benches.push(std::mem::replace(
+                    &mut cur_bench,
                     (None, None, Vec::new(), true, false),
                 ));
-            } else if section == "[[test]]" {
-                cur_test = (None, None, Vec::new(), true, false);
+            } else if section == "[[bench]]" {
+                cur_bench = (None, None, Vec::new(), true, false);
             }
             let header_raw = strip_toml_comment_outside_quotes(line).trim();
             let header_norm = normalize_toml_table_header(header_raw);
+            if header_norm
+                .as_deref()
+                .is_some_and(|h| h == "[workspace]" || h.starts_with("[workspace."))
+            {
+                has_workspace = true;
+            }
             section = match header_norm.as_deref() {
                 Some("[package]") => "package",
                 Some("[lib]") => "[lib]",
                 Some("[[bin]]") => "[[bin]]",
                 Some("[[test]]") => "[[test]]",
+                Some("[[example]]") => "[[example]]",
+                Some("[[bench]]") => "[[bench]]",
                 _ => "other",
             };
             continue;
@@ -982,78 +1317,92 @@ fn parse_cargo_manifest_targets_uncached(
         let key = key_owned.as_str();
         match section {
             "package" => {
-                if key == "name" {
-                    pkg_name = unquote_toml_scalar(v);
-                } else if key == "autobins" {
-                    let b = v.split('#').next().unwrap_or(v).trim();
-                    if b == "false" {
-                        autobins = false;
+                let v_trim = strip_toml_comment_outside_quotes(v).trim();
+                match key {
+                    "name" => pkg_name = unquote_toml_scalar(v),
+                    "autobins" if v_trim == "false" => autobins = false,
+                    "autotests" if v_trim == "false" => autotests = false,
+                    "autoexamples" if v_trim == "false" => autoexamples = false,
+                    "autobenches" if v_trim == "false" => autobenches = false,
+                    "build" if v_trim == "false" => build_explicit = Some(None),
+                    "build" => {
+                        if let Some(p) = unquote_toml_scalar(v_trim) {
+                            let clean = norm_manifest_path(p);
+                            if !clean.is_empty() { build_explicit = Some(Some(clean)); }
+                        }
                     }
-                } else if key == "autotests" {
-                    let b = v.split('#').next().unwrap_or(v).trim();
-                    if b == "false" {
-                        autotests = false;
-                    }
+                    _ => {}
                 }
             }
             "[lib]" => {
-                if key == "path"
-                    && let Some(p) = unquote_toml_scalar(v)
-                {
+                let v_clean = strip_toml_comment_outside_quotes(v);
+                if key == "path" && let Some(p) = unquote_toml_scalar(v) {
                     let clean = norm_manifest_path(p);
-                    if !clean.is_empty() {
-                        lib_explicit_path = Some(clean);
-                    }
-                } else if key == "test"
-                    && strip_toml_comment_outside_quotes(v).trim() == "false"
-                {
+                    if !clean.is_empty() { lib_explicit_path = Some(clean); }
+                } else if key == "test" && v_clean.trim() == "false" {
                     lib_test_enabled = false;
-                } else if key == "harness"
-                    && strip_toml_comment_outside_quotes(v).trim() == "false"
-                {
+                } else if key == "harness" && v_clean.trim() == "false" {
                     lib_harness_false = true;
+                } else if key == "crate-type" || key == "crate_type" {
+                    let mut items = Vec::new();
+                    parse_toml_str_array(v_clean, &mut items);
+                    if items.iter().any(|ct| ct == "cdylib" || ct == "dylib") { lib_has_dynamic_crate_type = true; }
+                    if toml_contains_unquoted_char(v_clean, b'[') && !toml_contains_unquoted_char(v_clean, b']') {
+                        collecting_lib_crate_types = true;
+                    }
                 }
             }
             "[[bin]]" => {
-                if key == "name" {
-                    cur_bin.0 = unquote_toml_scalar(v);
-                } else if key == "path" {
-                    cur_bin.1 = unquote_toml_scalar(v);
-                } else if key == "test"
-                    && strip_toml_comment_outside_quotes(v).trim() == "false"
-                {
-                    cur_bin.3 = false;
-                } else if key == "harness"
-                    && strip_toml_comment_outside_quotes(v).trim() == "false"
-                {
-                    cur_bin.4 = true;
-                } else if key == "required-features" {
-                    let v_clean = strip_toml_comment_outside_quotes(v);
-                    parse_toml_str_array(v_clean, &mut cur_bin.2);
-                    if v_clean.contains('[') && !v_clean.contains(']') {
-                        collecting_bin_req_feats = true;
+                let v_clean = strip_toml_comment_outside_quotes(v);
+                match key {
+                    "name" => cur_bin.0 = unquote_toml_scalar(v),
+                    "path" => cur_bin.1 = unquote_toml_scalar(v),
+                    "test" if v_clean.trim() == "false" => cur_bin.3 = false,
+                    "harness" if v_clean.trim() == "false" => cur_bin.4 = true,
+                    "required-features" => {
+                        parse_toml_str_array(v_clean, &mut cur_bin.2);
+                        if toml_contains_unquoted_char(v_clean, b'[') && !toml_contains_unquoted_char(v_clean, b']') { collecting_bin_req_feats = true; }
                     }
+                    _ => {}
                 }
             }
             "[[test]]" => {
-                if key == "name" {
-                    cur_test.0 = unquote_toml_scalar(v);
-                } else if key == "path" {
-                    cur_test.1 = unquote_toml_scalar(v);
-                } else if key == "test"
-                    && strip_toml_comment_outside_quotes(v).trim() == "false"
-                {
-                    cur_test.3 = false;
-                } else if key == "harness"
-                    && strip_toml_comment_outside_quotes(v).trim() == "false"
-                {
-                    cur_test.4 = true;
-                } else if key == "required-features" {
-                    let v_clean = strip_toml_comment_outside_quotes(v);
-                    parse_toml_str_array(v_clean, &mut cur_test.2);
-                    if v_clean.contains('[') && !v_clean.contains(']') {
-                        collecting_test_req_feats = true;
+                let v_clean = strip_toml_comment_outside_quotes(v);
+                match key {
+                    "name" => cur_test.0 = unquote_toml_scalar(v),
+                    "path" => cur_test.1 = unquote_toml_scalar(v),
+                    "test" if v_clean.trim() == "false" => cur_test.3 = false,
+                    "harness" if v_clean.trim() == "false" => cur_test.4 = true,
+                    "required-features" => {
+                        parse_toml_str_array(v_clean, &mut cur_test.2);
+                        if toml_contains_unquoted_char(v_clean, b'[') && !toml_contains_unquoted_char(v_clean, b']') { collecting_test_req_feats = true; }
                     }
+                    _ => {}
+                }
+            }
+            "[[example]]" => {
+                let v_clean = strip_toml_comment_outside_quotes(v);
+                match key {
+                    "name" => cur_example.0 = unquote_toml_scalar(v),
+                    "path" => cur_example.1 = unquote_toml_scalar(v),
+                    "test" => cur_example.3 = v_clean.trim() == "true",
+                    "required-features" => {
+                        parse_toml_str_array(v_clean, &mut cur_example.2);
+                        if toml_contains_unquoted_char(v_clean, b'[') && !toml_contains_unquoted_char(v_clean, b']') { collecting_example_req_feats = true; }
+                    }
+                    _ => {}
+                }
+            }
+            "[[bench]]" => {
+                let v_clean = strip_toml_comment_outside_quotes(v);
+                match key {
+                    "name" => cur_bench.0 = unquote_toml_scalar(v),
+                    "path" => cur_bench.1 = unquote_toml_scalar(v),
+                    "required-features" => {
+                        parse_toml_str_array(v_clean, &mut cur_bench.2);
+                        if toml_contains_unquoted_char(v_clean, b'[') && !toml_contains_unquoted_char(v_clean, b']') { collecting_bench_req_feats = true; }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -1064,6 +1413,12 @@ fn parse_cargo_manifest_targets_uncached(
     }
     if section == "[[test]]" && (cur_test.0.is_some() || cur_test.1.is_some()) {
         tests.push(cur_test);
+    }
+    if section == "[[example]]" && (cur_example.0.is_some() || cur_example.1.is_some()) {
+        examples.push(cur_example);
+    }
+    if section == "[[bench]]" && (cur_bench.0.is_some() || cur_bench.1.is_some()) {
+        benches.push(cur_bench);
     }
 
     out.lib_test_enabled = lib_test_enabled;
@@ -1191,6 +1546,82 @@ fn parse_cargo_manifest_targets_uncached(
         }
     }
 
+    out.has_dynamic_lib_crate_type = lib_has_dynamic_crate_type;
+    for (name_opt, path_opt, req_feats, test_enabled, _) in &examples {
+        if let Some(raw_p) = path_opt {
+            let clean_p = norm_manifest_path(raw_p.clone());
+            if !clean_p.is_empty()
+                && let Some(en) = name_opt.clone().or_else(|| Path::new(&clean_p).file_stem().and_then(|s| s.to_str()).map(ToOwned::to_owned))
+            {
+                if *test_enabled { out.test_enabled_examples.push((en.clone(), req_feats.clone())); }
+                if !req_feats.is_empty() { out.custom_example_required_features.insert(en.clone(), req_feats.clone()); }
+                let entry = out.custom_examples.entry(clean_p).or_default();
+                if !entry.contains(&en) { entry.push(en); }
+            }
+        } else if let Some(en) = name_opt {
+            if *test_enabled { out.test_enabled_examples.push((en.clone(), req_feats.clone())); }
+            if !req_feats.is_empty() { out.custom_example_required_features.insert(en.clone(), req_feats.clone()); }
+            let (flat, nested) = (format!("examples/{en}.rs"), format!("examples/{en}/main.rs"));
+            let inferred = if probe_manifest_file(workdir, &flat, probed) { Some(flat) } else if probe_manifest_file(workdir, &nested, probed) { Some(nested) } else { None };
+            if let Some(p) = inferred {
+                let entry = out.custom_examples.entry(p).or_default();
+                if !entry.contains(en) { entry.push(en.clone()); }
+            }
+        }
+    }
+    out.test_enabled_examples.sort();
+    out.test_enabled_examples.dedup();
+
+    for (name_opt, path_opt, req_feats, _, _) in &benches {
+        if let Some(raw_p) = path_opt {
+            let clean_p = norm_manifest_path(raw_p.clone());
+            if !clean_p.is_empty() {
+                let bench_name = name_opt.clone().or_else(|| {
+                    Path::new(&clean_p)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(ToOwned::to_owned)
+                });
+                if let Some(bn) = bench_name {
+                    if !req_feats.is_empty() {
+                        out.custom_bench_required_features
+                            .insert(bn.clone(), req_feats.clone());
+                    }
+                    let entry = out.custom_benches.entry(clean_p).or_default();
+                    if !entry.contains(&bn) {
+                        entry.push(bn);
+                    }
+                }
+            }
+        } else if let Some(bn) = name_opt {
+            if !req_feats.is_empty() {
+                out.custom_bench_required_features
+                    .insert(bn.clone(), req_feats.clone());
+            }
+            let flat = format!("benches/{bn}.rs");
+            let nested = format!("benches/{bn}/main.rs");
+            let inferred = if probe_manifest_file(workdir, &flat, probed) {
+                Some(flat)
+            } else if probe_manifest_file(workdir, &nested, probed) {
+                Some(nested)
+            } else {
+                None
+            };
+            if let Some(p) = inferred {
+                let entry = out.custom_benches.entry(p).or_default();
+                if !entry.contains(bn) {
+                    entry.push(bn.clone());
+                }
+            }
+        }
+    }
+
+    out.build_script = match build_explicit {
+        Some(Some(bp)) => probe_manifest_file(workdir, &bp, probed).then_some(bp),
+        Some(None) => None,
+        None => probe_manifest_file(workdir, "build.rs", probed).then(|| "build.rs".to_string()),
+    };
+
     out.lib_path = if let Some(lp) = lib_explicit_path {
         probe_manifest_file(workdir, &lp, probed).then_some(lp)
     } else if probe_manifest_file(workdir, "src/lib.rs", probed) {
@@ -1230,6 +1661,9 @@ fn parse_cargo_manifest_targets_uncached(
     out.pkg_name = pkg_name;
     out.autobins = autobins;
     out.autotests = autotests;
+    out.autoexamples = autoexamples;
+    out.autobenches = autobenches;
+    out.has_workspace = has_workspace;
     out
 }
 

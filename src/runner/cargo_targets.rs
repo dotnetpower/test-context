@@ -222,40 +222,42 @@ pub fn cargo_manifest_package_name_and_version(crate_root: &Path) -> Option<(Str
     name.map(|n| (n, version))
 }
 
-/// Returns true if the crate declares any `[[example]]` target or has auto-discovered examples
-/// under `examples/` (when `autoexamples` is not disabled in `Cargo.toml`).
 pub fn cargo_manifest_has_examples(crate_root: &Path) -> bool {
-    let mut autoexamples = true;
-    if let Some(text) = read_normalized_cargo_toml(crate_root) {
-        let mut in_package = false;
-        for raw in text.lines() {
-            let line = strip_toml_comment_outside_quotes(raw).trim();
-            if let Some(h) = normalize_toml_table_header(line) {
-                if h == "[[example]]" {
-                    return true;
-                }
-                in_package = h == "[package]";
-                continue;
-            }
-            if in_package
-                && let Some((k, v)) = line.split_once('=')
-                && k.trim() == "autoexamples"
-                && v.trim() == "false"
-            {
-                autoexamples = false;
-            }
-        }
-    }
-    if autoexamples
-        && let Ok(entries) = std::fs::read_dir(crate_root.join("examples"))
-    {
+    let manifest = parse_cargo_manifest_targets(crate_root);
+    if !manifest.custom_examples.is_empty() { return true; }
+    if manifest.autoexamples && let Ok(entries) = std::fs::read_dir(crate_root.join("examples")) {
         for ent in entries.flatten() {
             let p = ent.path();
             if (p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs"))
                 || (p.is_dir() && p.join("main.rs").is_file())
-            {
+            { return true; }
+        }
+    }
+    false
+}
+
+pub(super) fn cargo_manifest_has_eligible_examples(crate_root: &Path, extra_args: &[String]) -> bool {
+    let manifest = parse_cargo_manifest_targets(crate_root);
+    let mut explicit_names: BTreeSet<String> = BTreeSet::new();
+    for names in manifest.custom_examples.values() {
+        for en in names {
+            explicit_names.insert(en.clone());
+            if manifest.custom_example_required_features.get(en).is_none_or(|rf| cargo_required_features_satisfied(crate_root, rf, extra_args)) {
                 return true;
             }
+        }
+    }
+    if manifest.autoexamples && let Ok(entries) = std::fs::read_dir(crate_root.join("examples")) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let stem_opt = if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                p.file_stem().and_then(|s| s.to_str()).map(ToOwned::to_owned)
+            } else if p.is_dir() && p.join("main.rs").is_file() {
+                p.file_name().and_then(|s| s.to_str()).map(ToOwned::to_owned)
+            } else { None };
+            if let Some(stem) = stem_opt && !explicit_names.contains(&stem)
+                && manifest.custom_example_required_features.get(&stem).is_none_or(|rf| cargo_required_features_satisfied(crate_root, rf, extra_args))
+            { return true; }
         }
     }
     false
@@ -297,68 +299,37 @@ pub fn parse_cargo_pkg_spec(spec: &str) -> (&str, Option<&str>) {
 /// `name@version`, legacy `name:version`, or full pkgid) against workspace packages via
 /// `cargo metadata --no-deps --format-version 1`, returning `(workspace_root, matched_dirs)`
 /// relative to `workspace_root` (so sibling packages work even when invoked from inside a member
-fn cached_cargo_metadata_no_deps(root: &Path) -> Option<std::sync::Arc<serde_json::Value>> {
-    type NoDepsCacheEntry = (
-        Instant,
-        Vec<(PathBuf, Option<crate::ast_graph::FileStamp>)>,
-        std::sync::Arc<serde_json::Value>,
-    );
+pub(super) fn cached_cargo_metadata_no_deps(root: &Path) -> Option<std::sync::Arc<serde_json::Value>> {
+    type NoDepsCacheEntry = (Instant, Vec<(PathBuf, Option<crate::ast_graph::FileStamp>)>, std::sync::Arc<serde_json::Value>);
     type NoDepsCacheMap = std::collections::HashMap<PathBuf, NoDepsCacheEntry>;
     static NO_DEPS_CACHE: OnceLock<Mutex<NoDepsCacheMap>> = OnceLock::new();
+    let cache_key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let cache = NO_DEPS_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Some((ts, stamps, cached)) = cache
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(root)
-        .cloned()
+    if let Some((ts, stamps, cached)) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&cache_key).cloned()
         && ts.elapsed() < Duration::from_secs(30)
         && stamps.iter().all(|(p, expected)| file_stamp(p) == *expected)
-    {
-        return Some(cached);
-    }
-    let cargo_cmd = crate::catalog::detect_cargo_cmd(root);
+    { return Some(cached); }
+    let cargo_cmd = crate::catalog::detect_cargo_cmd(&cache_key);
     let (prog, base_args) = cargo_cmd.split_first()?;
     let mut cmd = Command::new(prog);
-    cmd.current_dir(root);
+    cmd.current_dir(&cache_key);
+    apply_cargo_exec_env(&mut cmd, "metadata");
     cmd.args(base_args);
     cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
-    let out = run_command_with_timeout_tracked(
-        &mut cmd,
-        Duration::from_secs(10),
-        8 * 1024 * 1024,
-        None,
-        None,
-    )
-    .ok()?;
-    if out.timed_out || out.cancelled || !out.status.success() {
-        return None;
-    }
+    let out = run_command_with_timeout_tracked(&mut cmd, Duration::from_secs(10), 8 * 1024 * 1024, None, None).ok()?;
+    if out.timed_out || out.cancelled || !out.status.success() { return None; }
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let mut tracked: BTreeSet<PathBuf> = BTreeSet::new();
-    tracked.insert(root.join("Cargo.toml"));
-    if let Some(ws) = val.get("workspace_root").and_then(serde_json::Value::as_str) {
-        tracked.insert(PathBuf::from(ws).join("Cargo.toml"));
-    }
+    tracked.insert(cache_key.join("Cargo.toml"));
+    if let Some(ws) = val.get("workspace_root").and_then(serde_json::Value::as_str) { tracked.insert(PathBuf::from(ws).join("Cargo.toml")); }
     if let Some(pkgs) = val.get("packages").and_then(serde_json::Value::as_array) {
-        for p in pkgs {
-            if let Some(mp) = p.get("manifest_path").and_then(serde_json::Value::as_str) {
-                tracked.insert(PathBuf::from(mp));
-            }
-        }
+        for p in pkgs { if let Some(mp) = p.get("manifest_path").and_then(serde_json::Value::as_str) { tracked.insert(PathBuf::from(mp)); } }
     }
-    let stamps: Vec<(PathBuf, Option<crate::ast_graph::FileStamp>)> = tracked
-        .into_iter()
-        .map(|p| {
-            let st = file_stamp(&p);
-            (p, st)
-        })
-        .collect();
+    let stamps: Vec<(PathBuf, Option<crate::ast_graph::FileStamp>)> = tracked.into_iter().map(|p| { let st = file_stamp(&p); (p, st) }).collect();
     let arc = std::sync::Arc::new(val);
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.len() > 64 {
-        guard.clear();
-    }
-    guard.insert(root.to_path_buf(), (Instant::now(), stamps, std::sync::Arc::clone(&arc)));
+    if guard.len() > 64 { guard.clear(); }
+    guard.insert(cache_key, (Instant::now(), stamps, std::sync::Arc::clone(&arc)));
     Some(arc)
 }
 
@@ -568,24 +539,7 @@ pub fn discover_cargo_workspace_root_and_members(
     dir: &Path,
     default_only: bool,
 ) -> Option<(PathBuf, Vec<String>)> {
-    let cargo_cmd = crate::catalog::detect_cargo_cmd(dir);
-    let (prog, base_args) = cargo_cmd.split_first()?;
-    let mut cmd = Command::new(prog);
-    cmd.current_dir(dir);
-    cmd.args(base_args);
-    cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
-    let out = run_command_with_timeout_tracked(
-        &mut cmd,
-        Duration::from_secs(10),
-        8 * 1024 * 1024,
-        None,
-        None,
-    )
-    .ok()?;
-    if out.timed_out || out.cancelled || !out.status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let val = cached_cargo_metadata_no_deps(dir)?;
     let ws_root_str = val.get("workspace_root").and_then(serde_json::Value::as_str)?;
     let ws_root = PathBuf::from(ws_root_str)
         .canonicalize()
@@ -997,16 +951,12 @@ pub(super) fn collect_uncovered_rust_targets_for_crate(
     }
     // Default `cargo test` compiles ordinary examples WITHOUT `#[cfg(test)]` (identical to
     // `cargo build --examples`), NOT `cargo test --examples --no-run`!
-    if cargo_manifest_has_examples(crate_root) {
+    if cargo_manifest_has_eligible_examples(crate_root, extra_args) {
         groups.push(vec!["__cargo_build__".to_string(), "--examples".to_string()]);
     }
     groups
 }
 
-/// Resolves `(target_args, target_root_rel, tree_files)` tuples (preserving each target's exact
-/// Cargo target selector AND actual root file, while honoring `autoexamples` / `autobenches` and
-/// explicit manifest overrides!) for a Cargo target selector (`--lib`, `--doc`, `--bins`, `--bin`,
-/// `--test`, `--tests`, `--all-targets`, `--example`, `--examples`, `--bench`, `--benches`).
 pub fn resolve_rust_target_trees_for_selector(
     crate_root: &Path,
     selector: &str,
@@ -1015,95 +965,26 @@ pub fn resolve_rust_target_trees_for_selector(
 ) -> Vec<(Vec<String>, String, Vec<String>)> {
     let manifest = parse_cargo_manifest_targets(crate_root);
     let mut targets: Vec<(Vec<String>, String)> = Vec::new();
-    let parse_named_section_paths = |section_header: &str,
-                                     auto_key: &str,
-                                     default_dir: &str|
-     -> Vec<(String, String)> {
+    let parse_named_section_paths = |section_header: &str, _auto_key: &str, default_dir: &str| -> Vec<(String, String)> {
         let mut items: Vec<(String, String)> = Vec::new();
         let mut explicit_names: BTreeSet<String> = BTreeSet::new();
-        let mut auto_enabled = true;
-        if let Some(text) = read_normalized_cargo_toml(crate_root) {
-            let mut cur_sec = String::new();
-            let mut cur_name: Option<String> = None;
-            let mut cur_path: Option<String> = None;
-            let flush = |items: &mut Vec<(String, String)>,
-                         explicit_names: &mut BTreeSet<String>,
-                         cname: &mut Option<String>,
-                         cpath: &mut Option<String>| {
-                if let Some(n) = cname.take() {
-                    let p = cpath.take().unwrap_or_else(|| {
-                        let c1 = format!("{default_dir}/{n}.rs");
-                        if crate_root.join(&c1).is_file() {
-                            c1
-                        } else {
-                            format!("{default_dir}/{n}/main.rs")
-                        }
-                    });
-                    explicit_names.insert(n.clone());
-                    items.push((n, p));
-                } else {
-                    *cpath = None;
-                }
-            };
-            for raw_line in text.lines() {
-                let line = strip_toml_comment_outside_quotes(raw_line).trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if let Some(h) = normalize_toml_table_header(line) {
-                    if cur_sec == section_header {
-                        flush(&mut items, &mut explicit_names, &mut cur_name, &mut cur_path);
-                    }
-                    cur_sec = h;
-                    continue;
-                }
-                if cur_sec == "[package]" {
-                    if let Some((k, v)) = split_toml_kv_outside_quotes(line)
-                        && unquote_toml_scalar(k.trim()).as_deref().unwrap_or(k.trim()) == auto_key
-                        && v.trim() == "false"
-                    {
-                        auto_enabled = false;
-                    }
-                    continue;
-                }
-                if cur_sec != section_header {
-                    continue;
-                }
-                if let Some((k, v)) = split_toml_kv_outside_quotes(line) {
-                    let key_owned =
-                        unquote_toml_scalar(k.trim()).unwrap_or_else(|| k.trim().to_string());
-                    let key = key_owned.as_str();
-                    if let Some(u) = unquote_toml_scalar(v.trim()) {
-                        if key == "name" {
-                            cur_name = Some(u);
-                        } else if key == "path" {
-                            cur_path = Some(u.trim_start_matches("./").replace('\\', "/"));
-                        }
-                    }
-                }
-            }
-            if cur_sec == section_header {
-                flush(&mut items, &mut explicit_names, &mut cur_name, &mut cur_path);
-            }
+        let (custom_map, auto_enabled) = if section_header == "[[example]]" {
+            (&manifest.custom_examples, manifest.autoexamples)
+        } else {
+            (&manifest.custom_benches, manifest.autobenches)
+        };
+        for (p, names) in custom_map {
+            for n in names { if explicit_names.insert(n.clone()) { items.push((n.clone(), p.clone())); } }
         }
-        if auto_enabled
-            && let Ok(rd) = std::fs::read_dir(crate_root.join(default_dir))
-        {
+        if auto_enabled && let Ok(rd) = std::fs::read_dir(crate_root.join(default_dir)) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.is_file()
-                    && p.extension().and_then(|e| e.to_str()) == Some("rs")
-                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                    && !explicit_names.contains(stem)
-                {
-                    items.push((stem.to_string(), format!("{default_dir}/{stem}.rs")));
-                } else if p.is_dir()
-                    && p.join("main.rs").is_file()
-                    && let Some(stem) = p.file_name().and_then(|s| s.to_str())
-                    && !explicit_names.contains(stem)
-                {
-                    items.push((stem.to_string(), format!("{default_dir}/{stem}/main.rs")));
-                }
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str()) && !explicit_names.contains(stem)
+                { items.push((stem.to_string(), format!("{default_dir}/{stem}.rs"))); }
+                else if p.is_dir() && p.join("main.rs").is_file()
+                    && let Some(stem) = p.file_name().and_then(|s| s.to_str()) && !explicit_names.contains(stem)
+                { items.push((stem.to_string(), format!("{default_dir}/{stem}/main.rs"))); }
             }
         }
         items

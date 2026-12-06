@@ -95,8 +95,10 @@ pub(super) fn resolve_package_dir_targets(root: &Path, pkg: &str) -> (Option<Pat
     // 2. Static fallback (e.g. synthetic test directories without a root Cargo.toml): match ONLY
     //    explicit `[package] name = "..."` (and version/glob when specified).
     let mut out = Vec::new();
-    if matches_dir(root) {
-        out.push(".".to_string());
+    if matches_dir(root) { out.push(".".to_string()); }
+    for member in test_context::runner::discover_cargo_workspace_member_dirs(root, false) {
+        let dir = if member == "." { root.to_path_buf() } else { root.join(&member) };
+        if matches_dir(&dir) && !out.contains(&member) { out.push(member); }
     }
     if glob_matcher.is_none() {
         let alt = spec_name.replace('-', "_");

@@ -294,6 +294,24 @@ impl DependencyGraph {
         })
     }
 
+    pub(super) fn is_nested_independent_cargo_workspace_test(&self, test_path: &str) -> bool {
+        let mut cur = Path::new(test_path).parent();
+        while let Some(dir) = cur {
+            let rel = normalize_rel_str(dir);
+            if rel.is_empty() {
+                break;
+            }
+            let cand = format!("{rel}/Cargo.toml");
+            if let Some(node) = self.files.get(&cand)
+                && node.parsed.module_markers.iter().any(|m| m == "cargo_workspace")
+            {
+                return true;
+            }
+            cur = dir.parent();
+        }
+        false
+    }
+
     pub fn is_config_relevant_to_test_ids(
         &self,
         cfg_path: &str,
@@ -385,6 +403,12 @@ impl DependencyGraph {
             raw_parent.as_str()
         };
         if scope_dir.is_empty() {
+            if matches!(file_name, "Cargo.toml" | "Cargo.lock")
+                && is_rs_test
+                && self.is_nested_independent_cargo_workspace_test(test_path)
+            {
+                return false;
+            }
             return true;
         }
         let prefix = format!("{scope_dir}/");
@@ -623,7 +647,11 @@ impl DependencyGraph {
             } else {
                 raw_parent.as_str()
             };
-            let matches_scope = scope_dir.is_empty()
+            let root_scope_ok = scope_dir.is_empty()
+                && !(matches!(file_name, "Cargo.toml" | "Cargo.lock")
+                    && is_rs_test
+                    && self.is_nested_independent_cargo_workspace_test(test_path));
+            let matches_scope = root_scope_ok
                 || reachable_dirs.contains(scope_dir)
                 || self.tsconfig_extends_rev.get(cfg_path).is_some_and(|extenders| {
                     extenders.iter().any(|child_cfg| {

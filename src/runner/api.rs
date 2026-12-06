@@ -773,16 +773,8 @@ impl ManagedRoot {
             let root_path = guard.workspace.root.clone();
             let norm_files = normalize_targets_for_root(&root_path, files);
             let authorized_crates = if norm_files.is_empty() {
-                guard
-                    .graph
-                    .files
-                    .keys()
-                    .filter(|k| k.ends_with(".rs"))
-                    .map(|k| crate::ast_graph::rust_crate_dir(k))
-                    .collect::<BTreeSet<String>>()
-            } else {
-                authorized_clippy_fix_crates(&root_path, &norm_files, &guard.graph.files)
-            };
+                guard.graph.files.keys().filter(|k| k.ends_with(".rs")).map(|k| rust_crate_dir_on_disk(&root_path, k)).collect::<BTreeSet<String>>()
+            } else { authorized_clippy_fix_crates(&root_path, &norm_files, &guard.graph.files) };
 
             let target_py_files: Vec<String> = if !norm_files.is_empty() {
                 let mut set = BTreeSet::new();
@@ -831,20 +823,21 @@ impl ManagedRoot {
                             && guard.graph.files.contains_key(f)
                     })
                     .collect();
-                if !dirty.is_empty() {
-                    dirty
-                } else {
-                    guard
-                        .graph
-                        .files
-                        .keys()
-                        .filter(|k| {
-                            k.ends_with(".py")
-                                || k.ends_with(".rs")
-                                || crate::ast_graph::is_frontend_source_path(k)
-                        })
-                        .cloned()
-                        .collect()
+                if !dirty.is_empty() { dirty } else {
+                    let default_rs_crates: Option<BTreeSet<String>> = if is_cargo_workspace_root(&root_path)
+                        && !parse_cargo_workspace_manifest(&root_path).default_members.is_empty()
+                    {
+                        let dirs: BTreeSet<String> = discover_cargo_workspace_member_dirs(&root_path, true).into_iter().collect();
+                        (!dirs.is_empty()).then_some(dirs)
+                    } else { None };
+                    guard.graph.files.keys().filter(|k| {
+                        if k.ends_with(".rs") {
+                            default_rs_crates.as_ref().is_none_or(|d| {
+                                let cd = rust_crate_dir_on_disk(&root_path, k);
+                                d.contains(if cd.is_empty() { "." } else { cd.as_str() })
+                            })
+                        } else { k.ends_with(".py") || crate::ast_graph::is_frontend_source_path(k) }
+                    }).cloned().collect()
                 }
             };
             let all_rs_files: Vec<String> = guard
@@ -864,26 +857,13 @@ impl ManagedRoot {
         };
 
         if fix && !target_py_files.is_empty() {
-            let fix_files: Vec<String> = target_py_files
-                .iter()
-                .filter(|f| {
-                    !f.ends_with(".rs")
-                        || authorized_crates.contains(&crate::ast_graph::rust_crate_dir(f))
-                })
-                .cloned()
-                .collect();
+            let fix_files: Vec<String> = target_py_files.iter().filter(|f| !f.ends_with(".rs") || authorized_crates.contains(&rust_crate_dir_on_disk(&workspace_root, f))).cloned().collect();
             if !fix_files.is_empty() {
-                let touched_crates: BTreeSet<String> = fix_files
-                    .iter()
-                    .filter(|f| f.ends_with(".rs"))
-                    .map(|f| crate::ast_graph::rust_crate_dir(f))
-                    .collect();
+                let touched_crates: BTreeSet<String> = fix_files.iter().filter(|f| f.ends_with(".rs")).map(|f| rust_crate_dir_on_disk(&workspace_root, f)).collect();
                 let mut reconcile_targets: BTreeSet<String> = fix_files.iter().cloned().collect();
                 if !touched_crates.is_empty() {
                     for rs in &all_rs_files {
-                        if touched_crates.contains(&crate::ast_graph::rust_crate_dir(rs)) {
-                            reconcile_targets.insert(rs.clone());
-                        }
+                        if touched_crates.contains(&rust_crate_dir_on_disk(&workspace_root, rs)) { reconcile_targets.insert(rs.clone()); }
                     }
                 }
                 let reconcile_vec: Vec<String> = reconcile_targets.into_iter().collect();
@@ -1023,12 +1003,8 @@ impl ManagedRoot {
                         uncached.push(f.clone());
                         expected_shas.insert(f.clone(), node.sha256.clone());
                         if f.ends_with(".rs") {
-                            let crate_dir = crate::ast_graph::rust_crate_dir(f);
-                            let cur_gen = guard
-                                .ruff_crate_generations
-                                .get(&crate_dir)
-                                .copied()
-                                .unwrap_or(0);
+                            let crate_dir = rust_crate_dir_on_disk(&guard.workspace.root, f);
+                            let cur_gen = guard.ruff_crate_generations.get(&crate_dir).copied().unwrap_or(0);
                             crate_gens.insert(crate_dir, cur_gen);
                         }
                     }
@@ -1082,16 +1058,10 @@ impl ManagedRoot {
                     .get(&file)
                     .is_some_and(|node| node.sha256 == sha);
                 let crate_still_current = if file.ends_with(".rs") {
-                    let crate_dir = crate::ast_graph::rust_crate_dir(&file);
-                    let cur_gen = guard
-                        .ruff_crate_generations
-                        .get(&crate_dir)
-                        .copied()
-                        .unwrap_or(0);
+                    let crate_dir = rust_crate_dir_on_disk(&guard.workspace.root, &file);
+                    let cur_gen = guard.ruff_crate_generations.get(&crate_dir).copied().unwrap_or(0);
                     start_crate_gens.get(&crate_dir).copied().unwrap_or(0) == cur_gen
-                } else {
-                    true
-                };
+                } else { true };
                 if !still_current || !crate_still_current {
                     any_stale = true;
                     continue;

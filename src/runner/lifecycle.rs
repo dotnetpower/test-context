@@ -1057,8 +1057,10 @@ impl ManagedRoot {
                 let skip_heavy_bg_clippy = crate::pressure::adaptive_enabled()
                     && crate::pressure::current_pressure_level()
                         >= crate::pressure::PressureLevel::Elevated;
+                const MAX_BG_CLIPPY_CRATES_PER_STEP: usize = 1;
                 let mut ruff_files: Vec<String> = Vec::new();
                 let mut deferred_rs: BTreeSet<String> = BTreeSet::new();
+                let mut selected_rs_crate: BTreeSet<String> = BTreeSet::new();
                 for f in std::mem::take(&mut guard.pending_ruff_files) {
                     if f.ends_with(".rs") {
                         if pause_rust_bg {
@@ -1068,6 +1070,14 @@ impl ManagedRoot {
                             deferred_rs.insert(f);
                             continue;
                         }
+                        let cd = rust_crate_dir_on_disk(&guard.workspace.root, &f);
+                        if !selected_rs_crate.contains(&cd)
+                            && selected_rs_crate.len() >= MAX_BG_CLIPPY_CRATES_PER_STEP
+                        {
+                            deferred_rs.insert(f);
+                            continue;
+                        }
+                        selected_rs_crate.insert(cd);
                     }
                     ruff_files.push(f);
                 }

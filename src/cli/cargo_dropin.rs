@@ -26,32 +26,24 @@ pub(super) fn run_tracked_direct_cargo_test(
     let mut per_run_node_exact: Option<&str> = None;
     let mut target_has_no_run = false;
     let mut has_doc_flag = false;
-    let mut target_has_pkg_or_manifest = false;
+    let (mut target_has_pkg_or_manifest, mut target_has_workspace_flag) = (false, false);
     for ta in target_args {
-        if ta == "__cargo_build__" {
-            is_build_subcmd = true;
-        } else if let Some(exact) = ta.strip_prefix("__node_exact__:") {
-            per_run_node_exact = Some(exact);
-        } else if ta == "--no-run" {
-            target_has_no_run = true;
-        } else if ta == "--doc" {
-            has_doc_flag = true;
-        } else if matches!(ta.as_str(), "-p" | "--package" | "--manifest-path" | "-m") {
-            target_has_pkg_or_manifest = true;
-        }
+        if ta == "__cargo_build__" { is_build_subcmd = true; }
+        else if let Some(exact) = ta.strip_prefix("__node_exact__:") { per_run_node_exact = Some(exact); }
+        else if ta == "--no-run" { target_has_no_run = true; }
+        else if ta == "--doc" { has_doc_flag = true; }
+        else if matches!(ta.as_str(), "-p" | "--package" | "--manifest-path" | "-m") { target_has_pkg_or_manifest = true; }
+        else if matches!(ta.as_str(), "--workspace" | "--all") { target_has_workspace_flag = true; }
     }
-    let auto_pkg_name: Option<String> = if !target_has_pkg_or_manifest
-        && !parsed
-            .extra_args
-            .iter()
-            .any(|a| a == "-p" || a == "--package")
-    {
-        test_context::runner::cargo_manifest_package_name(&workdir)
-    } else {
-        None
-    };
+    if parsed.extra_args.iter().take_while(|a| a.as_str() != "--").any(|a| matches!(a.as_str(), "--workspace" | "--all")) {
+        target_has_workspace_flag = true;
+    }
+    let auto_pkg_name: Option<String> = if !target_has_pkg_or_manifest && !target_has_workspace_flag
+        && !parsed.extra_args.iter().any(|a| a == "-p" || a == "--package")
+    { test_context::runner::cargo_manifest_package_name(&workdir) } else { None };
     let mut cmd = std::process::Command::new(prog);
     cmd.current_dir(&workdir);
+    test_context::runner::apply_cargo_dropin_env(&mut cmd);
     cmd.args(base_args);
     cmd.arg(if is_build_subcmd { "build" } else { "test" });
     // Preserve explicit package identity (`-p <pkg_name>`) so running from a workspace root
@@ -142,6 +134,7 @@ pub(super) fn run_tracked_direct_cargo_test(
         // compile timeouts never truncate test execution and short execution timeouts are enforced!
         let mut pre_cmd = std::process::Command::new(prog);
         pre_cmd.current_dir(&workdir);
+        test_context::runner::apply_cargo_dropin_env(&mut pre_cmd);
         pre_cmd.args(base_args);
         if has_doc_flag {
             // `cargo test --doc` builds the non-test library (`cargo build --lib`, NOT `#[cfg(test)]`

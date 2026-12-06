@@ -33,7 +33,7 @@ impl RootCache {
         }
     }
 
-    pub(super) fn is_fail_closed(&self) -> bool {
+    pub(crate) fn is_fail_closed(&self) -> bool {
         self.wal_read_capped
             || self.persistence_error.as_deref().is_some_and(|err| {
                 err == "CACHE_SNAPSHOT_UNREADABLE_OR_OVERSIZE"

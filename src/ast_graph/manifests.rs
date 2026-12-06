@@ -1151,6 +1151,8 @@ pub(super) fn parse_manifest_metadata(text: &str, file_name: &str) -> ParsedPyth
             section = line.trim_matches(['[', ']']).trim().to_string();
             if file_name == "pyproject.toml" && section == "tool.maturin" {
                 module_markers.insert("maturin".to_string());
+            } else if file_name == "Cargo.toml" && (section == "workspace" || section.starts_with("workspace.")) {
+                module_markers.insert("cargo_workspace".to_string());
             }
             continue;
         }

@@ -823,227 +823,56 @@ pub fn resolve_rust_named_test_target_files(crate_root: &Path, name: &str) -> Op
 /// honoring `workspace_default_members` when `default_only` is true, with a static `Cargo.toml`
 /// fallback if `cargo metadata` is unavailable.
 pub fn discover_cargo_workspace_member_dirs(root: &Path, default_only: bool) -> Vec<String> {
-    let cargo_cmd = crate::catalog::detect_cargo_cmd(root);
-    if let Some((prog, base_args)) = cargo_cmd.split_first() {
-        let mut cmd = Command::new(prog);
-        cmd.current_dir(root);
-        cmd.args(base_args);
-        cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
-        if let Ok(out) = run_command_with_timeout_tracked(
-            &mut cmd,
-            Duration::from_secs(10),
-            8 * 1024 * 1024,
-            None,
-            None,
-        ) && !out.timed_out
-            && !out.cancelled
-            && out.status.success()
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+    if let Some(val) = cached_cargo_metadata_no_deps(root) {
+        let key = if default_only { "workspace_default_members" } else { "workspace_members" };
+        let selected_ids: BTreeSet<&str> = val
+            .get(key)
+            .or_else(|| val.get("workspace_members"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        if !selected_ids.is_empty()
+            && let Some(pkgs) = val.get("packages").and_then(serde_json::Value::as_array)
         {
-            let key = if default_only {
-                "workspace_default_members"
-            } else {
-                "workspace_members"
-            };
-            let selected_ids: BTreeSet<&str> = val
-                .get(key)
-                .or_else(|| val.get("workspace_members"))
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !selected_ids.is_empty()
-                && let Some(pkgs) = val.get("packages").and_then(serde_json::Value::as_array)
-            {
-                let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-                let mut dirs: BTreeSet<String> = BTreeSet::new();
-                for pkg in pkgs {
-                    let Some(id) = pkg.get("id").and_then(serde_json::Value::as_str) else {
-                        continue;
-                    };
-                    if !selected_ids.contains(id) {
-                        continue;
-                    }
-                    let Some(mp) = pkg.get("manifest_path").and_then(serde_json::Value::as_str)
-                    else {
-                        continue;
-                    };
-                    let Some(dir) = Path::new(mp).parent() else {
-                        continue;
-                    };
-                    let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-                    if let Ok(rel) = canon_dir.strip_prefix(&canon_root) {
-                        let s = rel.to_string_lossy().replace('\\', "/");
-                        dirs.insert(if s.is_empty() { ".".to_string() } else { s });
-                    }
-                }
-                if !dirs.is_empty() {
-                    return dirs.into_iter().collect();
+            let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let mut dirs: BTreeSet<String> = BTreeSet::new();
+            for pkg in pkgs {
+                let Some(id) = pkg.get("id").and_then(serde_json::Value::as_str) else { continue; };
+                if !selected_ids.contains(id) { continue; }
+                let Some(dir) = pkg.get("manifest_path").and_then(serde_json::Value::as_str).and_then(|mp| Path::new(mp).parent()) else { continue; };
+                let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+                if let Ok(rel) = canon_dir.strip_prefix(&canon_root) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    dirs.insert(if s.is_empty() { ".".to_string() } else { s });
                 }
             }
+            if !dirs.is_empty() { return dirs.into_iter().collect(); }
         }
     }
-    let Some(text) = read_normalized_cargo_toml(root) else {
+    let ws = parse_cargo_workspace_manifest(root);
+    if !ws.has_workspace {
         return Vec::new();
-    };
-    let mut in_workspace = false;
-    let mut has_package = false;
-    let mut members_raw: Vec<String> = Vec::new();
-    let mut default_members_raw: Vec<String> = Vec::new();
-    let mut exclude_raw: Vec<String> = Vec::new();
-    let mut collecting: Option<&str> = None;
-
-    let mut in_root = true;
-    for raw in text.lines() {
-        let line = strip_toml_comment_outside_quotes(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if collecting.is_none()
-            && let Some(h) = normalize_toml_table_header(line)
-        {
-            in_root = false;
-            in_workspace = h == "[workspace]";
-            if h == "[package]" {
-                has_package = true;
-            }
-            continue;
-        }
-        let target_vec = if let Some(col) = collecting {
-            Some((col, line))
-        } else if in_workspace && let Some((k, v)) = split_toml_kv_outside_quotes(line) {
-            match k.trim() {
-                "members" => Some(("members", v.trim())),
-                "default-members" => Some(("default-members", v.trim())),
-                "exclude" => Some(("exclude", v.trim())),
-                _ => None,
-            }
-        } else if in_root && let Some((k, v)) = split_toml_kv_outside_quotes(line) {
-            let segs = split_toml_dotted_key(k);
-            if segs.first().map(String::as_str) == Some("package") {
-                has_package = true;
-                None
-            } else if segs.len() == 2 && segs[0] == "workspace" {
-                match segs[1].as_str() {
-                    "members" => Some(("members", v.trim())),
-                    "default-members" => Some(("default-members", v.trim())),
-                    "exclude" => Some(("exclude", v.trim())),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some((kind, slice)) = target_vec {
-            let dest = match kind {
-                "members" => &mut members_raw,
-                "default-members" => &mut default_members_raw,
-                _ => &mut exclude_raw,
-            };
-            let mut rest = slice;
-            while let Some(q1) = rest.find(['"', '\'']) {
-                let q = rest.as_bytes()[q1] as char;
-                let after = &rest[q1 + 1..];
-                if let Some(q2) = after.find(q) {
-                    let val = after[..q2].trim().trim_start_matches("./").replace('\\', "/");
-                    if !val.is_empty() {
-                        dest.push(val);
-                    }
-                    rest = &after[q2 + 1..];
-                } else {
-                    break;
-                }
-            }
-            if slice.contains(']') {
-                collecting = None;
-            } else if slice.contains('[') {
-                collecting = Some(kind);
-            }
+    }
+    if default_only && !ws.default_members.is_empty() {
+        let include_root = ws.has_package
+            && ws
+                .default_members
+                .iter()
+                .any(|p| p == "." || p.is_empty());
+        let expanded = expand_cargo_workspace_patterns(
+            root,
+            &ws.default_members,
+            &ws.exclude,
+            include_root,
+        );
+        if !expanded.is_empty() {
+            return expanded;
         }
     }
-
-    if default_only && !default_members_raw.is_empty() {
-        let mut out: BTreeSet<String> = BTreeSet::new();
-        for pat in &default_members_raw {
-            let clean = pat.trim_end_matches('/');
-            if clean == "." || clean.is_empty() {
-                if has_package {
-                    out.insert(".".to_string());
-                }
-            } else if root.join(clean).join("Cargo.toml").is_file() {
-                out.insert(clean.to_string());
-            }
-        }
-        if !out.is_empty() {
-            return out.into_iter().collect();
-        }
-    }
-    if default_only && has_package && default_members_raw.is_empty() {
+    if default_only && ws.has_package && ws.default_members.is_empty() {
         return vec![".".to_string()];
     }
-
-    let mut excluded: BTreeSet<String> = BTreeSet::new();
-    for pat in &exclude_raw {
-        excluded.insert(pat.trim_end_matches('/').to_string());
-    }
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    if has_package {
-        out.insert(".".to_string());
-    }
-    for pat in members_raw {
-        let clean = pat.trim_end_matches('/');
-        if clean.contains('*') {
-            if let Ok(glob) = globset::GlobBuilder::new(clean)
-                .literal_separator(true)
-                .build()
-            {
-                let matcher = glob.compile_matcher();
-                // Scan top 3 directory levels for matching member Cargo.toml directories.
-                let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-                while let Some((dir, depth)) = stack.pop() {
-                    if depth > 3 {
-                        continue;
-                    }
-                    let Ok(entries) = std::fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if !p.is_dir() {
-                            continue;
-                        }
-                        if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                            && crate::exclusion_policy::is_excluded_dir_name(name)
-                        {
-                            continue;
-                        }
-                        if let Ok(rel) = p.strip_prefix(root) {
-                            let rel_s = rel.to_string_lossy().replace('\\', "/");
-                            if matcher.is_match(&rel_s) && p.join("Cargo.toml").is_file() {
-                                if !excluded.contains(&rel_s) {
-                                    out.insert(rel_s);
-                                }
-                                continue;
-                            }
-                            stack.push((p, depth + 1));
-                        }
-                    }
-                }
-            }
-        } else if !excluded.contains(clean) && root.join(clean).join("Cargo.toml").is_file() {
-            out.insert(if clean.is_empty() {
-                ".".to_string()
-            } else {
-                clean.to_string()
-            });
-        }
-    }
-    out.into_iter().collect()
+    expand_cargo_workspace_patterns(root, &ws.members, &ws.exclude, ws.has_package)
 }
 
 pub fn cargo_manifest_has_lib(crate_root: &Path) -> bool {

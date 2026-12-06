@@ -531,6 +531,13 @@ pub(super) fn apply_cargo_exec_env(cmd: &mut Command, source_label: &str) {
             cmd.env("RAYON_NUM_THREADS", &thread_str);
         }
     }
+    if std::env::var_os("CARGO_TERM_PROGRESS_WHEN").is_none() {
+        cmd.env("CARGO_TERM_PROGRESS_WHEN", "never");
+    }
+}
+
+pub fn apply_cargo_dropin_env(cmd: &mut Command) {
+    apply_cargo_exec_env(cmd, "on_demand");
 }
 
 

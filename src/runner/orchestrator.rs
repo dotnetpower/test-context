@@ -623,11 +623,21 @@ impl ManagedRoot {
             let initial_targets = guard.graph.resolve_target_test_files(&effective_targets);
             let structure_changed =
                 Self::reconcile_live_files_locked(&mut guard, Some(&initial_targets));
-            let mut resolved_targets = if structure_changed {
-                guard.graph.resolve_target_test_files(&effective_targets)
-            } else {
-                initial_targets
-            };
+            let mut resolved_targets = if structure_changed { guard.graph.resolve_target_test_files(&effective_targets) } else { initial_targets };
+            if norm_targets.is_empty() && req.k.is_none() && req.mark.is_none() && is_cargo_workspace_root(&guard.spec.root) {
+                let ws_manifest = parse_cargo_workspace_manifest(&guard.spec.root);
+                if !ws_manifest.default_members.is_empty() {
+                    let def_dirs: BTreeSet<String> = discover_cargo_workspace_member_dirs(&guard.spec.root, true).into_iter().collect();
+                    if !def_dirs.is_empty() {
+                        let root_ref = &guard.spec.root;
+                        resolved_targets.retain(|tf| {
+                            if !tf.ends_with(".rs") { return true; }
+                            let cd = rust_crate_dir_on_disk(root_ref, tf);
+                            def_dirs.contains(if cd.is_empty() { "." } else { cd.as_str() })
+                        });
+                    }
+                }
+            }
             if let Some(ref lang) = req.language_filter {
                 match lang.as_str() {
                     "python" => resolved_targets.retain(|tf| tf.ends_with(".py")),
@@ -1743,21 +1753,10 @@ impl ManagedRoot {
             {
                 let is_ws = is_cargo_workspace_root(&guard.spec.root);
                 let rs_crate_dirs: Vec<String> = if is_ws {
-                    requested_workspace_crate_dirs(
-                        &guard.spec.root,
-                        &norm_targets,
-                        &target_test_files,
-                    )
+                    requested_cargo_crate_dirs(&guard.spec.root, &norm_targets, &target_test_files)
                 } else if guard.spec.root.join("Cargo.toml").is_file()
-                    && (norm_targets.is_empty()
-                        || norm_targets
-                            .iter()
-                            .any(|t| t == "." || t == "./"))
-                {
-                    vec![".".to_string()]
-                } else {
-                    Vec::new()
-                };
+                    && (norm_targets.is_empty() || norm_targets.iter().any(|t| t == "." || t == "./"))
+                { vec![".".to_string()] } else { Vec::new() };
                 let covered_rs_files: BTreeSet<String> = target_test_files
                     .iter()
                     .filter(|tf| tf.ends_with(".rs"))
@@ -1840,25 +1839,16 @@ impl ManagedRoot {
                         }
                     }
                 }
-                let unified = is_ws
-                    && rs_crate_dirs.len() >= 2
-                    && workspace_needs_unified_cargo_features(
-                        &guard.spec.root,
-                        &rs_crate_dirs,
-                        &req.pytest_args,
-                    );
+                let ws_member_crates: Vec<String> = if is_ws {
+                    rs_crate_dirs.iter().filter(|cd| crate_is_root_workspace_member(&guard.spec.root, cd)).cloned().collect()
+                } else { Vec::new() };
+                let unified = is_ws && ws_member_crates.len() >= 2
+                    && workspace_needs_unified_cargo_features(&guard.spec.root, &ws_member_crates, &req.pytest_args);
                 if unified {
-                    unified_rs_check_crates = rs_crate_dirs
-                        .into_iter()
-                        .filter(|cd| {
-                            let cdir_abs = if cd == "." {
-                                guard.spec.root.clone()
-                            } else {
-                                guard.spec.root.join(cd)
-                            };
-                            cargo_manifest_has_any_testable_target(&cdir_abs)
-                        })
-                        .collect();
+                    unified_rs_check_crates = ws_member_crates.into_iter().filter(|cd| {
+                        let cdir_abs = if cd == "." { guard.spec.root.clone() } else { guard.spec.root.join(cd) };
+                        cargo_manifest_has_any_testable_target(&cdir_abs)
+                    }).collect();
                 }
                 // Snapshot live fingerprints for EVERY crate scheduled for uncovered/testless Cargo
                 // checks (including all workspace Cargo.toml/Cargo.lock/Rust sources + non-python
@@ -2240,27 +2230,17 @@ impl ManagedRoot {
                 .flat_map(|test_file| test_resource_keys(&guard.graph, test_file).into_iter())
                 .collect();
             if !uncovered_rs_checks.is_empty()
-                || (rust_unified_workspace_mode
-                    && !to_execute.iter().any(|f| f.ends_with(".rs"))
-                    && !unified_rs_check_crates.is_empty())
+                || (rust_unified_workspace_mode && !to_execute.iter().any(|f| f.ends_with(".rs")) && !unified_rs_check_crates.is_empty())
             {
-                if is_cargo_workspace_root(&guard.spec.root) {
-                    needed_resources.insert("cargo_build".to_string());
-                } else {
-                    for (cd, _) in &uncovered_rs_checks {
-                        if cd.is_empty() || cd == "." {
-                            needed_resources.insert("cargo_build".to_string());
-                        } else {
-                            needed_resources.insert(format!("cargo_build:{cd}"));
-                        }
-                    }
-                    for cd in &unified_rs_check_crates {
-                        if cd.is_empty() || cd == "." {
-                            needed_resources.insert("cargo_build".to_string());
-                        } else {
-                            needed_resources.insert(format!("cargo_build:{cd}"));
-                        }
-                    }
+                for (cd, _) in &uncovered_rs_checks {
+                    if cd.is_empty() || cd == "." || crate_is_root_workspace_member(&guard.spec.root, cd) {
+                        needed_resources.insert("cargo_build".to_string());
+                    } else { needed_resources.insert(format!("cargo_build:{cd}")); }
+                }
+                for cd in &unified_rs_check_crates {
+                    if cd.is_empty() || cd == "." || crate_is_root_workspace_member(&guard.spec.root, cd) {
+                        needed_resources.insert("cargo_build".to_string());
+                    } else { needed_resources.insert(format!("cargo_build:{cd}")); }
                 }
             }
             if let Some(ref existing) = _fg_resource_guard {
@@ -3010,6 +2990,9 @@ impl ManagedRoot {
         // unified `cargo test -p ...` across `unified_rs_check_crates`!
         let executed_rs_in_delta = to_execute.iter().any(|f| f.ends_with(".rs"));
         let mut ran_uncovered_cargo_check = false;
+        let uncovered_cacheable = !req.no_cache && !req.rerun_failed && !has_subfile_filter && (req.pytest_args.is_empty() || rust_args_cache_key.is_some());
+        let mut passed_uncovered_to_cache: Vec<(String, String, u64)> = Vec::new();
+        let mut uncovered_start_watermarks: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         let check_pgids_ref: &Mutex<BTreeSet<i32>> = &scoped_pgids;
         let cargo_raw_args =
             if strip_py_flags_for_remaining || req.language_filter.as_deref() != Some("rust") {
@@ -3069,27 +3052,36 @@ impl ManagedRoot {
                     };
                     pkgs.push((cd.clone(), pn));
                 }
-                if !pkgs.is_empty() {
+                let unified_cache_key = format!("__tctx_unified_uncovered__:{}:{}", pkgs.iter().map(|(cd, _)| cd.as_str()).collect::<Vec<_>>().join(","), req.cargo_target.as_deref().unwrap_or(""));
+                let unified_check_hash = (!pkgs.is_empty()).then(|| {
+                    let mut fp_buf = format!("tctx:unified:v1\nrust_args:{}\n", rust_args_cache_key.as_deref().unwrap_or(""));
+                    for (cd, _) in &pkgs { fp_buf.push_str(cd); fp_buf.push('='); fp_buf.push_str(uncovered_crate_fingerprints.get(cd).map(String::as_str).unwrap_or("")); fp_buf.push('\n'); }
+                    sha256_hex(fp_buf.as_bytes())
+                });
+                let unified_cache_hit = if uncovered_cacheable && let Some(ref ch) = unified_check_hash {
+                    let g = self.lock_state();
+                    if !Self::is_graph_incomplete(&g) && !g.cache.is_fail_closed() && let Some(rec) = g.cache.get_matching(&unified_cache_key, ch) && rec.outcome == TestOutcome::Passed { Some(rec.duration_ms) } else { None }
+                } else { None };
+                if let Some(dur_ms) = unified_cache_hit {
+                    saved_ms = saved_ms.saturating_add(dur_ms);
+                    if cached_summaries.is_empty() && executed_summaries.is_empty() {
+                        for (cd, pn) in &pkgs {
+                            let label = if cd == "." { format!("Cargo.toml ({pn})") } else { format!("{cd}/Cargo.toml ({pn})") };
+                            cached_summaries.push(FileRunSummary { test_file: label, dep_hash: String::new(), outcome: TestOutcome::Passed, source: "cached_testless_cargo_check".to_string(), passed: 0, failed: 0, skipped: 0, errors: 0, duration_ms: dur_ms, failed_nodeids: Vec::new() });
+                        }
+                    }
+                } else if !pkgs.is_empty() {
+                    { let g = self.lock_state(); uncovered_start_watermarks.extend(Self::snapshot_invalidation_watermarks(&g, std::slice::from_ref(&unified_cache_key))); }
                     let compile_timeout = cargo_compile_timeout_for(&spec);
                     let exec_timeout = Duration::from_secs(spec.policy.pytest_timeout_secs.max(1));
                     let extra_has_no_run = extra_cargo_flags.iter().any(|a| a == "--no-run");
-                    let extra_has_doc = extra_cargo_flags.iter().any(|a| a == "--doc")
-                        || req.cargo_target.as_deref() == Some("doc");
+                    let extra_has_doc = extra_cargo_flags.iter().any(|a| a == "--doc") || req.cargo_target.as_deref() == Some("doc");
                     let append_req_cargo_target = |c: &mut Command, skip_doc: bool| {
                         if let Some(ct) = req.cargo_target.as_deref() {
-                            if ct == "lib" {
-                                c.arg("--lib");
-                            } else if ct == "bins" {
-                                c.arg("--bins");
-                            } else if ct == "doc" {
-                                if !skip_doc {
-                                    c.arg("--doc");
-                                }
-                            } else if let Some(b) = ct.strip_prefix("bin:") {
-                                c.arg("--bin").arg(b);
-                            } else if let Some(t) = ct.strip_prefix("test:") {
-                                c.arg("--test").arg(t);
-                            }
+                            if ct == "lib" { c.arg("--lib"); } else if ct == "bins" { c.arg("--bins"); }
+                            else if ct == "doc" { if !skip_doc { c.arg("--doc"); } }
+                            else if let Some(b) = ct.strip_prefix("bin:") { c.arg("--bin").arg(b); }
+                            else if let Some(t) = ct.strip_prefix("test:") { c.arg("--test").arg(t); }
                         }
                     };
                     ran_uncovered_cargo_check = true;
@@ -3232,25 +3224,13 @@ impl ManagedRoot {
                                 failed_nodeids: vec![format!("cargo_check:{pn}")],
                             });
                         }
-                    } else if cached_summaries.is_empty() && executed_summaries.is_empty() {
-                        for (cd, pn) in &pkgs {
-                            let label = if cd == "." {
-                                format!("Cargo.toml ({pn})")
-                            } else {
-                                format!("{cd}/Cargo.toml ({pn})")
-                            };
-                            executed_summaries.push(FileRunSummary {
-                                test_file: label,
-                                dep_hash: String::new(),
-                                outcome: TestOutcome::Passed,
-                                source: "testless_cargo_check".to_string(),
-                                passed: 0,
-                                failed: 0,
-                                skipped: 0,
-                                errors: 0,
-                                duration_ms: out.duration_ms.max(1),
-                                failed_nodeids: Vec::new(),
-                            });
+                    } else {
+                        if uncovered_cacheable && let Some(ch) = unified_check_hash { passed_uncovered_to_cache.push((unified_cache_key, ch, out.duration_ms.max(1))); }
+                        if cached_summaries.is_empty() && executed_summaries.is_empty() {
+                            for (cd, pn) in &pkgs {
+                                let label = if cd == "." { format!("Cargo.toml ({pn})") } else { format!("{cd}/Cargo.toml ({pn})") };
+                                executed_summaries.push(FileRunSummary { test_file: label, dep_hash: String::new(), outcome: TestOutcome::Passed, source: "testless_cargo_check".to_string(), passed: 0, failed: 0, skipped: 0, errors: 0, duration_ms: out.duration_ms.max(1), failed_nodeids: Vec::new() });
+                            }
                         }
                     }
                     }
@@ -3288,6 +3268,40 @@ impl ManagedRoot {
                         continue;
                     }
                     let pn_label = pn_opt.as_deref().unwrap_or(cd.as_str());
+                    let uncovered_cache_key = format!(
+                        "__tctx_uncovered__:{cd}:{}",
+                        target_args.join(" ")
+                    );
+                    let uncovered_check_hash = uncovered_crate_fingerprints.get(cd).map(|fp| {
+                        sha256_hex(
+                            format!(
+                                "tctx:uncovered:v1\nfp:{fp}\nargs:{}\nrust_args:{}",
+                                target_args.join(" "),
+                                rust_args_cache_key.as_deref().unwrap_or("")
+                            )
+                            .as_bytes(),
+                        )
+                    });
+                    if uncovered_cacheable && let Some(ref check_hash) = uncovered_check_hash {
+                        let hit_dur = {
+                            let g = self.lock_state();
+                            if !Self::is_graph_incomplete(&g) && !g.cache.is_fail_closed()
+                                && let Some(rec) = g.cache.get_matching(&uncovered_cache_key, check_hash)
+                                && rec.outcome == TestOutcome::Passed
+                            { Some(rec.duration_ms) } else {
+                                uncovered_start_watermarks.extend(Self::snapshot_invalidation_watermarks(&g, std::slice::from_ref(&uncovered_cache_key)));
+                                None
+                            }
+                        };
+                        if let Some(dur_ms) = hit_dur {
+                            saved_ms = saved_ms.saturating_add(dur_ms);
+                            if cached_summaries.is_empty() && executed_summaries.is_empty() {
+                                let label = if cd == "." { format!("Cargo.toml ({pn_label})") } else { format!("{cd}/Cargo.toml ({pn_label})") };
+                                cached_summaries.push(FileRunSummary { test_file: label, dep_hash: String::new(), outcome: TestOutcome::Passed, source: "cached_testless_cargo_check".to_string(), passed: 0, failed: 0, skipped: 0, errors: 0, duration_ms: dur_ms, failed_nodeids: Vec::new() });
+                            }
+                            continue;
+                        }
+                    }
                     // Run member-scoped checks from `cdir_abs` (matching `execute_cargo_test_batch`)
                     // so member-local `.cargo/config.toml` and `rust-toolchain.toml` are honored!
                     let is_build_subcmd = target_args.first().map(String::as_str) == Some("__cargo_build__");
@@ -3461,24 +3475,35 @@ impl ManagedRoot {
                             duration_ms: out.duration_ms.max(1),
                             failed_nodeids: vec![format!("cargo_check:{pn_label}")],
                         });
-                    } else if cached_summaries.is_empty() && executed_summaries.is_empty() {
-                        let label = if cd == "." {
-                            format!("Cargo.toml ({pn_label})")
-                        } else {
-                            format!("{cd}/Cargo.toml ({pn_label})")
-                        };
-                        executed_summaries.push(FileRunSummary {
-                            test_file: label,
-                            dep_hash: String::new(),
-                            outcome: TestOutcome::Passed,
-                            source: "testless_cargo_check".to_string(),
-                            passed: 0,
-                            failed: 0,
-                            skipped: 0,
-                            errors: 0,
-                            duration_ms: out.duration_ms.max(1),
-                            failed_nodeids: Vec::new(),
-                        });
+                    } else {
+                        if uncovered_cacheable
+                            && let Some(check_hash) = uncovered_check_hash
+                        {
+                            passed_uncovered_to_cache.push((
+                                uncovered_cache_key,
+                                check_hash,
+                                out.duration_ms.max(1),
+                            ));
+                        }
+                        if cached_summaries.is_empty() && executed_summaries.is_empty() {
+                            let label = if cd == "." {
+                                format!("Cargo.toml ({pn_label})")
+                            } else {
+                                format!("{cd}/Cargo.toml ({pn_label})")
+                            };
+                            executed_summaries.push(FileRunSummary {
+                                test_file: label,
+                                dep_hash: String::new(),
+                                outcome: TestOutcome::Passed,
+                                source: "testless_cargo_check".to_string(),
+                                passed: 0,
+                                failed: 0,
+                                skipped: 0,
+                                errors: 0,
+                                duration_ms: out.duration_ms.max(1),
+                                failed_nodeids: Vec::new(),
+                            });
+                        }
                     }
                 }
             }
@@ -3500,12 +3525,9 @@ impl ManagedRoot {
             }
             self.drain_fs_events_locked(&mut guard);
             self.maybe_foreground_safety_reconcile_locked(&mut guard);
-            let mut reconcile_paths: Vec<String> = target_test_files.clone();
-            if !uncovered_crate_fingerprints.is_empty() {
-                for p in guard.graph.files.keys() {
-                    reconcile_paths.push(p.clone());
-                }
-            }
+            let mut reconcile_set: BTreeSet<String> = target_test_files.iter().cloned().collect();
+            for cd in uncovered_crate_fingerprints.keys() { reconcile_set.extend(Self::collect_rust_crate_scope_paths(&guard, cd)); }
+            let reconcile_paths: Vec<String> = reconcile_set.into_iter().collect();
             Self::reconcile_live_files_inner_locked(
                 &mut guard,
                 Some(&reconcile_paths),
@@ -3592,6 +3614,24 @@ impl ManagedRoot {
                     unstable_files.join(",")
                 ))
                 .into());
+            }
+            if !passed_uncovered_to_cache.is_empty() && !Self::is_graph_incomplete(&guard) && !guard.cache.is_fail_closed() {
+                let (policy, now_ms, mut wrote_any) = (guard.spec.policy.clone(), now_unix_ms(), false);
+                for (cache_key, check_hash, dur_ms) in passed_uncovered_to_cache {
+                    if Self::was_invalidated_since(&guard, &cache_key, &uncovered_start_watermarks) { continue; }
+                    guard.cache.insert(CachedTestRecord {
+                        test_file: cache_key, dep_hash: check_hash, outcome: TestOutcome::Passed,
+                        passed: 0, failed: 0, skipped: 0, errors: 0, duration_ms: dur_ms, failed_nodeids: Vec::new(),
+                        output_snippet: String::new(), updated_unix_ms: now_ms, source: "testless_cargo_check".to_string(),
+                        environment_hash: environment_hash.clone(), tctx_version: env!("CARGO_PKG_VERSION").to_string(),
+                        runner_mode: "cargo".to_string(), started_unix_ms: now_ms.saturating_sub(dur_ms), completed_unix_ms: now_ms,
+                        dynamic_dependencies: Vec::new(), dynamic_dependencies_complete: true,
+                        node_results: BTreeMap::new(), external_module_stamps: BTreeMap::new(), exit_code: Some(0),
+                    }, &policy);
+                    wrote_any = true;
+                }
+                drop(guard);
+                if wrote_any { self.flush_cache_detached(); }
             }
         }
 

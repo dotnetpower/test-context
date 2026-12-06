@@ -206,8 +206,8 @@ pub(super) fn test_resource_keys(graph: &DependencyGraph, test_file: &str) -> BT
         .collect();
     if test_file.ends_with(".rs") {
         let lock_key = if let Some(ws_root) = graph.workspace_root.as_deref() {
-            let crate_dir = crate::ast_graph::rust_crate_dir(test_file);
-            if crate_dir.is_empty() || is_cargo_workspace_root(ws_root) {
+            let crate_dir = rust_crate_dir_on_disk(ws_root, test_file);
+            if crate_dir.is_empty() || crate_is_root_workspace_member(ws_root, &crate_dir) {
                 "cargo_build".to_string()
             } else {
                 format!("cargo_build:{crate_dir}")

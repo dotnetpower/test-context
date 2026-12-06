@@ -53,53 +53,88 @@ fn chunk_exact_test_names(names: &[String], max_bytes: usize) -> Vec<Vec<String>
 /// re-invoking `cargo test` (avoiding Cargo lock contention and manifest re-parsing).
 /// Falls back to `cargo test` whenever `.cargo/config` sets a runner/`[env]`, `build.rs` exists,
 /// or the test file references `CARGO_BIN_EXE_*` / `CARGO_TARGET_TMPDIR` / `CARGO_CRATE_NAME`.
-fn can_use_direct_rust_exe(
-    root: &Path,
-    crate_dir: &str,
-    workdir: &Path,
-    test_files: &[&str],
-) -> bool {
-    if cargo_config_disables_direct_exe(root, crate_dir) {
-        return false;
+const MAX_DIRECT_EXE_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_bounded_regular_file_for_direct_exe(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_DIRECT_EXE_SCAN_BYTES {
+        return None;
     }
-    let build_rs_path = workdir.join("build.rs");
-    if build_rs_path.is_file() {
-        // Pure codegen `build.rs` scripts (no runtime link-path/env directives) produce binaries
-        // that execute identically without re-invoking `cargo test`.
-        let Ok(bytes) = std::fs::read(&build_rs_path) else {
-            return false;
-        };
-        let bsrc = String::from_utf8_lossy(&bytes);
-        if bsrc.contains("rustc-env")
-            || bsrc.contains("rustc-link-search")
-            || bsrc.contains("rustc-link-lib")
-            || bsrc.contains("rustc-link-arg")
-            || bsrc.contains("rustc-cdylib-link-arg")
-        {
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn strip_rust_line_comments_for_directive_scan(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") { continue; }
+        let code = if let Some(idx) = line.find("//") {
+            let prefix = &line[..idx];
+            if prefix.bytes().filter(|&b| b == b'"').count() % 2 == 0 { prefix } else { line }
+        } else { line };
+        out.push_str(code);
+        out.push('\n');
+    }
+    out
+}
+
+fn can_use_direct_rust_exe(root: &Path, crate_dir: &str, workdir: &Path, test_files: &[&str]) -> bool {
+    if cargo_config_disables_direct_exe(root, crate_dir) { return false; }
+    let manifest = parse_cargo_manifest_targets(workdir);
+    if manifest.has_dynamic_lib_crate_type { return false; }
+    if let Some(ref build_rel) = manifest.build_script {
+        let Some(raw_bsrc) = read_bounded_regular_file_for_direct_exe(&workdir.join(build_rel)) else { return false; };
+        let bsrc = strip_rust_line_comments_for_directive_scan(&raw_bsrc);
+        if bsrc.contains("rustc-env") || bsrc.contains("rustc-link-search") || bsrc.contains("rustc-link-lib") || bsrc.contains("rustc-link-arg") || bsrc.contains("rustc-cdylib-link-arg") {
             return false;
         }
     }
-    if let Some(toml_text) = read_normalized_cargo_toml(workdir)
-        && (toml_text.contains("cdylib")
-            || toml_text.contains("dylib")
-            || toml_text.contains("build ="))
-    {
-        return false;
-    }
     for tf in test_files {
-        let Ok(bytes) = std::fs::read(root.join(tf)) else {
-            return false;
-        };
-        let src = String::from_utf8_lossy(&bytes);
-        if src.contains("CARGO_BIN_EXE_")
-            || src.contains("CARGO_TARGET_TMPDIR")
-            || src.contains("CARGO_PRIMARY_PACKAGE")
-            || src.contains("CARGO_CRATE_NAME")
-        {
+        let Some(src) = read_bounded_regular_file_for_direct_exe(&root.join(tf)) else { return false; };
+        if src.contains("CARGO_BIN_EXE_") || src.contains("CARGO_TARGET_TMPDIR") || src.contains("CARGO_PRIMARY_PACKAGE") || src.contains("CARGO_CRATE_NAME") {
             return false;
         }
     }
     true
+}
+
+fn cargo_args_eligible_for_ws_lib_batch(extra_args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < extra_args.len() {
+        match extra_args[i].as_str() {
+            "--locked" | "--offline" | "--frozen" | "--release" | "-r" | "--quiet" | "-q" => i += 1,
+            "--profile" | "--target" | "-j" | "--jobs" => { if i + 1 >= extra_args.len() { return false; } i += 2; }
+            a if a.starts_with("--profile=") || a.starts_with("--target=") || a.starts_with("--jobs=") || (a.starts_with("-j") && a.len() > 2) => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn parse_cargo_failed_packages_from_json(stdout: &[u8], ws_packages: &[(String, String)]) -> BTreeMap<String, String> {
+    let pkg_to_dir: std::collections::HashMap<&str, &str> = ws_packages.iter().map(|(d, p)| (p.as_str(), d.as_str())).collect();
+    let mut errors_by_crate: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let t = line.trim();
+        if !t.starts_with('{') { continue; }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(t) else { continue; };
+        if val.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-message") { continue; }
+        let Some(msg) = val.get("message") else { continue; };
+        if msg.get("level").and_then(serde_json::Value::as_str) != Some("error") { continue; }
+        let target_pkg = val.get("target").and_then(|tg| tg.get("name")).and_then(serde_json::Value::as_str)
+            .or_else(|| val.get("package_id").and_then(serde_json::Value::as_str).and_then(|id| id.split(['#', ' ']).nth(1)).map(|s| s.split('@').next().unwrap_or(s)));
+        let rendered = msg.get("rendered").and_then(serde_json::Value::as_str)
+            .or_else(|| msg.get("message").and_then(serde_json::Value::as_str))
+            .unwrap_or("compilation error");
+        if let Some(pkg) = target_pkg {
+            let norm_pkg = pkg.replace('_', "-");
+            if let Some(&cdir) = pkg_to_dir.get(pkg).or_else(|| pkg_to_dir.get(norm_pkg.as_str())) {
+                errors_by_crate.entry(cdir.to_string()).or_default().push(rendered.to_string());
+            }
+        }
+    }
+    errors_by_crate.into_iter().map(|(k, v)| (k, truncate_str(&v.join("\n"), 4096))).collect()
 }
 
 fn apply_direct_rust_exe_env(cmd: &mut Command, workdir: &Path, source_label: &str) {
@@ -508,8 +543,25 @@ pub(super) fn execute_cargo_test_batch(
     } else {
         invocation_targets
     };
+    let has_cli_feature_flags = extra_args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+        matches!(
+            a.as_str(),
+            "-F" | "--features" | "--all-features" | "--no-default-features"
+        ) || a.starts_with("--features=")
+            || a.starts_with("-F")
+    });
     let selected_crate_dirs_for_unif =
-        requested_workspace_crate_dirs(&spec.root, orig_slice_for_unif, &exec_test_files);
+        if orig_request_was_empty && files_by_crate.len() <= 1 && !has_cli_feature_flags {
+            // When the orchestrator already narrowed an empty-target request via Merkle cache hits
+            // to <= 1 dirty crate without CLI feature overrides, NEVER widen back to the full workspace!
+            files_by_crate
+                .keys()
+                .filter(|cd| crate_is_root_workspace_member(&spec.root, cd))
+                .map(|cd| if cd.is_empty() { ".".to_string() } else { cd.clone() })
+                .collect()
+        } else {
+            requested_workspace_crate_dirs(&spec.root, orig_slice_for_unif, &exec_test_files)
+        };
     if is_cargo_workspace_root(&spec.root)
         && selected_crate_dirs_for_unif.len() >= 2
         && workspace_needs_unified_cargo_features(
@@ -933,9 +985,10 @@ pub(super) fn execute_cargo_test_batch(
     let mut precompiled_duration_ms: BTreeMap<String, u64> = BTreeMap::new();
 
     let mut workspace_batched_crates: BTreeSet<String> = BTreeSet::new();
-    if files_by_crate.len() >= 2 && extra_args.is_empty() && is_cargo_workspace_root(&spec.root) {
-        // Only batch crates that strictly need `--lib` so we never compile unrelated `--tests` or `--bins`
-        // across sibling packages; crates with integration tests or bins use per-crate targeted precompilation below.
+    if files_by_crate.len() >= 2
+        && cargo_args_eligible_for_ws_lib_batch(extra_args)
+        && is_cargo_workspace_root(&spec.root)
+    {
         let mut ws_packages: Vec<(String, String)> = Vec::new();
         for (crate_dir, crate_files) in &files_by_crate {
             let manifest = crate_manifest_info.get(crate_dir);
@@ -943,18 +996,13 @@ pub(super) fn execute_cargo_test_batch(
                 && crate_files.iter().all(|tf| {
                     let rel_in = rel_path_in_crate(crate_dir, tf);
                     rust_integration_test_owner(&spec.root, crate_dir, tf).is_none()
-                        && !manifest.is_some_and(|m| {
-                            m.custom_bins.contains_key(rel_in)
-                                || m.custom_tests.contains_key(rel_in)
-                        })
+                        && !manifest.is_some_and(|m| m.custom_bins.contains_key(rel_in) || m.custom_tests.contains_key(rel_in))
                         && !tf.ends_with("src/main.rs")
                         && tf != "src/main.rs"
                         && !tf.contains("src/bin/")
                 });
-            // Exclude crates with their own crate-local `.cargo/config[.toml]` (or intermediate
-            // subdir `.cargo/config[.toml]`) from workspace-root batching so Cargo loads their
-            // crate-specific rustflags/env settings from `workdir`.
             if all_lib
+                && crate_is_root_workspace_member(&spec.root, crate_dir)
                 && !crate_has_local_cargo_config(&spec.root, crate_dir)
                 && let Some(pkg_name) = manifest.and_then(|m| m.pkg_name.as_ref())
             {
@@ -966,46 +1014,30 @@ pub(super) fn execute_cargo_test_batch(
             command.current_dir(&spec.root);
             apply_cargo_exec_env(&mut command, source_label);
             command.args(base_args);
-            command
-                .arg("test")
-                .arg("--no-run")
-                .arg("--message-format=json")
-                .arg("--lib");
-            for (_, pkg_name) in &ws_packages {
-                command.arg("-p").arg(pkg_name);
-            }
-            let output = run_command_with_timeout_tracked(
-                &mut command,
-                compile_timeout,
-                4 * 1024 * 1024,
-                active_pgid,
-                active_pgids,
-            )?;
+            command.arg("test").arg("--no-run").arg("--message-format=json").arg("--lib");
+            for (_, pkg_name) in &ws_packages { command.arg("-p").arg(pkg_name); }
+            for a in extra_args { command.arg(a); }
+            let output = run_command_with_timeout_tracked(&mut command, compile_timeout, 4 * 1024 * 1024, active_pgid, active_pgids)?;
             if output.timed_out {
-                return Err(invalid(format!(
-                    "cargo test compilation timed out after {}s",
-                    compile_timeout.as_secs()
-                ))
-                .into());
+                return Err(invalid(format!("cargo test compilation timed out after {}s", compile_timeout.as_secs())).into());
             }
             if output.cancelled {
-                return Err(invalid(
-                    "TEST_CANCELLED: cargo test child process group was terminated",
-                )
-                .into());
+                return Err(invalid("TEST_CANCELLED: cargo test child process group was terminated").into());
             }
-            if output.status.success() {
-                let parsed =
-                    parse_cargo_test_executables_workspace_json(&output.stdout, &spec.root);
-                let per_crate_ms = output.duration_ms / (ws_packages.len() as u64);
-                for (crate_dir, _) in &ws_packages {
-                    if parsed.contains_key(&(crate_dir.clone(), RustArtifactKind::Lib)) {
-                        workspace_batched_crates.insert(crate_dir.clone());
-                        precompiled_duration_ms.insert(crate_dir.clone(), per_crate_ms);
-                    }
+            let parsed = parse_cargo_test_executables_workspace_json(&output.stdout, &spec.root);
+            let per_crate_ms = (output.duration_ms / (ws_packages.len() as u64)).max(1);
+            for (crate_dir, _) in &ws_packages {
+                if parsed.contains_key(&(crate_dir.clone(), RustArtifactKind::Lib)) {
+                    workspace_batched_crates.insert(crate_dir.clone());
+                    precompiled_duration_ms.insert(crate_dir.clone(), per_crate_ms);
                 }
-                for (k, v) in parsed {
-                    precompiled_executables.insert(k, v);
+            }
+            for (k, v) in parsed { precompiled_executables.insert(k, v); }
+            if !output.status.success() {
+                let exit_code = output.status.code().filter(|&c| c != 0).unwrap_or(101);
+                for (failed_crate, excerpt) in parse_cargo_failed_packages_from_json(&output.stdout, &ws_packages) {
+                    workspace_batched_crates.insert(failed_crate.clone());
+                    precompiled_failed_crates.insert(failed_crate, (excerpt, per_crate_ms, exit_code));
                 }
             }
         }
@@ -1196,6 +1228,11 @@ pub(super) fn execute_cargo_test_batch(
                 need_bins = true;
             }
         }
+        if !need_lib && !need_bins && specific_bins.is_empty() && specific_tests.is_empty() {
+            // Never invoke bare `cargo test --no-run` without target selectors (which compiles every
+            // binary, integration test, and test-enabled example in the crate).
+            continue;
+        }
         let extra_has_pkg = extra_args
             .iter()
             .take_while(|a| a.as_str() != "--")
@@ -1208,7 +1245,9 @@ pub(super) fn execute_cargo_test_batch(
             {
                 (ecwd.as_path(), Some(pn))
             } else if !extra_has_pkg
-                && is_cargo_workspace_root(&spec.root)
+                && ((is_cargo_workspace_root(&spec.root)
+                    && crate_is_root_workspace_member(&spec.root, crate_dir))
+                    || has_enclosing_cargo_workspace(&workdir))
                 && let Some(pn) = cargo_manifest_package_name(&workdir)
             {
                 (workdir.as_path(), Some(pn))
@@ -1326,7 +1365,9 @@ pub(super) fn execute_cargo_test_batch(
             {
                 (ecwd.as_path(), Some(pn))
             } else if !grp_extra_has_pkg
-                && is_cargo_workspace_root(&spec.root)
+                && ((is_cargo_workspace_root(&spec.root)
+                    && crate_is_root_workspace_member(&spec.root, &crate_dir))
+                    || has_enclosing_cargo_workspace(&workdir))
                 && let Some(pn) = cargo_manifest_package_name(&workdir)
             {
                 (workdir.as_path(), Some(pn))
@@ -2351,7 +2392,9 @@ pub(super) fn execute_cargo_test_batch(
                     {
                         (ecwd.as_path(), Some(pn))
                     } else if !multi_extra_has_pkg
-                        && is_cargo_workspace_root(&spec.root)
+                        && ((is_cargo_workspace_root(&spec.root)
+                            && crate_is_root_workspace_member(&spec.root, &crate_dir))
+                            || has_enclosing_cargo_workspace(&workdir))
                         && let Some(pn) = cargo_manifest_package_name(&workdir)
                     {
                         (workdir.as_path(), Some(pn))
@@ -2825,7 +2868,9 @@ pub(super) fn execute_cargo_test_batch(
             {
                 (ecwd.as_path(), Some(pn))
             } else if !ind_extra_has_pkg
-                && is_cargo_workspace_root(&spec.root)
+                && ((is_cargo_workspace_root(&spec.root)
+                    && crate_is_root_workspace_member(&spec.root, &crate_dir))
+                    || has_enclosing_cargo_workspace(&workdir))
                 && let Some(pn) = cargo_manifest_package_name(&workdir)
             {
                 (workdir.as_path(), Some(pn))

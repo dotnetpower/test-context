@@ -1306,3 +1306,464 @@ fn cargo_error_excerpt_custom_path_demux_and_large_mod_tree_index() {
         inv.files
     );
 }
+
+#[test]
+fn clippy_target_scoping_selects_only_modified_cargo_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let crate_root = temp.path().join("pkg");
+    std::fs::create_dir_all(crate_root.join("src/bin")).unwrap();
+    std::fs::create_dir_all(crate_root.join("tests")).unwrap();
+    std::fs::create_dir_all(crate_root.join("examples")).unwrap();
+    std::fs::create_dir_all(crate_root.join("benches")).unwrap();
+    std::fs::write(
+        crate_root.join("Cargo.toml"),
+        r#"[package]
+name = "sample_pkg"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+gpu = []
+
+[[bin]]
+name = "gpu_worker"
+path = "src/bin/gpu_worker.rs"
+required-features = ["gpu"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(crate_root.join("build.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(crate_root.join("src/lib.rs"), "pub mod helper;\n").unwrap();
+    std::fs::write(crate_root.join("src/helper.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    std::fs::write(crate_root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(crate_root.join("src/bin/tool_a.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(crate_root.join("src/bin/tool_b.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(crate_root.join("src/bin/gpu_worker.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(crate_root.join("tests/integ_a.rs"), "#[test] fn a() {}\n").unwrap();
+    std::fs::write(crate_root.join("tests/integ_b.rs"), "#[test] fn b() {}\n").unwrap();
+    std::fs::write(crate_root.join("examples/demo.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(crate_root.join("benches/perf.rs"), "fn main() {}\n").unwrap();
+
+    // Library submodule -> `--lib` ONLY (never `--all-targets` or sibling bins/tests).
+    assert_eq!(
+        linters::resolve_clippy_target_args_for_files(
+            &crate_root,
+            "pkg",
+            &["pkg/src/helper.rs".to_string()],
+        ),
+        Some(vec!["--lib".to_string()])
+    );
+    // Single binary -> `--bin tool_a` ONLY.
+    assert_eq!(
+        linters::resolve_clippy_target_args_for_files(
+            &crate_root,
+            "pkg",
+            &["pkg/src/bin/tool_a.rs".to_string()],
+        ),
+        Some(vec!["--bin".to_string(), "tool_a".to_string()])
+    );
+    // Single integration test -> `--test integ_a` ONLY.
+    assert_eq!(
+        linters::resolve_clippy_target_args_for_files(
+            &crate_root,
+            "pkg",
+            &["pkg/tests/integ_a.rs".to_string()],
+        ),
+        Some(vec!["--test".to_string(), "integ_a".to_string()])
+    );
+    // Single example -> `--example demo` ONLY.
+    assert_eq!(
+        linters::resolve_clippy_target_args_for_files(
+            &crate_root,
+            "pkg",
+            &["pkg/examples/demo.rs".to_string()],
+        ),
+        Some(vec!["--example".to_string(), "demo".to_string()])
+    );
+    // Single bench -> `--bench perf` ONLY.
+    assert_eq!(
+        linters::resolve_clippy_target_args_for_files(
+            &crate_root,
+            "pkg",
+            &["pkg/benches/perf.rs".to_string()],
+        ),
+        Some(vec!["--bench".to_string(), "perf".to_string()])
+    );
+    // `build.rs` -> minimal single target (`--lib`), never `--all-targets`.
+    assert_eq!(
+        linters::resolve_clippy_target_args_for_files(
+            &crate_root,
+            "pkg",
+            &["pkg/build.rs".to_string()],
+        ),
+        Some(vec!["--lib".to_string()])
+    );
+    // Feature-gated binary whose required-features are not in defaults -> safely skipped (`None`).
+    assert_eq!(
+        linters::resolve_clippy_target_args_for_files(
+            &crate_root,
+            "pkg",
+            &["pkg/src/bin/gpu_worker.rs".to_string()],
+        ),
+        None
+    );
+}
+
+#[test]
+fn workspace_exclude_prefix_glob_and_default_members_resolution() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+resolver = "2"
+members = ["crates/*", "services/api"]
+default-members = ["crates/core"]
+exclude = ["workspaces", "tools/*"]
+"#,
+    )
+    .unwrap();
+    for (rel, extra_toml) in [
+        ("crates/core", ""),
+        ("crates/extra", ""),
+        ("crates/sub_ws", "\n[workspace]\n"),
+        ("services/api", ""),
+        ("workspaces/nested_crate", ""),
+        ("tools/standalone", ""),
+    ] {
+        let dir = root.join(rel);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let pkg_name = rel.replace('/', "_");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra_toml}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    }
+
+    assert!(cargo_toml::crate_is_root_workspace_member(root, "crates/core"));
+    assert!(cargo_toml::crate_is_root_workspace_member(root, "services/api"));
+    // Directory-prefix exclude (`"workspaces"` excludes `"workspaces/nested_crate"`).
+    assert!(!cargo_toml::crate_is_root_workspace_member(
+        root,
+        "workspaces/nested_crate"
+    ));
+    // Glob exclude (`"tools/*"` excludes `"tools/standalone"`).
+    assert!(!cargo_toml::crate_is_root_workspace_member(
+        root,
+        "tools/standalone"
+    ));
+    // Nested independent `[workspace]` is not a member of the root workspace.
+    assert!(!cargo_toml::crate_is_root_workspace_member(
+        root,
+        "crates/sub_ws"
+    ));
+
+    assert!(cargo_toml::has_enclosing_cargo_workspace(&root.join("crates/core")));
+    assert!(!cargo_toml::has_enclosing_cargo_workspace(
+        &root.join("workspaces/nested_crate")
+    ));
+    assert!(!cargo_toml::has_enclosing_cargo_workspace(
+        &root.join("tools/standalone")
+    ));
+
+    // Empty invocation targets honor `default-members` instead of widening to all workspace crates,
+    // and never include excluded crates in root workspace unified selection.
+    let default_selected = cargo_features::requested_workspace_crate_dirs(root, &[], &[]);
+    assert_eq!(default_selected, vec!["crates/core".to_string()]);
+    let with_excluded_file = cargo_features::requested_workspace_crate_dirs(
+        root,
+        &[],
+        &["workspaces/nested_crate/src/lib.rs".to_string()],
+    );
+    assert_eq!(with_excluded_file, vec!["crates/core".to_string()]);
+}
+
+#[test]
+fn workspace_unified_features_avoids_false_positives_on_uniform_workspace_deps() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+resolver = "2"
+members = ["crates/core", "crates/app"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("crates/core/src")).unwrap();
+    std::fs::create_dir_all(root.join("crates/app/src")).unwrap();
+    std::fs::write(
+        root.join("crates/core/Cargo.toml"),
+        r#"[package]
+name = "core_pkg"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/app/Cargo.toml"),
+        r#"[package]
+name = "app_pkg"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core_pkg = { path = "../core" }
+serde = { workspace = true }
+"#,
+    )
+    .unwrap();
+    let bases = vec!["crates/core".to_string(), "crates/app".to_string()];
+
+    // Uniform `serde.workspace = true` + single-crate `uuid` + plain inter-crate path dep:
+    // split `-p` runs produce identical features, so unified workspace rebuild is NOT required.
+    assert!(!workspace_needs_unified_cargo_features(root, &bases, &[]));
+
+    // Explicit CLI feature flag still requires unified workspace resolution.
+    assert!(workspace_needs_unified_cargo_features(
+        root,
+        &bases,
+        &["--features".to_string(), "extra".to_string()],
+    ));
+
+    // Shared dependency with a local feature override in one crate requires unified resolution.
+    std::fs::write(
+        root.join("crates/app/Cargo.toml"),
+        r#"[package]
+name = "app_pkg"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core_pkg = { path = "../core" }
+serde = { workspace = true, features = ["rc"] }
+"#,
+    )
+    .unwrap();
+    assert!(workspace_needs_unified_cargo_features(root, &bases, &[]));
+
+    // Inter-package dependency enabling a feature on the target workspace crate requires unified resolution.
+    std::fs::write(
+        root.join("crates/app/Cargo.toml"),
+        r#"[package]
+name = "app_pkg"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core_pkg = { path = "../core", features = ["extra"] }
+serde = { workspace = true }
+"#,
+    )
+    .unwrap();
+    assert!(workspace_needs_unified_cargo_features(root, &bases, &[]));
+}
+
+#[test]
+fn subcrate_cargo_toml_invalidation_preserves_unrelated_crate_clippy_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("ws");
+    std::fs::create_dir_all(root.join("crates/a/src")).unwrap();
+    std::fs::create_dir_all(root.join("crates/b/src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/a\", \"crates/b\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/a/Cargo.toml"),
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/b/Cargo.toml"),
+        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("crates/a/src/lib.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(root.join("crates/b/src/lib.rs"), "pub fn b() {}\n").unwrap();
+
+    let managed = ManagedRoot::load(Spec {
+        root: root.clone(),
+        scopes: Vec::new(),
+        globs: Vec::new(),
+        excludes: Vec::new(),
+        default_excludes: true,
+        pytest_cmd: Vec::new(),
+        policy: crate::policy::MemoryPolicy {
+            background_enabled: false,
+            ..Default::default()
+        },
+        allow_worktrees: false,
+        managed_parent: None,
+    })
+    .unwrap();
+
+    {
+        let mut guard = managed.lock_state();
+        guard.ruff_cache.insert(
+            "crates/a/src/lib.rs".to_string(),
+            RuffCacheEntry {
+                sha256: "sha_a".to_string(),
+                diagnostics: Vec::new(),
+                access_tick: 1,
+            },
+        );
+        guard.ruff_cache.insert(
+            "crates/b/src/lib.rs".to_string(),
+            RuffCacheEntry {
+                sha256: "sha_b".to_string(),
+                diagnostics: Vec::new(),
+                access_tick: 2,
+            },
+        );
+        ManagedRoot::invalidate_ruff_for_changed_locked(
+            &mut guard,
+            &["crates/a/Cargo.toml".to_string()],
+        );
+        assert!(
+            !guard.ruff_cache.contains_key("crates/a/src/lib.rs"),
+            "subcrate Cargo.toml edit must invalidate that crate's clippy cache"
+        );
+        assert!(
+            guard.ruff_cache.contains_key("crates/b/src/lib.rs"),
+            "subcrate Cargo.toml edit must NOT wipe unrelated sibling crate's clippy cache"
+        );
+        // Root workspace Cargo.toml change still invalidates all Rust clippy caches.
+        ManagedRoot::invalidate_ruff_for_changed_locked(&mut guard, &["Cargo.toml".to_string()]);
+        assert!(!guard.ruff_cache.contains_key("crates/b/src/lib.rs"));
+    }
+    managed.shutdown();
+}
+
+#[test]
+fn crate_fingerprint_and_resource_keys_isolate_unrelated_and_excluded_crates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("ws");
+    std::fs::create_dir_all(root.join("crates/a/src")).unwrap();
+    std::fs::create_dir_all(root.join("crates/b/src")).unwrap();
+    std::fs::create_dir_all(root.join("tools/ext/src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\ndefault-members = [\"crates/a\"]\nexclude = [\"crates/[0-9]*\", \"tools/ext\"]\n",
+    )
+    .unwrap();
+    for (rel, name, body) in [
+        ("crates/a", "crate_a", "#[test]\nfn ta() {}\n"),
+        ("crates/b", "crate_b", "#[test]\nfn tb() {}\n"),
+        ("tools/ext", "ext_tool", "#[test]\nfn te() {}\n"),
+    ] {
+        std::fs::write(
+            root.join(rel).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join(rel).join("src/lib.rs"), body).unwrap();
+    }
+    let ws = cargo_toml::parse_cargo_workspace_manifest(&root);
+    assert!(ws.exclude.iter().any(|e| e == "tools/ext"));
+    assert!(!cargo_toml::crate_is_root_workspace_member(&root, "tools/ext"));
+
+    let managed = ManagedRoot::load(Spec {
+        root: root.clone(),
+        scopes: Vec::new(),
+        globs: Vec::new(),
+        excludes: Vec::new(),
+        default_excludes: true,
+        pytest_cmd: Vec::new(),
+        policy: crate::policy::MemoryPolicy {
+            background_enabled: false,
+            ..Default::default()
+        },
+        allow_worktrees: false,
+        managed_parent: None,
+    })
+    .unwrap();
+
+    {
+        let mut guard = managed.lock_state();
+        let fp_a_before = ManagedRoot::snapshot_rust_crate_fingerprint(&guard, "crates/a");
+        guard
+            .graph
+            .insert_file_bytes("crates/b/src/lib.rs", b"#[test]\nfn tb() { assert_eq!(1, 1); }\n");
+        let fp_a_after = ManagedRoot::snapshot_rust_crate_fingerprint(&guard, "crates/a");
+        assert_eq!(fp_a_before, fp_a_after);
+
+        let member_keys = types::test_resource_keys(&guard.graph, "crates/a/src/lib.rs");
+        let excluded_keys = types::test_resource_keys(&guard.graph, "tools/ext/src/lib.rs");
+        assert!(member_keys.contains("cargo_build"));
+        assert!(excluded_keys.contains("cargo_build:tools/ext"));
+        assert!(!excluded_keys.contains("cargo_build"));
+    }
+    managed.shutdown();
+}
+
+#[test]
+fn unified_features_parses_inline_tables_and_default_feature_activations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/my-features\", \"crates/consumer\"]\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("crates/my-features/src")).unwrap();
+    std::fs::create_dir_all(root.join("crates/consumer/src")).unwrap();
+    std::fs::write(
+        root.join("crates/my-features/Cargo.toml"),
+        "[package]\nname = \"my-features\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nopt = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/consumer/Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmy_features = { package = \"my-features\", path = \"../my-features\" }\n",
+    )
+    .unwrap();
+    let bases = vec!["crates/my-features".to_string(), "crates/consumer".to_string()];
+    assert!(!workspace_needs_unified_cargo_features(root, &bases, &[]));
+
+    std::fs::write(
+        root.join("crates/consumer/Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = [\"my_features/opt\"]\n\n[dependencies]\nmy_features = { package = \"my-features\", path = \"../my-features\" }\n",
+    )
+    .unwrap();
+    assert!(workspace_needs_unified_cargo_features(root, &bases, &[]));
+}
+
+#[test]
+fn nested_independent_workspace_ignores_outer_cargo_toml_and_lock() {
+    let mut graph = crate::ast_graph::DependencyGraph::new();
+    graph.insert_file_bytes(
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"sub_ws\"]\n",
+    );
+    graph.insert_file_bytes("Cargo.lock", b"version = 3\n");
+    graph.insert_file_bytes(
+        "crates/a/Cargo.toml",
+        b"[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    graph.insert_file_bytes("crates/a/src/lib.rs", b"#[test]\nfn ta() {}\n");
+    graph.insert_file_bytes("sub_ws/Cargo.toml", b"[workspace]\nmembers = [\"pkg\"]\n");
+    graph.insert_file_bytes(
+        "sub_ws/pkg/Cargo.toml",
+        b"[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    graph.insert_file_bytes("sub_ws/pkg/src/lib.rs", b"#[test]\nfn tp() {}\n");
+    graph.recompute_edges();
+
+    assert!(graph.is_config_relevant_to_test_ids("Cargo.toml", "crates/a/src/lib.rs", &[]));
+    assert!(!graph.is_config_relevant_to_test_ids("Cargo.toml", "sub_ws/pkg/src/lib.rs", &[]));
+    assert!(!graph.is_config_relevant_to_test_ids("Cargo.lock", "sub_ws/pkg/src/lib.rs", &[]));
+}
