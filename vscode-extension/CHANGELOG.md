@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.7
+
+- Enforce selective Cargo workspace builds across large multi-crate monorepos: parse and cache `[workspace]` `members`, `default-members`, prefix/glob `exclude`, nested independent workspaces, `build.rs`, `[[example]]`, and `[[bench]]` targets with quote-aware TOML array handling, and honor `default-members` on targetless `test_run` and clean-git `check_ruff` invocations (while keeping `targets: ["."]` full-workspace).
+- Replace crate-wide `cargo clippy --all-targets` with target-scoped pre-flight clippy (`--lib --profile test`, `--bin <name>`, `--test <name>`, `--example <name>`, `--bench <name>`), single-pass NDJSON parsing, immediate cancellation abort, and 1-crate/step background clippy throttling.
+- Eliminate false-positive unified Cargo workspace rebuilds on uniform `workspace = true` dependencies via inline-table key parsing and `[features] default` activation checks, and extract per-package failures from workspace `--lib` batch precompilation without redundant recompilation.
+- Scope `snapshot_rust_crate_fingerprint` and post-uncovered reconciliation strictly to the target crate and its transitive Rust dependencies, WAL-cache uncovered & unified testless Cargo checks with fail-closed/watermark guards, reuse cached `cargo metadata`, isolate nested independent workspaces from outer `Cargo.toml`/`Cargo.lock` hashes, and isolate excluded crates onto per-crate `cargo_build:<crate_dir>` locks.
+
 ## 0.1.6
 
 - Overhaul Rust execution and caching: batch `#[path]` crates and `src/lib.rs` into single `--lib` runs via pre-indexed `CrateModTreeCache`, raise the 256-module cap, chunk `>64KB` `--exact` argv lists, reuse precompiled test binaries for cached per-target `--list` and parallel direct execution (including pure codegen `build.rs` crates), and preserve actionable `error[E...]` diagnostics.
