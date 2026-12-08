@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.8
+
+- Add isolated `subk:` subfile caching (`src/runner/subfile_cache.rs`) for Rust `-k` test runs with whole-file `latest_by_file` isolation in `RootCache`, live watermark and `dep_hash` revalidation, explicit `Skipped` non-cacheability enforcement, and crate-level batch match guards.
+- Support `TCTX_PAUSE_RUST_BACKGROUND=idle_only` to defer speculative Rust background compilation and clippy to low-pressure idle windows without permanently disabling background warming.
+- Prioritize `compiler-message` diagnostics and `stderr` over `compiler-artifact` JSON output on Cargo compilation failures, and emit `has_k_filter` / `cache_miss_reason` attribution fields in `metrics.jsonl`.
+- Exempt self-referential `node_modules/node_modules` symlinks from `dir_has_external_linked_node_modules` so monorepo frontend suites stay cacheable while external and broken symlinks remain fail-closed uncacheable.
+
 ## 0.1.7
 
 - Enforce selective Cargo workspace builds across large multi-crate monorepos: parse and cache `[workspace]` `members`, `default-members`, prefix/glob `exclude`, nested independent workspaces, `build.rs`, `[[example]]`, and `[[bench]]` targets with quote-aware TOML array handling, and honor `default-members` on targetless `test_run` and clean-git `check_ruff` invocations (while keeping `targets: ["."]` full-workspace).
