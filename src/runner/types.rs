@@ -141,6 +141,12 @@ pub(super) fn rust_background_paused() -> bool {
     std::env::var_os("TCTX_PAUSE_RUST_BACKGROUND").is_some_and(|v| v == "1")
 }
 
+pub(super) fn rust_background_idle_deferred() -> bool {
+    std::env::var_os("TCTX_PAUSE_RUST_BACKGROUND").is_some_and(|v| v == "idle_only")
+        && (active_foreground_runs() > 0
+            || crate::pressure::current_pressure_level() != crate::pressure::PressureLevel::Normal)
+}
+
 pub(super) fn background_eligible(spec: &Spec, graph: &DependencyGraph, test_file: &str) -> bool {
     if test_file.ends_with(".rs") && rust_background_paused() {
         return false;

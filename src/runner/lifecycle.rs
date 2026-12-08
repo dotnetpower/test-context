@@ -1054,6 +1054,7 @@ impl ManagedRoot {
             _bg_permit = permit;
             if !guard.pending_ruff_files.is_empty() && background_capacity_available(policy_max_load) {
                 let pause_rust_bg = rust_background_paused();
+                let defer_rust_bg = rust_background_idle_deferred();
                 let skip_heavy_bg_clippy = crate::pressure::adaptive_enabled()
                     && crate::pressure::current_pressure_level()
                         >= crate::pressure::PressureLevel::Elevated;
@@ -1066,7 +1067,7 @@ impl ManagedRoot {
                         if pause_rust_bg {
                             continue;
                         }
-                        if skip_heavy_bg_clippy {
+                        if defer_rust_bg || skip_heavy_bg_clippy {
                             deferred_rs.insert(f);
                             continue;
                         }
@@ -1139,11 +1140,22 @@ impl ManagedRoot {
             guard.pending_queue.extend(sorted);
             let mut selected = Vec::new();
             let mut deferred_busy = Vec::new();
+            let pause_rust_bg = rust_background_paused();
+            let defer_rust_bg = rust_background_idle_deferred();
             const SLOW_TEST_THRESHOLD_MS: u64 = 5_000;
             while selected.len() < max_batch {
                 let Some(test_file) = guard.pending_queue.pop_front() else {
                     break;
                 };
+                if test_file.ends_with(".rs") {
+                    if pause_rust_bg {
+                        continue;
+                    }
+                    if defer_rust_bg {
+                        deferred_busy.push(test_file);
+                        continue;
+                    }
+                }
                 let Some(dep_hash) = guard.graph.dep_hash_for_test.get(&test_file).cloned()
                 else {
                     continue;

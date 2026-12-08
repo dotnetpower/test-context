@@ -137,6 +137,68 @@ fn parse_cargo_failed_packages_from_json(stdout: &[u8], ws_packages: &[(String, 
     errors_by_crate.into_iter().map(|(k, v)| (k, truncate_str(&v.join("\n"), 4096))).collect()
 }
 
+pub(super) fn extract_cargo_json_compile_errors(stdout: &[u8], stderr: &[u8]) -> String {
+    let stdout_str = String::from_utf8_lossy(stdout);
+    let stderr_str = String::from_utf8_lossy(stderr);
+    let mut error_msgs = Vec::new();
+    let mut other_msgs = Vec::new();
+    let mut non_json_lines = Vec::new();
+    for line in stdout_str.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(t)
+        {
+            if val.get("reason").and_then(serde_json::Value::as_str) == Some("compiler-message")
+                && let Some(msg) = val.get("message")
+            {
+                let level = msg
+                    .get("level")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let rendered = msg
+                    .get("rendered")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| msg.get("message").and_then(serde_json::Value::as_str))
+                    .unwrap_or("")
+                    .trim();
+                if !rendered.is_empty() {
+                    if level == "error" || level == "error: internal compiler error" {
+                        error_msgs.push(rendered.to_string());
+                    } else if level != "note" && level != "help" {
+                        other_msgs.push(rendered.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        non_json_lines.push(line);
+    }
+    let mut parts = Vec::new();
+    if !error_msgs.is_empty() {
+        parts.push(error_msgs.join("\n"));
+        if !stderr_str.trim().is_empty() {
+            parts.push(stderr_str.trim().to_string());
+        }
+    } else {
+        if !stderr_str.trim().is_empty() {
+            parts.push(stderr_str.trim().to_string());
+        }
+        if !other_msgs.is_empty() {
+            parts.push(other_msgs.join("\n"));
+        }
+    }
+    if parts.is_empty() && !non_json_lines.is_empty() {
+        parts.push(non_json_lines.join("\n"));
+    }
+    if parts.is_empty() {
+        return truncate_str(&stdout_str, 8192);
+    }
+    truncate_str(&parts.join("\n"), 8192)
+}
+
 fn apply_direct_rust_exe_env(cmd: &mut Command, workdir: &Path, source_label: &str) {
     apply_cargo_exec_env(cmd, source_label);
     let abs_workdir = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
@@ -1311,13 +1373,8 @@ pub(super) fn execute_cargo_test_batch(
             );
         }
         if !output.status.success() {
-            let stdout_str = String::from_utf8_lossy(&output.stdout);
-            let stderr_str = String::from_utf8_lossy(&output.stderr);
-            let combined_out = match (stdout_str.trim().is_empty(), stderr_str.trim().is_empty()) {
-                (true, _) => stderr_str.to_string(),
-                (_, true) => stdout_str.to_string(),
-                (false, false) => format!("{}\n{}", stdout_str.trim(), stderr_str.trim()),
-            };
+            let combined_out =
+                extract_cargo_json_compile_errors(&output.stdout, &output.stderr);
             let fail_code = output.status.code().filter(|&c| c != 0).unwrap_or(101);
             precompiled_failed_crates
                 .insert(crate_dir.clone(), (combined_out, output.duration_ms, fail_code));

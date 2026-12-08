@@ -845,12 +845,19 @@ pub(super) fn dir_has_external_linked_node_modules(
     workspace: Option<&Workspace>,
 ) -> bool {
     let nm = dir.join("node_modules");
-    let link_target_is_untracked = |link_path: &Path| -> bool {
+    let canon_nm = std::fs::canonicalize(&nm).ok();
+    let link_target_is_untracked = |link_path: &Path, is_nm_root: bool| -> bool {
         let Ok(target) = std::fs::canonicalize(link_path) else {
             return true;
         };
         if !target.starts_with(canon_root) {
             return true;
+        }
+        // A self-referential symlink inside `node_modules` (e.g. `node_modules/node_modules ->
+        // node_modules`) points back to the exact same `node_modules` directory that is already
+        // fingerprinted by lockfile and package-manager integrity manifests.
+        if !is_nm_root && canon_nm.as_deref() == Some(target.as_path()) {
+            return false;
         }
         let Ok(rel) = target.strip_prefix(canon_root) else {
             return true;
@@ -878,7 +885,7 @@ pub(super) fn dir_has_external_linked_node_modules(
     if let Ok(nm_meta) = std::fs::symlink_metadata(&nm)
         && nm_meta.file_type().is_symlink()
     {
-        return link_target_is_untracked(&nm);
+        return link_target_is_untracked(&nm, true);
     }
     let Ok(entries) = std::fs::read_dir(&nm) else {
         return false;
@@ -898,7 +905,7 @@ pub(super) fn dir_has_external_linked_node_modules(
         if name_s.starts_with('@') {
             // Check if the `@scope` directory ITSELF is a symlink (e.g. externally linked scope)!
             if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
-                && link_target_is_untracked(&p)
+                && link_target_is_untracked(&p, false)
             {
                 return true;
             }
@@ -911,14 +918,14 @@ pub(super) fn dir_has_external_linked_node_modules(
                     let sp = se.path();
                     if std::fs::symlink_metadata(&sp)
                         .is_ok_and(|m| m.file_type().is_symlink())
-                        && link_target_is_untracked(&sp)
+                        && link_target_is_untracked(&sp, false)
                     {
                         return true;
                     }
                 }
             }
         } else if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
-            && link_target_is_untracked(&p)
+            && link_target_is_untracked(&p, false)
         {
             return true;
         }
@@ -1118,4 +1125,43 @@ pub(super) fn frontend_environment_fingerprint_for_graph(
     }
     let fe_dirs = collect_frontend_env_dirs(spec, graph);
     frontend_environment_fingerprint_and_cacheability(spec, &fe_dirs, None).0
+}
+
+#[cfg(test)]
+mod fe_symlink_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn self_referential_node_modules_symlink_stays_cacheable_while_external_stays_blocked() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        let nm = site.join("node_modules");
+        std::fs::create_dir_all(&nm).unwrap();
+        std::fs::write(root.path().join(".gitignore"), "node_modules/\n").unwrap();
+        symlink(&nm, nm.join("node_modules")).unwrap();
+
+        let canon_root = std::fs::canonicalize(root.path()).unwrap();
+        let ws = Workspace::new(
+            root.path(),
+            vec![".".to_string()],
+            vec!["*.js".to_string()],
+        )
+        .unwrap();
+        assert!(
+            !dir_has_external_linked_node_modules(&site, &canon_root, Some(&ws)),
+            "self-referential node_modules/node_modules symlink must remain cacheable"
+        );
+
+        let ext_pkg = outside.path().join("ext_pkg");
+        std::fs::create_dir_all(&ext_pkg).unwrap();
+        symlink(&ext_pkg, nm.join("ext_pkg")).unwrap();
+        assert!(
+            dir_has_external_linked_node_modules(&site, &canon_root, Some(&ws)),
+            "external symlink outside workspace root must remain fail-closed uncacheable"
+        );
+    }
 }

@@ -480,6 +480,27 @@ impl DaemonHub {
                                 .as_deref()
                                 .map_or_else(|| "-".to_string(), |p| p.display().to_string())
                         );
+                        let has_k_filter = req
+                            .arguments
+                            .get("k")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let cache_miss_reason = if cached > 0 && executed == 0 {
+                            "hit"
+                        } else if cached > 0 && executed > 0 {
+                            "partial_hit"
+                        } else if has_k_filter {
+                            "subfile_k_cold"
+                        } else if req
+                            .arguments
+                            .get("no_cache")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            "no_cache_requested"
+                        } else {
+                            "cold_or_stale"
+                        };
                         append_metrics_jsonl(&json!({
                             "unix_ms": now_ms,
                             "op": "test_run",
@@ -490,6 +511,8 @@ impl DaemonHub {
                             "executed_files": executed,
                             "saved_ms": saved,
                             "duration_ms": elapsed_ms,
+                            "has_k_filter": has_k_filter,
+                            "cache_miss_reason": cache_miss_reason,
                         }));
                     } else {
                         drop(m);

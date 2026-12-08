@@ -366,13 +366,15 @@ impl RootCache {
             self.pending_events
                 .push(CacheWalEvent::Quarantine { key: key.clone() });
         }
-        if let Some(old_latest) = self
-            .latest_by_file
-            .insert(record.test_file.clone(), record.clone())
-        {
-            current_bytes = current_bytes.saturating_sub(record_estimated_bytes(&old_latest));
+        if !record.dep_hash.starts_with("subk:") {
+            if let Some(old_latest) = self
+                .latest_by_file
+                .insert(record.test_file.clone(), record.clone())
+            {
+                current_bytes = current_bytes.saturating_sub(record_estimated_bytes(&old_latest));
+            }
+            current_bytes = current_bytes.saturating_add(rec_bytes);
         }
-        current_bytes = current_bytes.saturating_add(rec_bytes);
         if let Some(old_hist) = self.history_by_key.insert(key, record.clone()) {
             current_bytes = current_bytes.saturating_sub(record_estimated_bytes(&old_hist));
         }
@@ -1158,8 +1160,10 @@ impl RootCache {
             CacheWalEvent::Upsert { record } => {
                 let record = *record;
                 let key = Self::key(&record.test_file, &record.dep_hash);
-                self.latest_by_file
-                    .insert(record.test_file.clone(), record.clone());
+                if !record.dep_hash.starts_with("subk:") {
+                    self.latest_by_file
+                        .insert(record.test_file.clone(), record.clone());
+                }
                 self.history_by_key.insert(key, record);
             }
             CacheWalEvent::InvalidateFile { test_file } => {

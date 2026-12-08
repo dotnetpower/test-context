@@ -2173,6 +2173,31 @@ impl ManagedRoot {
                         continue;
                     }
                 }
+                if !req.no_cache
+                    && !is_unified_rs_bypass
+                    && !rust_shared_target_files.contains(tf)
+                    && Self::is_test_cacheable_in_graph(&guard, tf)
+                    && tf.ends_with(".rs")
+                    && req.mark.is_none()
+                    && args_cacheable
+                    && requested_nodeids.is_empty()
+                    && is_node_cache_eligible
+                    && let Some(k_pat) = req.k.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    && let Some(summary) = try_lookup_rust_subfile_k_cache(
+                        &guard,
+                        tf,
+                        &dep_hash,
+                        k_pat,
+                        req.rerun_failed,
+                        &mut saved_ms,
+                        &mut observed_runner_exit_code,
+                        &mut cached_failure_outputs,
+                    )
+                {
+                    cached_watermarks.insert(tf.clone(), file_invalidation_stamp(&guard, tf));
+                    cached_summaries.push(summary);
+                    continue;
+                }
                 let can_use_cache = !req.no_cache
                     && !is_unified_rs_bypass
                     && !fe_runner_overridden_files.contains(tf)
@@ -2487,12 +2512,14 @@ impl ManagedRoot {
                                             && rec.failed_nodeids == s.failed_nodeids
                                     }
                                 });
+                        let expected_dh = expected_live_summary_dep_hash(
+                            &guard,
+                            s,
+                            rust_args_cache_key.as_deref(),
+                            req.k.as_deref(),
+                        );
                         incomplete_after_lint
-                            || guard
-                                .graph
-                                .dep_hash_for_test_or_explicit(&s.test_file)
-                                .as_deref()
-                                != Some(s.dep_hash.as_str())
+                            || expected_dh.as_deref() != Some(s.dep_hash.as_str())
                             || Self::test_touches_unreadable_file(&guard, &s.test_file)
                             || !cache_matches
                     })
@@ -2742,16 +2769,12 @@ impl ManagedRoot {
                     .get(&summary.test_file)
                     .copied()
                     .unwrap_or((0, 0));
-                let live_eff_dh = guard
-                    .graph
-                    .dep_hash_for_test_or_explicit(&summary.test_file)
-                    .map(|dh| {
-                        effective_cache_dep_hash(
-                            &summary.test_file,
-                            &dh,
-                            rust_args_cache_key.as_deref(),
-                        )
-                    });
+                let live_eff_dh = expected_live_summary_dep_hash(
+                    &guard,
+                    summary,
+                    rust_args_cache_key.as_deref(),
+                    req.k.as_deref(),
+                );
                 let still_fresh = !graph_incomplete_after_exec
                     && live_wm == prev_wm
                     && live_eff_dh.as_deref() == Some(summary.dep_hash.as_str())
@@ -2861,6 +2884,11 @@ impl ManagedRoot {
                     }
                 }
                 let policy = guard.spec.policy.clone();
+                let batch_has_rust_subk_match = stable_records.iter().any(|r| {
+                    r.test_file.ends_with(".rs") && (r.passed > 0 || r.failed > 0 || r.errors > 0)
+                }) || cached_summaries.iter().any(|s| {
+                    s.test_file.ends_with(".rs") && (s.passed > 0 || s.failed > 0 || s.errors > 0)
+                });
                 for rec in stable_records {
                     if runtime_dep_modified_during_run.contains(&rec.test_file)
                         || Self::was_invalidated_since(
@@ -2919,6 +2947,23 @@ impl ManagedRoot {
                         )
                     {
                         guard.cache.insert(rec, &policy);
+                    } else if let Some(k_pat) = should_store_rust_subfile_k(
+                        req,
+                        &rec,
+                        &rust_shared_target_files,
+                        &runtime_dep_untrackable,
+                        rec_args_cacheable,
+                        batch_has_rust_subk_match,
+                    ) && Self::is_test_cacheable_in_graph(&guard, &rec.test_file)
+                        && !Self::was_invalidated_since(
+                            &guard,
+                            &rec.test_file,
+                            &start_inv_watermarks,
+                        )
+                    {
+                        let mut subk_rec = rec;
+                        subk_rec.dep_hash = effective_subfile_k_dep_hash(&subk_rec.dep_hash, &k_pat);
+                        guard.cache.insert(subk_rec, &policy);
                     }
                 }
                 guard.cache.total_delta_runs = guard.cache.total_delta_runs.saturating_add(1);
@@ -3551,7 +3596,12 @@ impl ManagedRoot {
                 if cs.dep_hash.is_empty() {
                     continue;
                 }
-                let live_hash = guard.graph.dep_hash_for_test_or_explicit(&cs.test_file);
+                let live_hash = expected_live_summary_dep_hash(
+                    &guard,
+                    cs,
+                    rust_args_cache_key.as_deref(),
+                    req.k.as_deref(),
+                );
                 let live_wm = file_invalidation_stamp(&guard, &cs.test_file);
                 let prev_wm = cached_watermarks
                     .get(&cs.test_file)

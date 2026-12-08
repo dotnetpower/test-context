@@ -36,6 +36,7 @@ mod cargo_selectors;
 mod exec_cargo;
 mod exec_frontend;
 mod reporting;
+mod subfile_cache;
 
 #[cfg(test)]
 mod tests;
@@ -56,6 +57,7 @@ use cargo_selectors::*;
 use exec_cargo::*;
 use exec_frontend::*;
 use reporting::*;
+use subfile_cache::*;
 
 pub use types::{TestRunRequest, RuffDiagnostic, StructuredFailure, FileRunSummary, TestRunResponse, AffectedTestStatus, RootLease, ManagedRoot, active_foreground_runs};
 pub use linters::{parse_clippy_json_output, parse_biome_json_output, parse_eslint_json_output, parse_ruff_json_output, sort_targets_fail_first};
