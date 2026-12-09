@@ -190,6 +190,29 @@ pub(super) fn effective_cache_dep_hash(
     base_dep_hash.to_string()
 }
 
+pub(super) fn request_flight_key(
+    test_file: &str,
+    base_dep_hash: &str,
+    rust_args_cache_key: Option<&str>,
+) -> String {
+    flight_key(
+        test_file,
+        &effective_cache_dep_hash(test_file, base_dep_hash, rust_args_cache_key),
+    )
+}
+
+fn cargo_resource_owner_wait_secs(spec: &Spec, work_items: usize) -> u64 {
+    const MAX_RESOURCE_OWNER_WAIT_SECS: u64 = 7 * 24 * 60 * 60;
+
+    let execution_timeout = spec.policy.pytest_timeout_secs.max(1);
+    let execution_count =
+        u64::try_from(work_items.max(1)).unwrap_or(MAX_RESOURCE_OWNER_WAIT_SECS);
+    cargo_compile_timeout_for(spec)
+        .as_secs()
+        .saturating_add(execution_timeout.saturating_mul(execution_count))
+        .clamp(30, MAX_RESOURCE_OWNER_WAIT_SECS)
+}
+
 pub(super) fn runner_label_for_targets(files: &[String]) -> &'static str {
     let mut saw_py = false;
     let mut saw_rs = false;
@@ -241,7 +264,13 @@ impl ManagedRoot {
                         return Err(error);
                     }
                 }
-                result => return result,
+                result => {
+                    *self
+                        .cached_status_snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                    return result;
+                }
             }
         }
     }
@@ -251,7 +280,7 @@ impl ManagedRoot {
         req: &TestRunRequest,
         allow_partial_retry: bool,
     ) -> Result<TestRunResponse> {
-        let _fg_guard = ForegroundRunGuard::enter();
+        let mut fg_execution_guard = ForegroundRunGuard::enter();
         let started = Instant::now();
         struct ScopedRunGuard<'a> {
             root: &'a ManagedRoot,
@@ -929,6 +958,8 @@ impl ManagedRoot {
                                 &collected_markers,
                                 &mut _fg_resource_guard,
                                 true,
+                                &mut fg_execution_guard,
+                                timeout,
                                 &scoped_cancelled,
                             )?;
                             if scoped_cancelled.load(Ordering::Acquire) {
@@ -955,6 +986,7 @@ impl ManagedRoot {
                                 exec_single_pgid_ref,
                                 exec_pgids_ref,
                                 &mut _fg_resource_guard,
+                                &mut fg_execution_guard,
                                 &scoped_cancelled,
                             )?;
                             if scoped_cancelled.load(Ordering::Acquire) || erun.cancelled {
@@ -1292,16 +1324,15 @@ impl ManagedRoot {
                     .flat_map(|test_file| test_resource_keys(&guard.graph, test_file).into_iter())
                     .collect();
                 if !py_requested_resources.is_empty() {
-                    let wait_secs = crate::pressure::effective_resource_wait_secs(
-                        false,
-                        guard.spec.policy.pytest_timeout_secs,
-                    );
-                    let resource_deadline = Instant::now() + Duration::from_secs(wait_secs);
+                    let wait_secs = crate::pressure::configured_resource_wait_secs()
+                        .unwrap_or_else(|| guard.spec.policy.pytest_timeout_secs.max(5));
+                    let resource_deadline = resource_wait_deadline(wait_secs);
+                    fg_execution_guard.pause();
                     while (!py_requested_resources.is_disjoint(&guard.background_resources)
                         || py_requested_resources
                             .iter()
                             .any(|r| guard.foreground_resources.contains_key(r)))
-                        && Instant::now() < resource_deadline
+                        && !resource_wait_expired(&resource_deadline)
                         && !scoped_cancelled.load(Ordering::Acquire)
                     {
                         guard = self.wait_state_timeout(guard, Duration::from_millis(50));
@@ -1343,6 +1374,7 @@ impl ManagedRoot {
                     for r in &py_requested_resources {
                         *guard.foreground_resources.entry(r.clone()).or_insert(0) += 1;
                     }
+                    fg_execution_guard.resume();
                     _fg_resource_guard = Some(ForegroundResourceGuard {
                         root: self,
                         keys: py_requested_resources.into_iter().collect(),
@@ -1466,6 +1498,8 @@ impl ManagedRoot {
                                 &empty_markers,
                                 &mut _fg_resource_guard,
                                 true,
+                                &mut fg_execution_guard,
+                                timeout,
                                 &scoped_cancelled,
                             )?;
                             if scoped_cancelled.load(Ordering::Acquire) {
@@ -1518,6 +1552,8 @@ impl ManagedRoot {
                                 &collected_markers,
                                 &mut _fg_resource_guard,
                                 true,
+                                &mut fg_execution_guard,
+                                timeout,
                                 &scoped_cancelled,
                             )?;
                             if scoped_cancelled.load(Ordering::Acquire) {
@@ -1544,6 +1580,7 @@ impl ManagedRoot {
                             exec_single_pgid_ref,
                             exec_pgids_ref,
                             &mut _fg_resource_guard,
+                            &mut fg_execution_guard,
                             &scoped_cancelled,
                         )?;
                         if scoped_cancelled.load(Ordering::Acquire) || erun.cancelled {
@@ -1668,20 +1705,38 @@ impl ManagedRoot {
                 }
             }
 
-            // 2. If any targeted test file is currently in flight in the background worker for the exact current dep_hash,
-            // wait briefly (singleflight join) so we don't spawn a duplicate test process!
+            // 2. If any targeted test file is currently in flight for the exact current dep_hash,
+            // join that single flight before partitioning cache misses. Use the same effective
+            // Cargo-argument hash as execution so `--features` variants coalesce correctly.
             if !req.no_cache {
-                let wait_deadline = Instant::now() + Duration::from_secs(30);
                 let target_flight_keys: Vec<(String, String)> = target_test_files
                     .iter()
                     .filter_map(|tf| {
                         guard
                             .graph
                             .dep_hash_for_test_or_explicit(tf)
-                            .map(|dh| (tf.clone(), flight_key(tf, &dh)))
+                            .map(|dh| (
+                                tf.clone(),
+                                request_flight_key(tf, &dh, rust_args_cache_key.as_deref()),
+                            ))
                     })
                     .collect();
+                let rust_work_items = target_test_files
+                    .iter()
+                    .filter(|tf| tf.ends_with(".rs"))
+                    .count();
+                let wait_secs = crate::pressure::configured_resource_wait_secs().unwrap_or_else(
+                    || {
+                        if rust_work_items > 0 {
+                            cargo_resource_owner_wait_secs(&guard.spec, rust_work_items)
+                        } else {
+                            guard.spec.policy.pytest_timeout_secs.max(5)
+                        }
+                    },
+                );
+                let wait_deadline = resource_wait_deadline(wait_secs);
                 let mut joined_files: BTreeSet<String> = BTreeSet::new();
+                fg_execution_guard.pause();
                 loop {
                     if scoped_cancelled.load(Ordering::Acquire) {
                         return Err(
@@ -1696,13 +1751,15 @@ impl ManagedRoot {
                             joined_files.insert(tf.clone());
                         }
                     }
-                    if !any_in_flight || Instant::now() >= wait_deadline {
+                    if !any_in_flight || resource_wait_expired(&wait_deadline) {
                         break;
                     }
-                    let remaining = wait_deadline.saturating_duration_since(Instant::now());
-                    guard =
-                        self.wait_state_timeout(guard, remaining.min(Duration::from_millis(500)));
+                    let wait_for = wait_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(500));
+                    guard = self.wait_state_timeout(guard, wait_for);
                 }
+                fg_execution_guard.resume();
                 joined_bg_count = joined_files.len();
             }
             if scoped_cancelled.load(Ordering::Acquire) {
@@ -2277,17 +2334,29 @@ impl ManagedRoot {
                 let has_cargo_build = needed_resources
                     .iter()
                     .any(|r| r == "cargo_build" || r.starts_with("cargo_build:"));
+                let owner_timeout_secs = if has_cargo_build {
+                    let cargo_work_items = to_execute
+                        .iter()
+                        .filter(|tf| tf.ends_with(".rs"))
+                        .count()
+                        .saturating_add(uncovered_rs_checks.len())
+                        .saturating_add(unified_rs_check_crates.len());
+                    cargo_resource_owner_wait_secs(&guard.spec, cargo_work_items)
+                } else {
+                    guard.spec.policy.pytest_timeout_secs.max(5)
+                };
                 let wait_secs = crate::pressure::effective_resource_wait_secs(
                     has_cargo_build,
-                    guard.spec.policy.pytest_timeout_secs,
+                    owner_timeout_secs,
                 );
-                let resource_deadline = Instant::now() + Duration::from_secs(wait_secs);
+                let resource_deadline = resource_wait_deadline(wait_secs);
                 let mut waited_for_resources = false;
+                fg_execution_guard.pause();
                 while (!needed_resources.is_disjoint(&guard.background_resources)
                     || needed_resources
                         .iter()
                         .any(|r| guard.foreground_resources.contains_key(r)))
-                    && Instant::now() < resource_deadline
+                    && !resource_wait_expired(&resource_deadline)
                     && !scoped_cancelled.load(Ordering::Acquire)
                 {
                     waited_for_resources = true;
@@ -2330,6 +2399,7 @@ impl ManagedRoot {
                 for r in &needed_resources {
                     *guard.foreground_resources.entry(r.clone()).or_insert(0) += 1;
                 }
+                fg_execution_guard.resume();
                 if let Some(ref mut existing) = _fg_resource_guard {
                     existing.keys.extend(needed_resources);
                 } else {

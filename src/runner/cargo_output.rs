@@ -506,6 +506,121 @@ pub(super) fn cargo_compile_timeout_for(spec: &Spec) -> Duration {
     cargo_compile_timeout_for_policy(&spec.policy)
 }
 
+pub(super) fn cargo_target_lane_for_project(state_dir: &Path, project_root: &Path) -> PathBuf {
+    let canonical = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+    let root_hash = sha256_hex(canonical.as_os_str().as_encoded_bytes());
+    state_dir.join("cargo-targets").join(root_hash)
+}
+
+fn cargo_manifest_path(cmd: &Command) -> Option<PathBuf> {
+    let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+    for (index, arg) in args.iter().enumerate() {
+        if *arg == std::ffi::OsStr::new("--") {
+            break;
+        }
+        if *arg == std::ffi::OsStr::new("--manifest-path")
+            || *arg == std::ffi::OsStr::new("-m")
+        {
+            return args.get(index + 1).map(PathBuf::from);
+        }
+        let text = arg.to_string_lossy();
+        if let Some(path) = text
+            .strip_prefix("--manifest-path=")
+            .or_else(|| text.strip_prefix("-m="))
+            .or_else(|| text.strip_prefix("-m"))
+        {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+pub(super) fn cargo_target_dir_arg(cmd: &Command) -> Option<PathBuf> {
+    let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+    for (index, arg) in args.iter().enumerate() {
+        if *arg == std::ffi::OsStr::new("--") {
+            break;
+        }
+        if *arg == std::ffi::OsStr::new("--target-dir") {
+            return args.get(index + 1).map(PathBuf::from);
+        }
+        let text = arg.to_string_lossy();
+        if let Some(path) = text.strip_prefix("--target-dir=") {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+fn command_workdir(cmd: &Command) -> Option<PathBuf> {
+    cmd.get_current_dir().map(Path::to_path_buf).or_else(|| {
+        std::env::current_dir().ok()
+    })
+}
+
+pub(super) fn cargo_project_root_for_command(cmd: &Command) -> Option<PathBuf> {
+    let current_dir = command_workdir(cmd)?;
+    let project_path = cargo_manifest_path(cmd)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                current_dir.join(path)
+            }
+        })
+        .unwrap_or(current_dir);
+    Some(enclosing_cargo_project_root(&project_path))
+}
+
+pub(crate) fn finalize_cargo_exec_env(cmd: &mut Command) {
+    let auto_lane_requested = cmd
+        .get_envs()
+        .any(|(key, value)| key == "TCTX_AUTO_CARGO_TARGET" && value.is_some());
+    if !auto_lane_requested {
+        return;
+    }
+    cmd.env_remove("TCTX_AUTO_CARGO_TARGET");
+
+    if let Some(target_dir) = cargo_target_dir_arg(cmd) {
+        let target_dir = if target_dir.is_absolute() {
+            target_dir
+        } else if let Some(current_dir) = command_workdir(cmd) {
+            current_dir.join(target_dir)
+        } else {
+            target_dir
+        };
+        cmd.env("CARGO_TARGET_DIR", target_dir);
+        return;
+    }
+
+    if std::env::var_os("TCTX_SHARE_CARGO_TARGET").is_some_and(|v| v == "1")
+        || std::env::var_os("CARGO_TARGET_DIR").is_some()
+        || cmd
+            .get_envs()
+            .any(|(key, value)| key == "CARGO_TARGET_DIR" && value.is_some())
+    {
+        return;
+    }
+    if let Some(target_dir) = std::env::var_os("TCTX_CARGO_TARGET_DIR")
+        && !target_dir.is_empty()
+    {
+        cmd.env("CARGO_TARGET_DIR", target_dir);
+        return;
+    }
+    let Ok(state_dir) = crate::catalog::state_dir() else {
+        return;
+    };
+    let Some(project_root) = cargo_project_root_for_command(cmd) else {
+        return;
+    };
+    cmd.env(
+        "CARGO_TARGET_DIR",
+        cargo_target_lane_for_project(&state_dir, &project_root),
+    );
+}
+
 pub(super) fn apply_cargo_exec_env(cmd: &mut Command, source_label: &str) {
     cmd.env_remove("TCTX_IDLE_TIMEOUT_SECS")
         .env_remove("TCTX_LARGE_ROOT_IDLE_TIMEOUT_SECS")
@@ -534,6 +649,7 @@ pub(super) fn apply_cargo_exec_env(cmd: &mut Command, source_label: &str) {
     if std::env::var_os("CARGO_TERM_PROGRESS_WHEN").is_none() {
         cmd.env("CARGO_TERM_PROGRESS_WHEN", "never");
     }
+    cmd.env("TCTX_AUTO_CARGO_TARGET", "1");
 }
 
 pub fn apply_cargo_dropin_env(cmd: &mut Command) {

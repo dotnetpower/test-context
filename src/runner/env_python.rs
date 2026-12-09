@@ -646,16 +646,16 @@ pub(super) fn compute_python_runtime_cache_key(
 
 pub(super) const PLUGIN_DISCOVERY_UNAVAILABLE_SENTINEL: &str = "__TCTX_PLUGIN_DISCOVERY_UNAVAILABLE__";
 
+pub(super) fn unavailable_python_runtime_identity() -> (String, Vec<String>) {
+    (
+        format!("runtime-identity-unavailable:{PY_ENV_UNCACHEABLE_SENTINEL}"),
+        vec![PLUGIN_DISCOVERY_UNAVAILABLE_SENTINEL.to_string()],
+    )
+}
+
 pub(super) fn python_runtime_identity(spec: &Spec) -> (String, Vec<String>) {
     static DISK_LOADED: OnceLock<()> = OnceLock::new();
-    static FAILURE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let unavailable = || {
-        let nonce = FAILURE_NONCE.fetch_add(1, Ordering::Relaxed);
-        (
-            format!("runtime-identity-unavailable:{}:{nonce}", now_unix_ms()),
-            vec![PLUGIN_DISCOVERY_UNAVAILABLE_SENTINEL.to_string()],
-        )
-    };
+    let unavailable = unavailable_python_runtime_identity;
     let (python, pythonpath, cache_key, startup_files_digest) =
         compute_python_runtime_cache_key(spec);
     let cache = PYTHON_RUNTIME_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));

@@ -4,6 +4,10 @@
 
 - Add isolated `subk:` subfile caching (`src/runner/subfile_cache.rs`) for Rust `-k` test runs with whole-file `latest_by_file` isolation in `RootCache`, live watermark and `dep_hash` revalidation, explicit `Skipped` non-cacheability enforcement, and crate-level batch match guards.
 - Support `TCTX_PAUSE_RUST_BACKGROUND=idle_only` to defer speculative Rust background compilation and clippy to low-pressure idle windows without permanently disabling background warming.
+- Prevent queued cache-miss requests from hitting false `TEST_RESOURCE_BUSY` errors while another foreground run still owns the resource, coalesce matching Rust flights with Cargo-argument-aware keys, and exclude blocked waiters from active worker-budget accounting.
+- Keep Rust `#[cfg(test)]` helpers out of test-file discovery and quarantine only genuine Passed/Failed contradictions, so compile-error recovery can reach stable cache hits.
+- Make transient Python/Rust runtime probe failures deterministic so daemon restarts no longer generate a new cache partition on every transient probe timeout.
+- Isolate daemon-owned Cargo builds into a stable per-workspace `TCTX_HOME/cargo-targets` lane so direct Cargo sessions cannot force tctx children into repo-level target lock waits.
 - Prioritize `compiler-message` diagnostics and `stderr` over `compiler-artifact` JSON output on Cargo compilation failures, and emit `has_k_filter` / `cache_miss_reason` attribution fields in `metrics.jsonl`.
 - Exempt self-referential `node_modules/node_modules` symlinks from `dir_has_external_linked_node_modules` so monorepo frontend suites stay cacheable while external and broken symlinks remain fail-closed uncacheable.
 

@@ -1,5 +1,13 @@
 use super::*;
 
+fn outcomes_are_flaky(previous: TestOutcome, current: TestOutcome) -> bool {
+    matches!(
+        (previous, current),
+        (TestOutcome::Passed, TestOutcome::Failed)
+            | (TestOutcome::Failed, TestOutcome::Passed)
+    )
+}
+
 impl RootCache {
     pub fn new(root: PathBuf) -> Self {
         let default_policy = MemoryPolicy::default();
@@ -88,8 +96,9 @@ impl RootCache {
     }
 
     /// Reconciles local unflushed events onto a durable on-disk cache state.
-    /// 1. Always checks contradictory outcomes (`prev.is_green() != record.is_green()`) FIRST and
-    ///    records `Quarantine` even when a newer external invalidation occurred.
+    /// 1. Checks deterministic Passed/Failed contradictions FIRST and records `Quarantine` even
+    ///    when a newer external invalidation occurred. Compile/runtime setup `Error` results are
+    ///    transient and must not poison later verified passes at the same dependency hash.
     /// 2. Discards stale pre-invalidation `Upsert` events ONLY when a newer external `Reset` or
     ///    matching `InvalidateFile` (`seq > prev_wal_seq`) invalidated that test file, preserving
     ///    legitimate concurrent writes to unrelated files.
@@ -105,7 +114,7 @@ impl RootCache {
                     let key = Self::key(&record.test_file, &record.dep_hash);
                     let mut quarantine_key = None;
                     if let Some(prev) = durable.history_by_key.get(&key)
-                        && prev.outcome.is_green() != record.outcome.is_green()
+                        && outcomes_are_flaky(prev.outcome, record.outcome)
                         && durable.quarantined_keys.insert(key.clone())
                     {
                         quarantine_key = Some(key);
@@ -358,7 +367,7 @@ impl RootCache {
         let rec_bytes = record_estimated_bytes(&record);
         let key = Self::key(&record.test_file, &record.dep_hash);
         if let Some(existing) = self.history_by_key.get(&key)
-            && existing.outcome != record.outcome
+            && outcomes_are_flaky(existing.outcome, record.outcome)
         {
             if self.quarantined_keys.insert(key.clone()) {
                 current_bytes = current_bytes.saturating_add(key.len());

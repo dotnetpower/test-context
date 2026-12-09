@@ -128,7 +128,7 @@ impl CachedTestRecord {
 }
 
 pub(super) fn current_cache_schema() -> u32 {
-    7
+    8
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

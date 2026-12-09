@@ -93,6 +93,7 @@ pub fn run_command_with_timeout_tracked(
     active_pgids: Option<&Mutex<BTreeSet<i32>>>,
 ) -> Result<BoundedOutput> {
     let started = Instant::now();
+    crate::runner::finalize_cargo_exec_env(command);
     if command.get_envs().all(|(k, _)| k != "PATH")
         && let Some(aug_path) = crate::catalog::augmented_user_path()
     {

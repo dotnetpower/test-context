@@ -327,6 +327,15 @@ pub struct Service<'a> {
     name: &'a str,
 }
 
+#[cfg(test)]
+pub fn cfg_only_helper() {}
+
+#[cfg_attr(test, test)]
+fn test_conditional_unit() {}
+
+#[cfg_attr(feature = "async-tests", tokio::test)]
+async fn test_conditional_async() {}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn test_async_engine() {
@@ -352,7 +361,12 @@ mod tests {
     let parsed = parse_rust_source(src);
     assert_eq!(
         parsed.test_symbols,
-        vec!["test_async_engine".to_string(), "test_unit_case".to_string()]
+        vec![
+            "test_async_engine".to_string(),
+            "test_conditional_async".to_string(),
+            "test_conditional_unit".to_string(),
+            "test_unit_case".to_string(),
+        ]
     );
     assert!(parsed.rust_mods.contains(&RustModDecl {
         name: "engine".to_string(),

@@ -367,6 +367,10 @@ impl ManagedRoot {
         let mut cached_failed = 0usize;
         let mut uncached = 0usize;
         for (test_file, dep_hash) in &guard.graph.dep_hash_for_test {
+            if !Self::is_test_cacheable_in_graph(&guard, test_file) {
+                uncached += 1;
+                continue;
+            }
             match guard.cache.get_matching(test_file, dep_hash) {
                 Some(rec) if rec.outcome.is_green() => cached_passed += 1,
                 Some(_) => cached_failed += 1,
@@ -421,6 +425,7 @@ impl ManagedRoot {
         let graph_incomplete = Self::is_graph_incomplete(&guard);
         let discovery_budget_exceeded = guard.graph.discovery_budget_exceeded;
         let py_env_uncacheable = guard.py_env_uncacheable;
+        let rs_env_uncacheable = guard.rs_env_uncacheable;
         let fe_env_uncacheable = guard.fe_env_uncacheable;
         let required_watches_incomplete = guard.required_watches_incomplete;
         let inventory_incomplete = guard.inventory_incomplete;
@@ -434,6 +439,11 @@ impl ManagedRoot {
             .count();
         let background_deferred = guard.background_runs_deferred_load;
         let generation = guard.generation;
+        let environment_fingerprint = guard.graph.environment_hash.clone();
+        let non_python_environment_fingerprint =
+            guard.graph.non_python_environment_hash.clone();
+        let frontend_environment_fingerprint =
+            guard.graph.frontend_environment_hash.clone();
         let watch_events_drained = guard.watch_events_drained;
         let watcher_overflows_total = guard.watcher_overflows_total;
         let background_batches = guard.background_batches;
@@ -549,6 +559,11 @@ impl ManagedRoot {
             }),
         };
         let mut payload = payload;
+        payload["environment_fingerprint"] = serde_json::json!(environment_fingerprint);
+        payload["non_python_environment_fingerprint"] =
+            serde_json::json!(non_python_environment_fingerprint);
+        payload["frontend_environment_fingerprint"] =
+            serde_json::json!(frontend_environment_fingerprint);
         payload["zygote"] = zygote;
         payload["background_paused"] = serde_json::json!(background_paused);
         payload["background_pause_reason"] = serde_json::json!(background_pause_reason);
@@ -557,6 +572,7 @@ impl ManagedRoot {
         payload["graph_incomplete"] = serde_json::json!(graph_incomplete);
         payload["discovery_budget_exceeded"] = serde_json::json!(discovery_budget_exceeded);
         payload["py_env_uncacheable"] = serde_json::json!(py_env_uncacheable);
+        payload["rs_env_uncacheable"] = serde_json::json!(rs_env_uncacheable);
         payload["fe_env_uncacheable"] = serde_json::json!(fe_env_uncacheable);
         payload["required_watches_incomplete"] = serde_json::json!(required_watches_incomplete);
         payload["inventory_incomplete"] = serde_json::json!(inventory_incomplete);

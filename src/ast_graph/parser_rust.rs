@@ -1065,8 +1065,10 @@ pub(super) fn parse_rust_source_with_mode(
                         }
                     }
                     let last_ident = attr_idents.last().copied().unwrap_or("");
-                    if matches!(last_ident, "test" | "rstest" | "test_case")
-                        || (attr_idents.len() >= 2 && last_ident == "test")
+                    let is_plain_cfg_attribute =
+                        matches!(attr_idents.first().copied(), Some("cfg"));
+                    if !is_plain_cfg_attribute
+                        && matches!(last_ident, "test" | "rstest" | "test_case")
                     {
                         pending_test_attr = true;
                     }

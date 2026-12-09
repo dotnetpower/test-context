@@ -1052,6 +1052,42 @@ pub(super) fn has_enclosing_cargo_workspace(crate_root: &Path) -> bool {
     false
 }
 
+pub(super) fn enclosing_cargo_project_root(path: &Path) -> PathBuf {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut current = if canon.is_file() {
+        canon.parent().map(Path::to_path_buf).unwrap_or(canon)
+    } else {
+        canon
+    };
+    let mut nearest_manifest = None;
+
+    loop {
+        let manifest = current.join("Cargo.toml");
+        if manifest.is_file() {
+            nearest_manifest.get_or_insert_with(|| current.clone());
+            let workspace = parse_cargo_workspace_manifest(&current);
+            if workspace.has_workspace {
+                if let Some(rel) = path.canonicalize().ok().and_then(|p| {
+                    p.strip_prefix(&current).ok().map(Path::to_path_buf)
+                }) {
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    if !cargo_workspace_path_is_excluded(&rel, &workspace.exclude) {
+                        return current;
+                    }
+                } else {
+                    return current;
+                }
+            }
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent.to_path_buf();
+    }
+
+    nearest_manifest.unwrap_or(current)
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CargoManifestTargets {
     pub(super) pkg_name: Option<String>,

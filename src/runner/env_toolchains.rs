@@ -380,8 +380,10 @@ pub(super) fn non_python_environment_fingerprint_for_graph(
     environment_fingerprint_with_python(spec, false, graph)
 }
 
-pub(super) static RUSTC_TOOLCHAIN_CACHE: OnceLock<Mutex<BTreeMap<String, (Instant, String)>>> =
-    OnceLock::new();
+type RustToolchainCacheEntry = (Instant, String, bool);
+pub(super) static RUSTC_TOOLCHAIN_CACHE: OnceLock<
+    Mutex<BTreeMap<String, RustToolchainCacheEntry>>,
+> = OnceLock::new();
 
 pub(super) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -653,14 +655,18 @@ pub(super) fn rust_toolchain_dirs_for_graph(root: &Path, graph: Option<&Dependen
 /// Fingerprints the effective Rust toolchain (`rustc -vV`) for workspace root AND any nested
 /// crate directory defining its own `rust-toolchain[.toml]`, cached with stamp checks so
 /// `rustup update` immediately invalidates cached Rust passes.
-pub(super) fn rust_toolchain_fingerprint(dir: &Path) -> String {
+pub(super) fn unavailable_rust_toolchain_fingerprint(key: &str) -> String {
+    sha256_hex(format!("rustc-unavailable\0{key}").as_bytes())
+}
+
+fn rust_toolchain_fingerprint_and_availability(dir: &Path) -> (String, bool) {
     let (rustc_bin, key) = rust_toolchain_cache_key(dir);
     let cache = RUSTC_TOOLCHAIN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some((captured, val)) = guard.get(&key)
+        && let Some((captured, val, available)) = guard.get(&key)
         && captured.elapsed() < Duration::from_secs(300)
     {
-        return val.clone();
+        return (val.clone(), *available);
     }
     let mut cmd = Command::new(&rustc_bin);
     cmd.current_dir(dir)
@@ -673,23 +679,40 @@ pub(super) fn rust_toolchain_fingerprint(dir: &Path) -> String {
     )
     .ok()
     .filter(|o| o.status.success() && !o.timed_out)
-    .map(|o| sha256_hex(&o.stdout))
-    .unwrap_or_else(|| format!("rustc-unavailable:{}", now_unix_ms()));
+    .map(|o| sha256_hex(&o.stdout));
+    let available = raw_version.is_some();
     // Combine `rustc -vV` digest with `key` digest (which encodes resolved `RUSTC_WRAPPER` and
     // `RUSTC_WORKSPACE_WRAPPER` executable stamps!) so in-place wrapper edits invalidate caches.
-    let version = sha256_hex(format!("{raw_version}\0{key}").as_bytes());
+    let version = match raw_version {
+        Some(raw_version) => sha256_hex(format!("{raw_version}\0{key}").as_bytes()),
+        None => unavailable_rust_toolchain_fingerprint(&key),
+    };
     if let Ok(mut guard) = cache.lock() {
         // Bound cache at 2048 entries (pruning expired entries first) so large multi-crate
         // workspaces never thrash `rustc -vV` probes on every request.
         if guard.len() >= 2048 {
-            guard.retain(|_, (captured, _)| captured.elapsed() < Duration::from_secs(300));
+            guard.retain(|_, (captured, _, _)| captured.elapsed() < Duration::from_secs(300));
             if guard.len() >= 2048 {
                 guard.clear();
             }
         }
-        guard.insert(key, (Instant::now(), version.clone()));
+        guard.insert(key, (Instant::now(), version.clone(), available));
     }
-    version
+    (version, available)
+}
+
+pub(super) fn rust_toolchain_fingerprint(dir: &Path) -> String {
+    rust_toolchain_fingerprint_and_availability(dir).0
+}
+
+pub(super) fn rust_env_is_uncacheable_for_dir(dir: &Path) -> bool {
+    !rust_toolchain_fingerprint_and_availability(dir).1
+}
+
+pub(super) fn rust_env_is_uncacheable(spec: &Spec, graph: Option<&DependencyGraph>) -> bool {
+    rust_toolchain_dirs_for_graph(&spec.root, graph)
+        .iter()
+        .any(|dir| rust_env_is_uncacheable_for_dir(dir))
 }
 
 /// Fingerprints an external runtime binary (`node` or `go`) in an optional working directory

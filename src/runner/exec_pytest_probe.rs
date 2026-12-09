@@ -976,6 +976,7 @@ pub(super) fn run_direct_pytest_with_resource_retry<'a>(
     active_pgid: &AtomicI32,
     active_pgids: &Mutex<BTreeSet<i32>>,
     fg_guard: &mut Option<ForegroundResourceGuard<'a>>,
+    fg_execution_guard: &mut ForegroundRunGuard<'static>,
     scoped_cancelled: &AtomicBool,
 ) -> Result<DirectPytestRunOutput> {
     for attempt in 0..2 {
@@ -1027,6 +1028,8 @@ pub(super) fn run_direct_pytest_with_resource_retry<'a>(
             &missing_markers,
             fg_guard,
             true,
+            fg_execution_guard,
+            timeout,
             scoped_cancelled,
         )?;
         if scoped_cancelled.load(Ordering::Acquire) {
@@ -1070,6 +1073,8 @@ pub(super) fn reserve_combined_pytest_resources<'a>(
     markers: &BTreeSet<String>,
     fg_guard: &mut Option<ForegroundResourceGuard<'a>>,
     include_serial_guard: bool,
+    fg_execution_guard: &mut ForegroundRunGuard<'static>,
+    owner_timeout: Duration,
     scoped_cancelled: &AtomicBool,
 ) -> Result<()> {
     let existing: BTreeSet<String> = fg_guard
@@ -1093,12 +1098,15 @@ pub(super) fn reserve_combined_pytest_resources<'a>(
     // Release any partial reservation before waiting for the complete set!
     *fg_guard = None;
     let mut guard = root.lock_state();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let wait_secs = crate::pressure::configured_resource_wait_secs()
+        .unwrap_or_else(|| owner_timeout.as_secs().max(5));
+    let resource_deadline = resource_wait_deadline(wait_secs);
+    fg_execution_guard.pause();
     while (!combined.is_disjoint(&guard.background_resources)
         || combined
             .iter()
             .any(|r| guard.foreground_resources.contains_key(r)))
-        && Instant::now() < deadline
+        && !resource_wait_expired(&resource_deadline)
         && !scoped_cancelled.load(Ordering::Acquire)
     {
         guard = root.wait_state_timeout(guard, Duration::from_millis(50));
@@ -1123,6 +1131,7 @@ pub(super) fn reserve_combined_pytest_resources<'a>(
     for r in &combined {
         *guard.foreground_resources.entry(r.clone()).or_insert(0) += 1;
     }
+    fg_execution_guard.resume();
     *fg_guard = Some(ForegroundResourceGuard {
         root,
         keys: combined.into_iter().collect(),

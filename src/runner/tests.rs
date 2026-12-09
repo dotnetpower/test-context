@@ -277,7 +277,7 @@ fn background_policy_requires_module_opt_in_and_denies_live_markers() {
 }
 
 #[test]
-fn unavailable_python_identity_never_reuses_a_cache_partition() {
+fn unavailable_python_identity_uses_a_stable_but_uncacheable_partition() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
@@ -297,7 +297,12 @@ fn unavailable_python_identity_never_reuses_a_cache_partition() {
     };
     let first = environment_fingerprint(&spec);
     let second = environment_fingerprint(&spec);
-    assert_ne!(first, second);
+    assert_eq!(first, second);
+    let (identity, plugins) = python_runtime_identity(&spec);
+    assert!(identity.contains(PY_ENV_UNCACHEABLE_SENTINEL));
+    assert!(plugins
+        .iter()
+        .any(|plugin| plugin == PLUGIN_DISCOVERY_UNAVAILABLE_SENTINEL));
 }
 
 #[test]
@@ -311,6 +316,132 @@ fn resource_keys_are_derived_from_module_markers() {
     let keys = test_resource_keys(&graph, "test_db.py");
     assert!(keys.contains("postgres"));
     assert!(keys.contains("serial"));
+}
+
+#[test]
+fn foreground_run_wait_pause_does_not_hold_an_active_slot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = AtomicUsize::new(0);
+    let mut guard = ForegroundRunGuard::enter_for_test(&counter);
+    assert_eq!(counter.load(Ordering::Acquire), 1);
+
+    guard.pause();
+    guard.pause();
+    assert_eq!(counter.load(Ordering::Acquire), 0);
+
+    guard.resume();
+    guard.resume();
+    assert_eq!(counter.load(Ordering::Acquire), 1);
+
+    drop(guard);
+    assert_eq!(counter.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn unavailable_runtime_fingerprints_are_restart_stable() {
+    assert_eq!(
+        unavailable_python_runtime_identity(),
+        unavailable_python_runtime_identity()
+    );
+    assert_eq!(
+        unavailable_rust_toolchain_fingerprint("stable-cache-key"),
+        unavailable_rust_toolchain_fingerprint("stable-cache-key")
+    );
+}
+
+#[test]
+fn cargo_target_lane_is_stable_across_workspace_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("ws");
+    std::fs::create_dir_all(root.join("crates/a/src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/a\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    let state = temp.path().join("state");
+    assert_eq!(
+        cargo_target_lane_for_project(
+            &state,
+            &crate::runner::cargo_toml::enclosing_cargo_project_root(&root.join("crates/a")),
+        ),
+        cargo_target_lane_for_project(
+            &state,
+            &crate::runner::cargo_toml::enclosing_cargo_project_root(&root),
+        )
+    );
+
+    let external = temp.path().join("external");
+    std::fs::create_dir_all(external.join("src")).unwrap();
+    std::fs::write(
+        external.join("Cargo.toml"),
+        "[package]\nname = \"external\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let mut command = Command::new("cargo");
+    command.current_dir(&root);
+    command.args([
+        "test",
+        "--manifest-path",
+        external.join("Cargo.toml").to_str().unwrap(),
+    ]);
+    assert_eq!(
+        cargo_project_root_for_command(&command),
+        Some(external.clone())
+    );
+
+    let mut short_manifest_command = Command::new("cargo");
+    short_manifest_command.current_dir(&root);
+    short_manifest_command.args([
+        "test",
+        "-m",
+        external.join("Cargo.toml").to_str().unwrap(),
+    ]);
+    assert_eq!(
+        cargo_project_root_for_command(&short_manifest_command),
+        Some(external.clone())
+    );
+
+    let explicit_target = root.join("explicit-target");
+    let mut target_command = Command::new("cargo");
+    target_command.current_dir(&root);
+    target_command.args(["test", "--target-dir", "explicit-target"]);
+    assert_eq!(
+        cargo_target_dir_arg(&target_command),
+        Some(PathBuf::from("explicit-target"))
+    );
+    assert_eq!(target_command.get_current_dir().unwrap().join("explicit-target"), explicit_target);
+}
+
+#[test]
+fn resource_waits_always_have_finite_owner_deadlines() {
+    let deadline = resource_wait_deadline(60);
+    assert!(!resource_wait_expired(&deadline));
+}
+
+#[test]
+fn rust_singleflight_key_includes_cargo_argument_partition() {
+    use crate::runner::orchestrator::request_flight_key;
+
+    let base = "dep-hash";
+    let default_key = request_flight_key("src/lib.rs", base, None);
+    let all_features =
+        request_flight_key("src/lib.rs", base, Some("features=1\nall_features=1\n"));
+    let release = request_flight_key("src/lib.rs", base, Some("release=1\n"));
+
+    assert_ne!(default_key, all_features);
+    assert_ne!(all_features, release);
+    assert_eq!(
+        request_flight_key("src/lib.rs", base, Some("")),
+        default_key
+    );
 }
 
 #[test]
@@ -1706,6 +1837,13 @@ fn crate_fingerprint_and_resource_keys_isolate_unrelated_and_excluded_crates() {
         assert!(member_keys.contains("cargo_build"));
         assert!(excluded_keys.contains("cargo_build:tools/ext"));
         assert!(!excluded_keys.contains("cargo_build"));
+
+        guard.rs_env_uncacheable = true;
+        assert!(!ManagedRoot::is_test_cacheable_in_graph(
+            &guard,
+            "crates/a/src/lib.rs"
+        ));
+        guard.rs_env_uncacheable = false;
     }
     managed.shutdown();
 }

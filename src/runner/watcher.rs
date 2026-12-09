@@ -100,6 +100,9 @@ impl ManagedRoot {
         if guard.py_env_uncacheable && test_file.ends_with(".py") {
             return false;
         }
+        if guard.rs_env_uncacheable && test_file.ends_with(".rs") {
+            return false;
+        }
         if let Some(node) = guard.graph.files.get(test_file)
             && node
                 .parsed
@@ -1441,6 +1444,11 @@ impl ManagedRoot {
         let mut guard = self.lock_state();
         let state = &mut *guard;
         let now = Instant::now();
+        if scope.rust {
+            state.rs_env_uncacheable = rs_tc_dirs
+                .iter()
+                .any(|dir| rust_env_is_uncacheable_for_dir(dir));
+        }
         if let Some(has_ext) = has_ext_now {
             state.had_external_cargo_cfg = has_ext;
         }

@@ -827,37 +827,35 @@ pub const fn adaptive_global_bg_limit(level: PressureLevel) -> usize {
 
 #[must_use]
 pub const fn compute_resource_wait_secs(
-    level: PressureLevel,
+    _level: PressureLevel,
     is_cargo_build: bool,
-    base_timeout_secs: u64,
+    owner_timeout_secs: u64,
 ) -> u64 {
     if !is_cargo_build {
         return 30;
     }
-    let desired: u64 = match level {
-        PressureLevel::Normal => 120,
-        PressureLevel::Elevated => 150,
-        PressureLevel::High | PressureLevel::Critical => 180,
-    };
-    let cap = if base_timeout_secs > 30 {
-        base_timeout_secs
+    // A blocked request consumes no Cargo worker and may only outlive its owner if this timeout is
+    // longer than the owner's configured compile timeout. Pressure affects worker counts, not the
+    // validity of an existing foreground reservation.
+    if owner_timeout_secs > 30 {
+        owner_timeout_secs
     } else {
         30
-    };
-    if desired < cap { desired } else { cap }
+    }
+}
+
+#[must_use]
+pub fn configured_resource_wait_secs() -> Option<u64> {
+    std::env::var("TCTX_RESOURCE_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| (5..=600).contains(&s))
 }
 
 #[must_use]
 pub fn effective_resource_wait_secs(is_cargo_build: bool, base_timeout_secs: u64) -> u64 {
-    if let Some(configured) = std::env::var("TCTX_RESOURCE_WAIT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| (5..=600).contains(&s))
-    {
+    if let Some(configured) = configured_resource_wait_secs() {
         return configured;
-    }
-    if !adaptive_enabled() {
-        return 30;
     }
     compute_resource_wait_secs(current_pressure_level(), is_cargo_build, base_timeout_secs)
 }
@@ -962,11 +960,7 @@ pub fn current_snapshot(
         } else {
             300
         },
-        resource_wait_cargo_secs: if enabled {
-            compute_resource_wait_secs(level, true, base_timeout_secs)
-        } else {
-            30
-        },
+        resource_wait_cargo_secs: compute_resource_wait_secs(level, true, base_timeout_secs),
         background_allowed: bg_allowed,
     }
 }
@@ -1129,8 +1123,9 @@ mod tests {
         assert!(allow_background_execution(PressureLevel::Critical, 150.0, 200, 0, false));
 
         assert_eq!(compute_resource_wait_secs(PressureLevel::Normal, false, 300), 30);
-        assert_eq!(compute_resource_wait_secs(PressureLevel::Normal, true, 300), 120);
-        assert_eq!(compute_resource_wait_secs(PressureLevel::High, true, 300), 180);
+        assert_eq!(compute_resource_wait_secs(PressureLevel::Normal, true, 300), 300);
+        assert_eq!(compute_resource_wait_secs(PressureLevel::Elevated, true, 600), 600);
+        assert_eq!(compute_resource_wait_secs(PressureLevel::High, true, 300), 300);
         assert_eq!(compute_resource_wait_secs(PressureLevel::High, true, 90), 90);
 
         assert_eq!(compute_edit_quiescence_ms(PressureLevel::Normal, 0), 0);

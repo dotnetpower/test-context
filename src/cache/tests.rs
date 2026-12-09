@@ -54,6 +54,25 @@ fn quarantines_flaky_same_hash_and_never_caches_all_skipped_file() {
             .get_matching("tests/test_one.py", "skip-hash")
             .is_none()
     );
+
+    let mut compile_error = record(TestOutcome::Error);
+    compile_error.test_file = "tests/test_compile.py".to_string();
+    compile_error.dep_hash = "compile-retry-hash".to_string();
+    compile_error.failed_nodeids = vec!["compile:tests/test_one.py".to_string()];
+    cache.insert(compile_error, &policy);
+    let mut recovered = record(TestOutcome::Passed);
+    recovered.test_file = "tests/test_compile.py".to_string();
+    recovered.dep_hash = "compile-retry-hash".to_string();
+    cache.insert(recovered, &policy);
+    assert!(
+        !cache.is_flaky_test_file("tests/test_compile.py"),
+        "a transient compile error followed by a pass must not quarantine the same hash"
+    );
+    assert!(
+        cache
+            .get_matching("tests/test_compile.py", "compile-retry-hash")
+            .is_some_and(|rec| rec.outcome == TestOutcome::Passed)
+    );
 }
 
 static TEST_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();

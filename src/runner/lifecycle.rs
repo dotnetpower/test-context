@@ -60,12 +60,20 @@ impl ManagedRoot {
                 &record.dynamic_dependencies,
             );
         }
-        graph.environment_hash = environment_fingerprint_for_graph(&spec, &graph);
-        graph.non_python_environment_hash =
+        let next_environment_hash = environment_fingerprint_for_graph(&spec, &graph);
+        let next_non_python_environment_hash =
             non_python_environment_fingerprint_for_graph(&spec, Some(&graph));
-        graph.frontend_environment_hash =
+        let next_frontend_environment_hash =
             frontend_environment_fingerprint_for_graph(&spec, Some(&graph));
-        let save_snapshot = !graph.has_persisted_edges();
+        let environment_changed = graph.environment_hash != next_environment_hash
+            || graph.non_python_environment_hash != next_non_python_environment_hash
+            || graph.frontend_environment_hash != next_frontend_environment_hash;
+        graph.apply_all_environment_hashes(
+            next_environment_hash,
+            next_non_python_environment_hash,
+            next_frontend_environment_hash,
+        );
+        let save_snapshot = environment_changed || !graph.has_persisted_edges();
         graph.recompute_edges_or_reuse_persisted();
         let ast_save_handle = if save_snapshot {
             let root_for_snap = workspace.root.clone();
@@ -187,6 +195,7 @@ impl ManagedRoot {
         let initial_fe_uncacheable =
             frontend_env_is_uncacheable(&spec, Some(&graph), Some(&workspace));
         let initial_py_uncacheable = python_env_is_uncacheable(&spec, &graph);
+        let initial_rs_uncacheable = rust_env_is_uncacheable(&spec, Some(&graph));
         let init_now = Instant::now();
         let state = RootState {
             spec: spec.clone(),
@@ -231,6 +240,7 @@ impl ManagedRoot {
             gitignore_stamp: initial_gitignore_stamp,
             fe_env_uncacheable: initial_fe_uncacheable,
             py_env_uncacheable: initial_py_uncacheable,
+            rs_env_uncacheable: initial_rs_uncacheable,
         };
 
         let (fs_tx, fs_rx) = sync_channel(4096);

@@ -242,18 +242,57 @@ pub fn active_foreground_runs() -> usize {
     ACTIVE_FOREGROUND_RUNS.load(Ordering::Acquire)
 }
 
-pub(super) struct ForegroundRunGuard;
+pub(super) struct ForegroundRunGuard<'a> {
+    counter: &'a std::sync::atomic::AtomicUsize,
+    active: bool,
+}
 
-impl ForegroundRunGuard {
+impl ForegroundRunGuard<'static> {
     pub(super) fn enter() -> Self {
-        ACTIVE_FOREGROUND_RUNS.fetch_add(1, Ordering::AcqRel);
-        Self
+        Self::enter_with(&ACTIVE_FOREGROUND_RUNS)
     }
 }
 
-impl Drop for ForegroundRunGuard {
+impl<'a> ForegroundRunGuard<'a> {
+    fn enter_with(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter,
+            active: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn enter_for_test(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        Self::enter_with(counter)
+    }
+
+    pub(super) fn pause(&mut self) {
+        if self.active {
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+            self.active = false;
+        }
+    }
+
+    pub(super) fn resume(&mut self) {
+        if !self.active {
+            self.counter.fetch_add(1, Ordering::AcqRel);
+            self.active = true;
+        }
+    }
+}
+
+pub(super) fn resource_wait_deadline(wait_secs: u64) -> Instant {
+    Instant::now() + Duration::from_secs(wait_secs)
+}
+
+pub(super) fn resource_wait_expired(deadline: &Instant) -> bool {
+    Instant::now() >= *deadline
+}
+
+impl Drop for ForegroundRunGuard<'_> {
     fn drop(&mut self) {
-        ACTIVE_FOREGROUND_RUNS.fetch_sub(1, Ordering::AcqRel);
+        self.pause();
     }
 }
 
@@ -578,6 +617,9 @@ pub(super) struct RootState {
     /// True when Python editable plugin/package discovery hit symlinks, read errors, or scan caps:
     /// execute uncached without embedding timestamps in `dep_hash`.
     pub(super) py_env_uncacheable: bool,
+    /// True when the effective Rust toolchain could not be probed within its bounded timeout:
+    /// execute uncached while still keeping the diagnostic fingerprint deterministic.
+    pub(super) rs_env_uncacheable: bool,
 }
 
 pub struct RootLease {
