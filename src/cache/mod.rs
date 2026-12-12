@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 
+mod cargo_targets_gc;
 mod types;
 mod wal;
 mod store;
@@ -21,6 +22,10 @@ mod tests;
 use types::*;
 use wal::*;
 
+pub use cargo_targets_gc::{
+    configured_cargo_target_idle_age, configured_cargo_target_stale_lane_age,
+    configured_cargo_targets_max_bytes, gc_cargo_targets_dir, record_cargo_target_lane_origin,
+};
 pub use types::{TestOutcome, CachedNodeResult, ExternalModuleStamp, CachedTestRecord, InvocationPattern, RootCache};
 pub use wal::{PendingWalFlush, WalFlushOutcome};
 pub use store::{gc_cache_dir, now_unix_ms};

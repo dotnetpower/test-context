@@ -234,7 +234,14 @@ fn end_to_end_ast_graph_background_cache_and_delta_pytest() {
         Some(&repo),
     )
     .unwrap();
-    assert_eq!(mcp_tools["result"]["tools"].as_array().unwrap().len(), 7);
+    let mcp_tool_names: Vec<&str> = mcp_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(mcp_tool_names.len(), 8);
+    assert!(mcp_tool_names.contains(&"test_ruff"));
 
     let unregistered_cwd = temp.path().join("unregistered-home");
     std::fs::create_dir_all(&unregistered_cwd).unwrap();

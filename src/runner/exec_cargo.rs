@@ -1979,12 +1979,15 @@ pub(super) fn execute_cargo_test_batch(
             .min(direct_parallel_tasks.len());
         let chunk_size = direct_parallel_tasks.len().div_ceil(workers).max(1);
         let ignore_flag = mark_expr.is_some_and(|m| m == "ignore" || m == "ignored");
+        let active_lane = crate::runner::cargo_lanes::current_cargo_lane();
         let chunk_results: Vec<Result<Vec<(CachedTestRecord, String)>>> =
             std::thread::scope(|scope| {
                 let handles: Vec<_> = direct_parallel_tasks
                     .chunks(chunk_size)
                     .map(|chunk| {
                         scope.spawn(move || -> Result<Vec<(CachedTestRecord, String)>> {
+                            let _lane_guard =
+                                crate::runner::cargo_lanes::CargoLaneGuard::enter(active_lane);
                             let mut local_out = Vec::with_capacity(chunk.len());
                             for (
                                 test_file,
@@ -3580,12 +3583,15 @@ pub(super) fn execute_cargo_test_batch(
             }
         } else {
             let run_one_job_ref = &run_one_job;
+            let active_lane = crate::runner::cargo_lanes::current_cargo_lane();
             let chunk_results: Vec<Result<Vec<(CachedTestRecord, String)>>> =
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = pending_direct_jobs
                         .chunks(chunk_size)
                         .map(|chunk| {
                             scope.spawn(move || -> Result<Vec<(CachedTestRecord, String)>> {
+                                let _lane_guard =
+                                    crate::runner::cargo_lanes::CargoLaneGuard::enter(active_lane);
                                 let mut out = Vec::with_capacity(chunk.len());
                                 for job in chunk {
                                     out.push(run_one_job_ref(job)?);

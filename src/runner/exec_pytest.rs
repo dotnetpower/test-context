@@ -224,6 +224,7 @@ pub(super) fn execute_pytest_batch(
     if !rs_targets.is_empty() || !fe_targets.is_empty() {
         let mut combined_records = Vec::new();
         let mut combined_outputs = Vec::new();
+        let active_lane = crate::runner::cargo_lanes::current_cargo_lane();
         let (rs_res, fe_res, py_res) = std::thread::scope(|scope| {
             let rs_handle = if !rs_targets.is_empty() {
                 let rs_hashes: BTreeMap<String, String> = dep_hashes
@@ -237,6 +238,7 @@ pub(super) fn execute_pytest_batch(
                     extra_args.to_vec()
                 };
                 Some(scope.spawn(move || {
+                    let _lane_guard = crate::runner::cargo_lanes::CargoLaneGuard::enter(active_lane);
                     execute_cargo_test_batch(
                         spec,
                         &rs_targets,

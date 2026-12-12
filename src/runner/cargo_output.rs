@@ -615,10 +615,37 @@ pub(crate) fn finalize_cargo_exec_env(cmd: &mut Command) {
     let Some(project_root) = cargo_project_root_for_command(cmd) else {
         return;
     };
-    cmd.env(
-        "CARGO_TARGET_DIR",
-        cargo_target_lane_for_project(&state_dir, &project_root),
+    let lane_idx = crate::runner::cargo_lanes::current_cargo_lane().unwrap_or(0);
+    let mut use_sccache = false;
+    if lane_idx > 0 {
+        let caller_set_wrapper = std::env::var_os("RUSTC_WRAPPER").is_some()
+            || cmd
+                .get_envs()
+                .any(|(key, value)| key == "RUSTC_WRAPPER" && value.is_some());
+        if !caller_set_wrapper
+            && let Some(sccache_bin) = crate::runner::cargo_lanes::sccache_ready_binary()
+        {
+            cmd.env("RUSTC_WRAPPER", sccache_bin);
+            use_sccache = true;
+        }
+        // Overflow lanes always keep `CARGO_INCREMENTAL=0` in their dedicated lane directory so
+        // sccache hits stay 100% cacheable and incremental blobs never bloat disk.
+        let caller_set_inc = std::env::var_os("CARGO_INCREMENTAL").is_some()
+            || cmd
+                .get_envs()
+                .any(|(key, value)| key == "CARGO_INCREMENTAL" && value.is_some());
+        if !caller_set_inc {
+            cmd.env("CARGO_INCREMENTAL", "0");
+        }
+    }
+    let lane_dir = crate::runner::cargo_lanes::cargo_target_dir_for_lane(
+        &state_dir,
+        &project_root,
+        lane_idx,
+        use_sccache,
     );
+    crate::cache::record_cargo_target_lane_origin(&lane_dir, &project_root);
+    cmd.env("CARGO_TARGET_DIR", lane_dir);
 }
 
 pub(super) fn apply_cargo_exec_env(cmd: &mut Command, source_label: &str) {

@@ -16,6 +16,52 @@ pub(super) fn effective_subfile_k_dep_hash(
     )
 }
 
+pub(super) fn try_match_whole_file_cache_for_rust_k(
+    whole_rec: &CachedTestRecord,
+    k_pat: &str,
+) -> Option<FileRunSummary> {
+    let trimmed = k_pat.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+        || !whole_rec.test_file.ends_with(".rs")
+        || whole_rec.outcome != TestOutcome::Passed
+        || whole_rec.failed > 0
+        || whole_rec.errors > 0
+        || whole_rec.skipped > 0
+        || !whole_rec.dynamic_dependencies_complete
+        || whole_rec.node_results.is_empty()
+    {
+        return None;
+    }
+    let mut matched = 0usize;
+    let mut matched_duration_ms = 0u64;
+    for (name, node) in &whole_rec.node_results {
+        if name.contains(trimmed) || node.nodeid.contains(trimmed) {
+            if node.outcome != TestOutcome::Passed {
+                return None;
+            }
+            matched += 1;
+            matched_duration_ms = matched_duration_ms.saturating_add(node.duration_ms);
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(FileRunSummary {
+        test_file: whole_rec.test_file.clone(),
+        dep_hash: whole_rec.dep_hash.clone(),
+        outcome: TestOutcome::Passed,
+        source: format!("cached_whole_for_k({})", whole_rec.source),
+        passed: matched,
+        failed: 0,
+        skipped: 0,
+        errors: 0,
+        duration_ms: matched_duration_ms.max(whole_rec.duration_ms).max(1),
+        failed_nodeids: Vec::new(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_lookup_rust_subfile_k_cache(
     guard: &RootState,
@@ -28,35 +74,42 @@ pub(super) fn try_lookup_rust_subfile_k_cache(
     cached_failure_outputs: &mut Vec<String>,
 ) -> Option<FileRunSummary> {
     let subk_hash = effective_subfile_k_dep_hash(dep_hash, k_pat);
-    let rec = guard.cache.get_matching(tf, &subk_hash)?;
-    if !rec.dynamic_dependencies_complete || (!rec.outcome.is_green() && rerun_failed) {
-        return None;
-    }
-    *saved_ms = saved_ms.saturating_add(rec.duration_ms.max(1));
-    if !rec.outcome.is_green() {
-        if let Some(code) = rec.exit_code
-            && code != 0
-        {
-            observed_runner_exit_code.get_or_insert(code);
-        } else {
-            observed_runner_exit_code.get_or_insert(101);
+    if let Some(rec) = guard.cache.get_matching(tf, &subk_hash) {
+        if !rec.dynamic_dependencies_complete || (!rec.outcome.is_green() && rerun_failed) {
+            return None;
         }
-        if !rec.output_snippet.trim().is_empty() {
-            cached_failure_outputs.push(rec.output_snippet.clone());
+        *saved_ms = saved_ms.saturating_add(rec.duration_ms.max(1));
+        if !rec.outcome.is_green() {
+            if let Some(code) = rec.exit_code
+                && code != 0
+            {
+                observed_runner_exit_code.get_or_insert(code);
+            } else {
+                observed_runner_exit_code.get_or_insert(101);
+            }
+            if !rec.output_snippet.trim().is_empty() {
+                cached_failure_outputs.push(rec.output_snippet.clone());
+            }
         }
+        return Some(FileRunSummary {
+            test_file: tf.to_string(),
+            dep_hash: rec.dep_hash.clone(),
+            outcome: rec.outcome,
+            source: format!("cached_subfile_k({})", rec.source),
+            passed: rec.passed,
+            failed: rec.failed,
+            skipped: rec.skipped,
+            errors: rec.errors,
+            duration_ms: rec.duration_ms.max(1),
+            failed_nodeids: rec.failed_nodeids.clone(),
+        });
     }
-    Some(FileRunSummary {
-        test_file: tf.to_string(),
-        dep_hash: rec.dep_hash.clone(),
-        outcome: rec.outcome,
-        source: format!("cached_subfile_k({})", rec.source),
-        passed: rec.passed,
-        failed: rec.failed,
-        skipped: rec.skipped,
-        errors: rec.errors,
-        duration_ms: rec.duration_ms.max(1),
-        failed_nodeids: rec.failed_nodeids.clone(),
-    })
+    // Reuse a verified clean whole-file pass at the exact current `dep_hash` when `node_results`
+    // proves >= 1 matching test already passed, eliminating cold `-k` cache misses (`subfile_k_cold`).
+    let whole_rec = guard.cache.get_matching(tf, dep_hash)?;
+    let summary = try_match_whole_file_cache_for_rust_k(whole_rec, k_pat)?;
+    *saved_ms = saved_ms.saturating_add(summary.duration_ms.max(1));
+    Some(summary)
 }
 
 pub(super) fn expected_live_summary_dep_hash(
@@ -241,6 +294,60 @@ mod tests {
             should_store_rust_subfile_k(&req, &zero_passed, &empty, &empty, true, true),
             Some("target_fn".to_string()),
             "crate-level -k batch with >=1 real match may cache non-skipped 0-test sibling under subk:"
+        );
+    }
+
+    #[test]
+    fn whole_file_pass_reuses_node_results_for_rust_k_filter_safely() {
+        let mut whole = sample_record("src/lib.rs", "whole-dep-hash");
+        whole.node_results.insert(
+            "auth::tests::token_refresh_ok".to_string(),
+            CachedNodeResult {
+                nodeid: "auth::tests::token_refresh_ok".to_string(),
+                outcome: TestOutcome::Passed,
+                duration_ms: 12,
+                output_snippet: String::new(),
+            },
+        );
+        whole.node_results.insert(
+            "auth::tests::token_expiry_rejected".to_string(),
+            CachedNodeResult {
+                nodeid: "auth::tests::token_expiry_rejected".to_string(),
+                outcome: TestOutcome::Passed,
+                duration_ms: 9,
+                output_snippet: String::new(),
+            },
+        );
+        whole.node_results.insert(
+            "cache::tests::evict_lru".to_string(),
+            CachedNodeResult {
+                nodeid: "cache::tests::evict_lru".to_string(),
+                outcome: TestOutcome::Passed,
+                duration_ms: 5,
+                output_snippet: String::new(),
+            },
+        );
+
+        let hit = try_match_whole_file_cache_for_rust_k(&whole, "token_").expect("matching -k must hit");
+        assert_eq!(hit.outcome, TestOutcome::Passed);
+        assert_eq!(hit.passed, 2);
+        assert_eq!(hit.dep_hash, "whole-dep-hash");
+        assert!(hit.source.starts_with("cached_whole_for_k("));
+
+        assert!(
+            try_match_whole_file_cache_for_rust_k(&whole, "nonexistent_test").is_none(),
+            "zero-match -k must never fabricate a cache hit"
+        );
+        assert!(
+            try_match_whole_file_cache_for_rust_k(&whole, "token_ expiry").is_none(),
+            "multi-token -k expressions must fall back to cargo"
+        );
+
+        let mut with_skip = whole.clone();
+        with_skip.skipped = 1;
+        assert!(
+            try_match_whole_file_cache_for_rust_k(&with_skip, "token_").is_none(),
+            "whole-file record with skipped tests must not serve -k hits"
         );
     }
 }

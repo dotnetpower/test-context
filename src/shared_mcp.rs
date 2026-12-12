@@ -1431,7 +1431,7 @@ pub fn normalize_mcp_arguments(name: &str, arguments: &mut Value) {
                 obj.insert("pytest_args".into(), json!(args_alias));
             }
         }
-        "test_affected" | "test_invalidate" => {
+        "test_affected" | "test_invalidate" | "test_ruff" => {
             let existing = obj
                 .get("files")
                 .map(extract_string_list)

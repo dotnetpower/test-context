@@ -52,7 +52,7 @@ pub fn authorize(root: &Path, allow: bool) -> Result<Value> {
     Ok(json!({"root": root, "allow_worktrees": allow}))
 }
 
-pub fn prune(apply: bool) -> Result<Value> {
+pub fn prune_cache_only(apply: bool) -> Result<Value> {
     let mut specs = catalog::load()?;
     let missing = catalog::missing_managed_roots(&specs)?;
     if apply && !missing.is_empty() {
@@ -70,6 +70,35 @@ pub fn prune(apply: bool) -> Result<Value> {
         "applied": apply,
         "pruned_roots": missing,
         "cache_gc": cache_gc,
+    }))
+}
+
+pub fn prune(apply: bool) -> Result<Value> {
+    let mut specs = catalog::load()?;
+    let missing = catalog::missing_managed_roots(&specs)?;
+    if apply && !missing.is_empty() {
+        catalog::mutate(|entries| {
+            entries.retain(|spec| !missing.contains(&spec.root));
+            Ok(())
+        })?;
+        specs.retain(|spec| !missing.contains(&spec.root));
+    } else if !apply {
+        specs.retain(|spec| !missing.contains(&spec.root));
+    }
+    let active_roots: Vec<PathBuf> = specs.into_iter().map(|s| s.root).collect();
+    let cache_gc = crate::cache::gc_cache_dir(&active_roots, Duration::from_secs(300), apply)?;
+    let cargo_targets_gc = crate::cache::gc_cargo_targets_dir(
+        &active_roots,
+        crate::cache::configured_cargo_target_idle_age(),
+        crate::cache::configured_cargo_target_stale_lane_age(),
+        crate::cache::configured_cargo_targets_max_bytes(),
+        apply,
+    )?;
+    Ok(json!({
+        "applied": apply,
+        "pruned_roots": missing,
+        "cache_gc": cache_gc,
+        "cargo_targets_gc": cargo_targets_gc,
     }))
 }
 

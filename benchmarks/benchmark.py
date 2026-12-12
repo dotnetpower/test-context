@@ -2,12 +2,10 @@
 """Paired pytest efficacy benchmark on AKS Store Demo (src/ai-service); never touches the user's shared daemon."""
 
 import argparse
-from contextlib import contextmanager
 import csv
 import hashlib
 import json
 import os
-from pathlib import Path
 import random
 import shutil
 import socket
@@ -16,7 +14,9 @@ import subprocess
 import sys
 import tempfile
 import time
-
+from contextlib import contextmanager
+from functools import partial
+from pathlib import Path
 
 REPOSITORY = "https://github.com/dotnetpower/aks-store-demo.git"
 KINDS = ("warm_suite", "bg_speculative", "merkle_revert", "leaf_delta", "affected_graph")
@@ -31,7 +31,9 @@ LABELS = (
 
 
 def command(argv, *, cwd=None, env=None):
-    result = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, timeout=120)
+    result = subprocess.run(
+        argv, cwd=cwd, env=env, capture_output=True, timeout=120, check=False
+    )
     if result.returncode != 0:
         raise RuntimeError(
             f"{Path(argv[0]).name} failed ({result.returncode}): "
@@ -40,19 +42,41 @@ def command(argv, *, cwd=None, env=None):
     return result.stdout
 
 
-def source_tree_digest(root: Path) -> str:
+def source_tree_digest(root: Path, revision: str | None = None) -> str:
     digest = hashlib.sha256()
-    files = [root / "Cargo.toml", root / "Cargo.lock"]
-    files.extend(
-        sorted(
-            p
-            for p in (root / "src").rglob("*")
-            if p.is_file() and p.suffix in {".rs", ".py"}
+    if revision:
+        relative_paths = ["Cargo.toml", "Cargo.lock"]
+        relative_paths.extend(
+            sorted(
+                path
+                for path in command(
+                    ["git", "ls-tree", "-r", "--name-only", revision, "--", "src"],
+                    cwd=root,
+                )
+                .decode()
+                .splitlines()
+                if Path(path).suffix in {".rs", ".py"}
+            )
         )
-    )
-    for path in files:
-        relative = str(path.relative_to(root)).encode()
-        data = path.read_bytes()
+        contents = (
+            (path, command(["git", "show", f"{revision}:{path}"], cwd=root))
+            for path in relative_paths
+        )
+    else:
+        files = [root / "Cargo.toml", root / "Cargo.lock"]
+        files.extend(
+            sorted(
+                p
+                for p in (root / "src").rglob("*")
+                if p.is_file() and p.suffix in {".rs", ".py"}
+            )
+        )
+        contents = (
+            (str(path.relative_to(root)), path.read_bytes())
+            for path in files
+        )
+    for relative_path, data in contents:
+        relative = relative_path.encode()
         digest.update(len(relative).to_bytes(8, "little"))
         digest.update(relative)
         digest.update(len(data).to_bytes(8, "little"))
@@ -339,9 +363,9 @@ def summarize(records, sessions, bootstrap=None):
                 draws[mode].append(value)
             ratios.append(sampled["disabled_ms"] / sampled["enabled_ms"])
         summary = {"pairs": len(rows)}
-        for mode in means:
+        for mode, values in means.items():
             summary[mode] = {
-                "mean": statistics.mean(means[mode]),
+                "mean": statistics.mean(values),
                 "ci95": [percentile(draws[mode], q) for q in (0.025, 0.975)],
                 "median": statistics.median(r[mode] for r in rows),
                 "p95": percentile([r[mode] for r in rows], 0.95),
@@ -601,10 +625,10 @@ def main():
 
             with daemon_session(executable, pytest_bin, root, home):
                 # 1. Measure cold uncached execution
-                off_cold_ms, off_out = timed(lambda: run_direct_pytest(pytest_bin, root))
+                off_cold_ms, off_out = timed(partial(run_direct_pytest, pytest_bin, root))
                 assert "16 passed" in off_out, f"Unexpected direct pytest output: {off_out}"
 
-                on_cold_ms, on_res = timed(lambda: rpc(home, root, "test_run", {}))
+                on_cold_ms, on_res = timed(partial(rpc, home, root, "test_run", {}))
                 assert on_res["status"] == "passed" and on_res["passed"] == 16
                 assert on_res["executed_files_count"] == 4
                 cold.append(
@@ -617,8 +641,8 @@ def main():
 
                 for round_num in range(args.rounds):
                     # Task 1: warm_suite (100% cache hit vs direct pytest)
-                    ms_off, out_off = timed(lambda: run_direct_pytest(pytest_bin, root))
-                    ms_on, res_on = timed(lambda: rpc(home, root, "test_run", {}))
+                    ms_off, out_off = timed(partial(run_direct_pytest, pytest_bin, root))
+                    ms_on, res_on = timed(partial(rpc, home, root, "test_run", {}))
                     assert "16 passed" in out_off
                     assert (
                         res_on["mode"] == "instant_cache_hit" and res_on["passed"] == 16
@@ -638,14 +662,14 @@ def main():
                     sanitizer_path.write_text(
                         sanitizer_baseline + f"\n# leaf_delta_nonce={nonce_off}\n"
                     )
-                    ms_off, out_off = timed(lambda: run_direct_pytest(pytest_bin, root))
+                    ms_off, out_off = timed(partial(run_direct_pytest, pytest_bin, root))
                     assert "16 passed" in out_off
 
                     nonce_on = f"on_{session}_{round_num}_{rng.randint(1, 10_000_000)}"
                     sanitizer_path.write_text(
                         sanitizer_baseline + f"\n# leaf_delta_nonce={nonce_on}\n"
                     )
-                    ms_on, res_on = timed(lambda: rpc(home, root, "test_run", {}))
+                    ms_on, res_on = timed(partial(rpc, home, root, "test_run", {}))
                     assert res_on["status"] == "passed" and res_on["passed"] == 16
                     assert (
                         (res_on["cached_files_count"] == 3 and res_on["executed_files_count"] == 1)
@@ -675,8 +699,8 @@ def main():
                     dg_path.write_text(dg_baseline + f"\n# bg_nonce={bg_nonce}\n")
                     # Wait for watcher/background worker to finish speculative pre-execution (simulating agent reasoning time)
                     rpc(home, root, "test_sync", {"wait": True})
-                    ms_off, out_off = timed(lambda: run_direct_pytest(pytest_bin, root))
-                    ms_on, res_on = timed(lambda: rpc(home, root, "test_run", {}))
+                    ms_off, out_off = timed(partial(run_direct_pytest, pytest_bin, root))
+                    ms_on, res_on = timed(partial(rpc, home, root, "test_run", {}))
                     assert "16 passed" in out_off
                     assert (
                         res_on["mode"] == "instant_cache_hit" and res_on["passed"] == 16
@@ -694,8 +718,8 @@ def main():
                     # Task 4: merkle_revert (Revert edited files back to baseline -> instant historical Merkle cache hit)
                     dg_path.write_text(dg_baseline)
                     sanitizer_path.write_text(sanitizer_baseline)
-                    ms_off, out_off = timed(lambda: run_direct_pytest(pytest_bin, root))
-                    ms_on, res_on = timed(lambda: rpc(home, root, "test_run", {}))
+                    ms_off, out_off = timed(partial(run_direct_pytest, pytest_bin, root))
+                    ms_on, res_on = timed(partial(rpc, home, root, "test_run", {}))
                     assert "16 passed" in out_off
                     assert res_on["mode"] == "instant_cache_hit" and res_on["passed"] == 16
                     records.append(
@@ -710,10 +734,16 @@ def main():
 
                     # Task 5: affected_graph (Query affected tests for description_generator.py vs pytest --collect-only)
                     ms_off, _ = timed(
-                        lambda: run_direct_pytest(pytest_bin, root, extra_args=("--collect-only",))
+                        partial(
+                            run_direct_pytest,
+                            pytest_bin,
+                            root,
+                            extra_args=("--collect-only",),
+                        )
                     )
                     ms_on, aff_on = timed(
-                        lambda: rpc(
+                        partial(
+                            rpc,
                             home,
                             root,
                             "test_affected",

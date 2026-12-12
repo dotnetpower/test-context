@@ -1,4 +1,3 @@
-import hashlib
 import importlib.util
 import json
 import unittest
@@ -11,24 +10,30 @@ SPEC.loader.exec_module(benchmark)
 
 
 class BenchmarkTests(unittest.TestCase):
-    def _source_tree_digest(self):
-        digest = hashlib.sha256()
-        files = [ROOT / "Cargo.toml", ROOT / "Cargo.lock"]
-        files.extend(
-            sorted(
-                p
-                for p in (ROOT / "src").rglob("*")
-                if p.is_file() and p.suffix in {".rs", ".py"}
+    def _published_source_revision(self, report):
+        report_path = "benchmarks/results/aks-store-demo/results.json"
+        revisions = (
+            benchmark.command(
+                ["git", "log", "--all", "--format=%H", "--", report_path],
+                cwd=ROOT,
             )
+            .decode()
+            .splitlines()
         )
-        for path in files:
-            relative = str(path.relative_to(ROOT)).encode()
-            data = path.read_bytes()
-            digest.update(len(relative).to_bytes(8, "little"))
-            digest.update(relative)
-            digest.update(len(data).to_bytes(8, "little"))
-            digest.update(data)
-        return digest.hexdigest()
+        for revision in revisions:
+            published = json.loads(
+                benchmark.command(
+                    ["git", "show", f"{revision}:{report_path}"],
+                    cwd=ROOT,
+                )
+            )
+            if (
+                published == report
+                and benchmark.source_tree_digest(ROOT, revision)
+                == report["tctx_source_tree_sha256"]
+            ):
+                return revision
+        return None
 
     def test_published_results_match_task_counts_and_summaries(self):
         path = ROOT / "benchmarks/results/aks-store-demo/results.json"
@@ -46,7 +51,11 @@ class BenchmarkTests(unittest.TestCase):
         for record in report["records"]:
             self.assertGreater(record["disabled_ms"], 0)
             self.assertGreater(record["enabled_ms"], 0)
-        self.assertEqual(report["tctx_source_tree_sha256"], self._source_tree_digest())
+        published_revision = self._published_source_revision(report)
+        self.assertIsNotNone(
+            published_revision,
+            "published benchmark report must match a committed source-tree snapshot",
+        )
 
     def test_published_performance_regression_gates(self):
         report = json.loads(

@@ -239,7 +239,7 @@ impl ManagedRoot {
     /// current content instead of a discarded one. Long attempts are not repeated.
     pub fn run_tests(&self, req: &TestRunRequest) -> Result<TestRunResponse> {
         self.refresh_cache_from_disk_if_changed();
-        const MAX_STABILITY_RETRIES: u32 = 2;
+        const MAX_STABILITY_RETRIES: u32 = 3;
         const MAX_RETRYABLE_ATTEMPT: Duration = Duration::from_secs(180);
         let mut attempt = 0;
         loop {
@@ -253,7 +253,7 @@ impl ManagedRoot {
                         && !self.stopped.load(Ordering::Acquire) =>
                 {
                     attempt += 1;
-                    let backoff_ms = 250 * u64::from(attempt);
+                    let backoff_ms = 500 * u64::from(attempt);
                     let mut slept = 0u64;
                     while slept < backoff_ms && !self.stopped.load(Ordering::Acquire) {
                         let step = (backoff_ms - slept).min(25);
@@ -371,6 +371,7 @@ impl ManagedRoot {
         let learn_invocation = !has_subfile_filter && req.pytest_args.is_empty();
 
         let mut _fg_resource_guard: Option<ForegroundResourceGuard<'_>> = None;
+        let mut _cargo_lane_guard: Option<CargoLaneGuard> = None;
 
         let mut cached_summaries = Vec::new();
         let mut cached_failure_outputs = Vec::new();
@@ -2333,7 +2334,8 @@ impl ManagedRoot {
             if !needed_resources.is_empty() {
                 let has_cargo_build = needed_resources
                     .iter()
-                    .any(|r| r == "cargo_build" || r.starts_with("cargo_build:"));
+                    .any(|r| is_cargo_build_resource_key(r));
+                let max_cargo_lanes = configured_cargo_lanes();
                 let owner_timeout_secs = if has_cargo_build {
                     let cargo_work_items = to_execute
                         .iter()
@@ -2352,15 +2354,24 @@ impl ManagedRoot {
                 let resource_deadline = resource_wait_deadline(wait_secs);
                 let mut waited_for_resources = false;
                 fg_execution_guard.pause();
-                while (!needed_resources.is_disjoint(&guard.background_resources)
-                    || needed_resources
-                        .iter()
-                        .any(|r| guard.foreground_resources.contains_key(r)))
+                let mut acquired_plan = select_available_resources(
+                    &needed_resources,
+                    &guard.background_resources,
+                    &guard.foreground_resources,
+                    max_cargo_lanes,
+                );
+                while acquired_plan.is_none()
                     && !resource_wait_expired(&resource_deadline)
                     && !scoped_cancelled.load(Ordering::Acquire)
                 {
                     waited_for_resources = true;
                     guard = self.wait_state_timeout(guard, Duration::from_millis(50));
+                    acquired_plan = select_available_resources(
+                        &needed_resources,
+                        &guard.background_resources,
+                        &guard.foreground_resources,
+                        max_cargo_lanes,
+                    );
                 }
                 if scoped_cancelled.load(Ordering::Acquire) {
                     return Err(
@@ -2368,44 +2379,48 @@ impl ManagedRoot {
                             .into(),
                     );
                 }
-                let busy_resources: Vec<String> = needed_resources
-                    .iter()
-                    .filter(|r| {
-                        guard.background_resources.contains(*r)
-                            || guard.foreground_resources.contains_key(*r)
-                    })
-                    .cloned()
-                    .collect();
-                if !busy_resources.is_empty() {
-                    let bg_held: Vec<String> = busy_resources
+                let Some((acquired_resources, selected_lane)) = acquired_plan else {
+                    let busy_resources: Vec<String> = needed_resources
                         .iter()
-                        .filter(|r| guard.background_resources.contains(*r))
+                        .filter(|r| {
+                            if is_cargo_build_resource_key(r) {
+                                (0..max_cargo_lanes).all(|lane| {
+                                    let lk = lane_resource_key(r, lane);
+                                    guard.background_resources.contains(&lk)
+                                        || guard.foreground_resources.contains_key(&lk)
+                                })
+                            } else {
+                                guard.background_resources.contains(*r)
+                                    || guard.foreground_resources.contains_key(*r)
+                            }
+                        })
                         .cloned()
                         .collect();
-                    let fg_held: Vec<String> = busy_resources
-                        .iter()
-                        .filter(|r| guard.foreground_resources.contains_key(*r))
-                        .cloned()
-                        .collect();
+                    let bg_held: Vec<String> = guard.background_resources.iter().cloned().collect();
+                    let fg_held: Vec<String> =
+                        guard.foreground_resources.keys().cloned().collect();
                     let pressure_label = crate::pressure::current_pressure_level().as_str();
                     return Err(invalid(format!(
-                        "TEST_RESOURCE_BUSY resources={} waited_secs={wait_secs} pressure={pressure_label} bg_held=[{}] fg_held=[{}]",
+                        "TEST_RESOURCE_BUSY resources={} lanes={max_cargo_lanes} waited_secs={wait_secs} pressure={pressure_label} bg_held=[{}] fg_held=[{}]",
                         busy_resources.join(","),
                         bg_held.join(","),
                         fg_held.join(","),
                     ))
                     .into());
-                }
-                for r in &needed_resources {
+                };
+                for r in &acquired_resources {
                     *guard.foreground_resources.entry(r.clone()).or_insert(0) += 1;
                 }
                 fg_execution_guard.resume();
+                if let Some(lane_idx) = selected_lane {
+                    _cargo_lane_guard = Some(CargoLaneGuard::enter(Some(lane_idx)));
+                }
                 if let Some(ref mut existing) = _fg_resource_guard {
-                    existing.keys.extend(needed_resources);
+                    existing.keys.extend(acquired_resources);
                 } else {
                     _fg_resource_guard = Some(ForegroundResourceGuard {
                         root: self,
-                        keys: needed_resources.into_iter().collect(),
+                        keys: acquired_resources.into_iter().collect(),
                     });
                 }
                 if waited_for_resources {

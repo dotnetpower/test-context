@@ -196,6 +196,37 @@ pub fn tools() -> Value {
                 }
             },
             {
+                "name": "test_ruff",
+                "description": "MCP fallback for sessions where the matching Native tool is unavailable. Run content-addressed polyglot lint checks (Python Ruff, Rust Clippy --no-deps, Frontend ESLint/Biome) with optional safe auto-fix.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "root": {
+                            "type": "string",
+                            "description": "Absolute registered workspace/worktree root (pass explicitly when known)."
+                        },
+                        "files": {
+                            "type": "array",
+                            "maxItems": 256,
+                            "items": { "type": "string" },
+                            "description": "Relative source files or directories to lint (e.g., modified .rs, .py, .ts files)."
+                        },
+                        "fix": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Auto-fix safe lint issues when supported by the underlying linter."
+                        }
+                    },
+                    "required": ["files"]
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "openWorldHint": false
+                }
+            },
+            {
                 "name": "test_workspaces",
                 "description": "List registered test-context workspace roots, scopes, globs, and test commands.",
                 "inputSchema": {

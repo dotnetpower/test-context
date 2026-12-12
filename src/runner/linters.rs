@@ -233,10 +233,14 @@ pub(super) fn execute_ruff_check_tracked(
     };
 
     if active_langs > 1 && crate::pressure::effective_parallel_workers(active_langs) > 1 {
+        let active_lane = crate::runner::cargo_lanes::current_cargo_lane();
         let ((py_res, py_ok), (fe_res, fe_ok), (rs_res, rs_ok)) = std::thread::scope(|scope| {
             let py_h = scope.spawn(run_py);
             let fe_h = scope.spawn(run_fe);
-            let rs_h = scope.spawn(run_rs);
+            let rs_h = scope.spawn(move || {
+                let _lane_guard = crate::runner::cargo_lanes::CargoLaneGuard::enter(active_lane);
+                run_rs()
+            });
             (
                 py_h.join().unwrap_or_default(),
                 fe_h.join().unwrap_or_default(),

@@ -72,7 +72,7 @@ pub fn serve() -> Result<()> {
     }
     let runtime_identity = Arc::new(RuntimeIdentity::capture(&dir, &sock_path, &lock_file)?);
 
-    if let Ok(gc_res) = registration::prune(true) {
+    if let Ok(gc_res) = registration::prune_cache_only(true) {
         let pruned_count = gc_res["pruned_roots"]
             .as_array()
             .map_or(0, std::vec::Vec::len);
@@ -160,7 +160,9 @@ pub fn serve() -> Result<()> {
             std::thread::Builder::new()
                 .name("tctx-maint".to_string())
                 .spawn(move || {
-                    let mut last_gc_check = Instant::now();
+                    const INITIAL_GC_DELAY: Duration = Duration::from_secs(60);
+                    const PERIODIC_GC_INTERVAL: Duration = Duration::from_secs(1_800);
+                    let mut next_gc_at = Instant::now() + INITIAL_GC_DELAY;
                     let (lock, cvar) = &*maint_stop_worker;
                     let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
                     while !*stopped && !STOP_REQUESTED.load(Ordering::Acquire) {
@@ -182,20 +184,26 @@ pub fn serve() -> Result<()> {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             hub_maint.evict_idle_or_excess_roots();
                         }));
-                        if last_gc_check.elapsed() >= Duration::from_secs(3_600) {
+                        if Instant::now() >= next_gc_at {
                             if let Ok(gc_res) = registration::prune(true) {
                                 let pruned = gc_res["pruned_roots"]
                                     .as_array()
                                     .map_or(0, std::vec::Vec::len);
                                 let removed =
                                     gc_res["cache_gc"]["removed_files"].as_u64().unwrap_or(0);
-                                if pruned > 0 || removed > 0 {
+                                let cargo_reclaimed = gc_res["cargo_targets_gc"]["reclaimed_bytes"]
+                                    .as_u64()
+                                    .unwrap_or(0);
+                                let cargo_remaining = gc_res["cargo_targets_gc"]["remaining_bytes"]
+                                    .as_u64()
+                                    .unwrap_or(0);
+                                if pruned > 0 || removed > 0 || cargo_reclaimed > 0 {
                                     eprintln!(
-                                        "[tctx-daemon] event=periodic_gc pruned_roots={pruned} removed_cache_files={removed}"
+                                        "[tctx-daemon] event=periodic_gc pruned_roots={pruned} removed_cache_files={removed} cargo_targets_reclaimed_bytes={cargo_reclaimed} cargo_targets_remaining_bytes={cargo_remaining}"
                                     );
                                 }
                             }
-                            last_gc_check = Instant::now();
+                            next_gc_at = Instant::now() + PERIODIC_GC_INTERVAL;
                         }
                         stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
                     }
