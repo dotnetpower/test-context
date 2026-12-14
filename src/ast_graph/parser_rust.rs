@@ -1430,6 +1430,8 @@ pub(super) fn parse_rust_source_with_mode(
                             data_refs.insert(clean.clone());
                             if is_raw_embed {
                                 defined_symbols.insert(format!("rust_raw_embed:{clean}"));
+                            } else {
+                                defined_symbols.insert(format!("rust_static_include:{clean}"));
                             }
                         } else {
                             defined_symbols.insert("rust_dynamic_include".to_string());
@@ -1459,6 +1461,8 @@ pub(super) fn parse_rust_source_with_mode(
                             data_refs.insert(clean.clone());
                             if is_raw_embed {
                                 defined_symbols.insert(format!("rust_raw_embed_crate:{clean}"));
+                            } else {
+                                defined_symbols.insert(format!("rust_static_include_crate:{clean}"));
                             }
                         } else {
                             defined_symbols.insert("rust_dynamic_include".to_string());

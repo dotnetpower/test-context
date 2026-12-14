@@ -1815,7 +1815,15 @@ impl ManagedRoot {
             .keys()
             .any(|p| crate::ast_graph::is_frontend_source_path(p))
         {
-            guard.graph.refresh_untrackable_tests();
+            if changed.is_empty() && !missing_ref_appeared {
+                if let Some(tests) = target_tests {
+                    guard.graph.refresh_untrackable_tests_for_targets(tests);
+                } else {
+                    guard.graph.refresh_untrackable_tests();
+                }
+            } else {
+                guard.graph.refresh_untrackable_tests();
+            }
         }
         structure_changed
     }

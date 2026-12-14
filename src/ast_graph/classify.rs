@@ -32,6 +32,7 @@ pub(super) fn node_has_provider_or_fixture(node: &FileNode) -> bool {
                         || s.starts_with("fe_raw_fs:")
                         || s.starts_with("fe_raw_url_fs:")
                         || s == "fe_dynamic_import"
+                        || s == "fe_dynamic_io"
                         || s == "fe_dynamic_env"
                 }
                 b'g' => s.starts_with("gql:"),
@@ -50,6 +51,8 @@ pub(super) fn node_has_provider_or_fixture(node: &FileNode) -> bool {
                     s.starts_with("reexport:")
                         || s.starts_with("rust_raw_embed:")
                         || s.starts_with("rust_raw_embed_crate:")
+                        || s.starts_with("rust_static_include:")
+                        || s.starts_with("rust_static_include_crate:")
                         || s.starts_with("rust_raw_fs:")
                         || s == "rust_dynamic_io"
                         || s == "rust_dynamic_env"

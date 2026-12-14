@@ -790,9 +790,12 @@ impl DependencyGraph {
                 if self.untrackable_data_ref_files.contains(p.as_str()) {
                     reasons.push(format!("{p}:untrackable_data_ref"));
                 }
+                let strict_fe_io =
+                    std::env::var_os("TCTX_FE_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
                 if let Some(n) = self.files.get(p) {
                     for sym in &n.parsed.defined_symbols {
                         if sym == "fe_dynamic_import"
+                            || (strict_fe_io && sym == "fe_dynamic_io")
                             || sym == "rust_dynamic_include"
                             || (strict_rust_io
                                 && (sym == "rust_dynamic_io" || sym == "rust_outdir_include"))

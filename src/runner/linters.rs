@@ -1,3 +1,4 @@
+use std::time::Instant;
 use super::*;
 
 pub(super) fn resolve_module_attributed_dynamic_deps(graph: &DependencyGraph, record: &mut CachedTestRecord) {
@@ -869,33 +870,85 @@ pub(super) type EslintCheckResult = (
     Vec<(String, bool)>,
 );
 
+fn eslint_timeout_cooldown_cache()
+-> &'static Mutex<std::collections::HashMap<(PathBuf, String), Instant>> {
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<(PathBuf, String), Instant>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn eslint_missing_config_stderr(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    text.contains("couldn't find an eslint.config")
+        || text.contains("eslint couldn't find a configuration file")
+        || text.contains("no eslint configuration found")
+}
+
+fn dir_has_eslint_config(dir: &Path) -> bool {
+    const CONFIG_NAMES: &[&str] = &[
+        "eslint.config.js",
+        "eslint.config.mjs",
+        "eslint.config.cjs",
+        "eslint.config.ts",
+        "eslint.config.mts",
+        "eslint.config.cts",
+        ".eslintrc",
+        ".eslintrc.js",
+        ".eslintrc.cjs",
+        ".eslintrc.json",
+        ".eslintrc.yml",
+        ".eslintrc.yaml",
+    ];
+    CONFIG_NAMES.iter().any(|name| dir.join(name).is_file())
+}
+
 pub(super) fn execute_eslint_check(
     spec: &Spec,
     fe_files: &[String],
     fix: bool,
     active_pgids: Option<&Mutex<BTreeSet<i32>>>,
 ) -> EslintCheckResult {
+    const ESLINT_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(120);
     let mut by_file: BTreeMap<String, Vec<RuffDiagnostic>> = BTreeMap::new();
     let mut checked: BTreeSet<String> = BTreeSet::new();
     let mut fallback_files: Vec<(String, bool)> = Vec::new();
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in fe_files {
-        let pkg_dir = if let Some((first, _)) = f.split_once('/')
-            && spec.root.join(first).join("package.json").is_file()
-        {
-            first.to_string()
-        } else {
-            String::new()
-        };
+        let pkg_dir = frontend_workdir_key(&spec.root, f);
         groups.entry(pkg_dir).or_default().push(f.clone());
     }
     for (pkg_dir, group) in groups {
-        let Some((eslint_bin, workdir)) =
+        let Some((eslint_bin, detected_workdir)) =
             crate::catalog::detect_eslint_cmd_for_dir(&spec.root, &pkg_dir)
         else {
             fallback_files.extend(group.into_iter().map(|f| (f, false)));
             continue;
         };
+        let pkg_abs = if pkg_dir.is_empty() {
+            spec.root.clone()
+        } else {
+            spec.root.join(&pkg_dir)
+        };
+        let workdir = if !pkg_dir.is_empty()
+            && detected_workdir == spec.root
+            && dir_has_eslint_config(&pkg_abs)
+        {
+            pkg_abs.clone()
+        } else {
+            detected_workdir
+        };
+        let cooldown_key = (workdir.clone(), pkg_dir.clone());
+        if !fix {
+            let in_cooldown = eslint_timeout_cooldown_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&cooldown_key)
+                .is_some_and(|until| Instant::now() < *until);
+            if in_cooldown {
+                fallback_files.extend(group.into_iter().map(|f| (f, true)));
+                continue;
+            }
+        }
         let mut command = Command::new(eslint_bin);
         ensure_node_dir_in_path(&mut command);
         command.current_dir(&workdir);
@@ -904,7 +957,7 @@ pub(super) fn execute_eslint_check(
             command.arg("--fix");
         }
         for f in &group {
-            let arg_path = if !pkg_dir.is_empty() {
+            let arg_path = if !pkg_dir.is_empty() && workdir != spec.root {
                 f.strip_prefix(&format!("{pkg_dir}/")).unwrap_or(f)
             } else {
                 f.as_str()
@@ -924,8 +977,34 @@ pub(super) fn execute_eslint_check(
                     && matches!(output.status.code(), Some(0 | 1))
                     && serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout).is_ok() =>
             {
+                eslint_timeout_cooldown_cache()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&cooldown_key);
                 by_file.extend(parse_eslint_json_output(&output.stdout, &spec.root, &group));
                 checked.extend(group);
+            }
+            Ok(output)
+                if !output.timed_out
+                    && !output.cancelled
+                    && output.status.code() == Some(2)
+                    && eslint_missing_config_stderr(&output.stderr)
+                    && !dir_has_eslint_config(&pkg_abs) =>
+            {
+                // ESLint binary is present at workspace/package root, and this package has no ESLint
+                // configuration file; fall back cleanly to Biome or clean cache without looping.
+                fallback_files.extend(group.into_iter().map(|f| (f, false)));
+            }
+            Ok(output) if output.timed_out => {
+                let mut cache = eslint_timeout_cooldown_cache()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if cache.len() >= 256 {
+                    let now = Instant::now();
+                    cache.retain(|_, until| now < *until);
+                }
+                cache.insert(cooldown_key, Instant::now() + ESLINT_TIMEOUT_COOLDOWN);
+                fallback_files.extend(group.into_iter().map(|f| (f, true)));
             }
             _ => {
                 // ESLint crashed/timed out/malformed JSON; allow Biome fallback, but mark eslint_failed=true

@@ -373,18 +373,23 @@ fn eval_join_or_resolve_expr(
         return None;
     }
     let mut cursor = idx + 2;
-    let first_base = match tokens.get(cursor) {
-        Some(JsToken::Ident(id)) => {
-            if id == "__dirname" {
-                cursor += 1;
-                ".".to_string()
-            } else {
-                let bound = const_url_paths.get(id)?.clone();
-                cursor += 1;
-                bound
+    let first_base = if let Some(after_dirname) = match_dirname_file_url_import_meta(tokens, cursor) {
+        cursor = after_dirname;
+        ".".to_string()
+    } else {
+        match tokens.get(cursor) {
+            Some(JsToken::Ident(id)) => {
+                if id == "__dirname" {
+                    cursor += 1;
+                    ".".to_string()
+                } else {
+                    let bound = const_url_paths.get(id)?.clone();
+                    cursor += 1;
+                    bound
+                }
             }
+            _ => return None,
         }
-        _ => return None,
     };
     let mut acc = first_base;
     let mut arg_count = 1usize;
@@ -1003,7 +1008,7 @@ const d = readFileSync(P, "utf8");
 "#;
         assert!(has(
             &parse_frontend_source(pct_src).defined_symbols,
-            "fe_dynamic_import"
+            "fe_dynamic_io"
         ));
     }
 
@@ -1018,7 +1023,7 @@ const b = readFileSync(!flag ? dynA : dynB, "utf8");
 "#;
         assert!(has(
             &parse_frontend_source(mixed_other).defined_symbols,
-            "fe_dynamic_import"
+            "fe_dynamic_io"
         ));
 
         let param_shadow = r#"
@@ -1032,7 +1037,7 @@ function load(ROOT: string) {
 "#;
         assert!(has(
             &parse_frontend_source(param_shadow).defined_symbols,
-            "fe_dynamic_import"
+            "fe_dynamic_io"
         ));
 
         let block_leak = r#"
@@ -1048,7 +1053,7 @@ readFileSync(join(ROOT, "a.json"), "utf8");
 "#;
         assert!(has(
             &parse_frontend_source(block_leak).defined_symbols,
-            "fe_dynamic_import"
+            "fe_dynamic_io"
         ));
 
         let let_binding = r#"
@@ -1060,7 +1065,7 @@ const css = readFileSync(`${REPO_ROOT}a.css`, "utf8");
 "#;
         assert!(has(
             &parse_frontend_source(let_binding).defined_symbols,
-            "fe_dynamic_import"
+            "fe_dynamic_io"
         ));
     }
 

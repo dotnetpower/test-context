@@ -255,6 +255,23 @@ mod tests {
     }
 
     #[test]
+    fn needs_compaction_triggers_empty_event_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = RootCache::new(dir.path().to_path_buf());
+        assert!(!cache.needs_compaction_flush());
+        let policy = crate::policy::MemoryPolicy::default();
+        assert!(cache.take_pending_events_for_flush(&policy).is_none());
+
+        cache.needs_binary_migration = true;
+        assert!(cache.needs_compaction_flush());
+        let pending = cache.take_pending_events_for_flush(&policy);
+        assert!(
+            pending.is_some(),
+            "idle cache needing compaction must produce a PendingWalFlush even with 0 new events"
+        );
+    }
+
+    #[test]
     fn preserves_failed_output_snippets_and_subk_budget_independently() {
         let dir = tempfile::tempdir().unwrap();
         let mut cache = RootCache::new(dir.path().to_path_buf());

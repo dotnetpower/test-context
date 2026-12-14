@@ -1723,7 +1723,11 @@ pub(super) fn execute_cargo_test_batch(
                 combined_out.push_str(&piece);
             }
         }
-        let snippet = truncate_str(&combined_out, 8192);
+        let wants_full_stdout = grp_harness_extra
+            .iter()
+            .any(|a| matches!(a.as_str(), "--nocapture" | "--show-output"));
+        let snippet_cap = if wants_full_stdout { 32768 } else { 8192 };
+        let snippet = truncate_str(&combined_out, snippet_cap);
         if !snippet.trim().is_empty() {
             all_outputs.push(snippet.clone());
         }
@@ -1737,15 +1741,14 @@ pub(super) fn execute_cargo_test_batch(
             .get(&crate_dir)
             .map_or(group_files.len(), Vec::len)
             .max(1) as u64;
-        let compile_share_ms = if direct_lib_exe.is_some() {
-            precompiled_duration_ms
-                .get(&crate_dir)
-                .copied()
-                .unwrap_or(0)
-                / crate_total_files
-        } else {
-            0
-        };
+        // Attribute precompiled `cargo test --no-run` wall time across ALL grouped `--lib` runs
+        // (both direct-binary AND `cargo test --lib` fallback) so `saved_ms` reflects actual
+        // compile + run wall-clock savings rather than post-build execution milliseconds alone.
+        let compile_share_ms = precompiled_duration_ms
+            .get(&crate_dir)
+            .copied()
+            .unwrap_or(0)
+            / crate_total_files;
         let now = now_unix_ms();
         let mut group_recorded_failure = false;
         let mut first_unreported_group_file: Option<(String, String)> = None;
@@ -2174,6 +2177,8 @@ pub(super) fn execute_cargo_test_batch(
         exe_path: PathBuf,
         args: Vec<String>,
         seq_timeout: Duration,
+        compile_share_ms: u64,
+        wants_full_stdout: bool,
         clear_node_results: bool,
         has_filter_for_zero_check: bool,
         k_filtered_eligible: bool,
@@ -2680,7 +2685,10 @@ pub(super) fn execute_cargo_test_batch(
                     (_, true) => stdout_s.to_string(),
                     (false, false) => format!("{}\n{}", stdout_s.trim(), stderr_s.trim()),
                 };
-                let snip = truncate_str(&combined, 4096);
+                let multi_wants_full_stdout = harness_extra_args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--nocapture" | "--show-output"));
+                let snip = truncate_str(&combined, if multi_wants_full_stdout { 32768 } else { 4096 });
                 if !snip.trim().is_empty() {
                     all_outputs.push(snip.clone());
                     merged_snips.push(snip);
@@ -3265,6 +3273,18 @@ pub(super) fn execute_cargo_test_batch(
                 || k_expr.is_some_and(|k| !k.trim().is_empty());
             let k_filtered_eligible =
                 k_expr.is_some_and(|k| !k.trim().is_empty()) && explicit_node_filters.is_empty();
+            let crate_total_files = files_by_crate
+                .get(&crate_dir)
+                .map_or(1, Vec::len)
+                .max(1) as u64;
+            let compile_share_ms = precompiled_duration_ms
+                .get(&crate_dir)
+                .copied()
+                .unwrap_or(0)
+                / crate_total_files;
+            let wants_full_stdout = harness_extra_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--nocapture" | "--show-output"));
             pending_direct_jobs.push(PendingDirectExecJob {
                 test_file: test_file.clone(),
                 dep_hash: dep_hash.clone(),
@@ -3272,6 +3292,8 @@ pub(super) fn execute_cargo_test_batch(
                 exe_path: exe_path.clone(),
                 args: direct_args,
                 seq_timeout,
+                compile_share_ms,
+                wants_full_stdout,
                 clear_node_results,
                 has_filter_for_zero_check,
                 k_filtered_eligible,
@@ -3405,7 +3427,10 @@ pub(super) fn execute_cargo_test_batch(
             (_, true) => stdout_str.to_string(),
             (false, false) => format!("{}\n{}", stdout_str.trim(), stderr_str.trim()),
         };
-        let snippet = truncate_str(&combined_out, 8192);
+        let seq_wants_full_stdout = harness_extra_args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--nocapture" | "--show-output"));
+        let snippet = truncate_str(&combined_out, if seq_wants_full_stdout { 32768 } else { 8192 });
         if !snippet.trim().is_empty() {
             all_outputs.push(snippet.clone());
         }
@@ -3450,6 +3475,15 @@ pub(super) fn execute_cargo_test_batch(
         } else {
             TestOutcome::Failed
         };
+        let crate_total_files = files_by_crate
+            .get(&crate_dir)
+            .map_or(1, Vec::len)
+            .max(1) as u64;
+        let seq_compile_share_ms = precompiled_duration_ms
+            .get(&crate_dir)
+            .copied()
+            .unwrap_or(0)
+            / crate_total_files;
         let now = now_unix_ms();
         records.push(CachedTestRecord {
             test_file: test_file.clone(),
@@ -3459,7 +3493,7 @@ pub(super) fn execute_cargo_test_batch(
             failed: stats.failed,
             skipped: stats.skipped,
             errors: stats.errors,
-            duration_ms: stats.duration_ms,
+            duration_ms: stats.duration_ms.max(1).saturating_add(seq_compile_share_ms),
             failed_nodeids: stats.failed_nodeids,
             output_snippet: if outcome.is_green() {
                 String::new()
@@ -3542,7 +3576,7 @@ pub(super) fn execute_cargo_test_batch(
                 (_, true) => stdout_str.to_string(),
                 (false, false) => format!("{}\n{}", stdout_str.trim(), stderr_str.trim()),
             };
-            let snippet = truncate_str(&combined_out, 8192);
+            let snippet = truncate_str(&combined_out, if job.wants_full_stdout { 32768 } else { 8192 });
             let overall_success = output.status.success();
             let mut stats = parse_cargo_test_output(
                 &combined_out,
@@ -3584,7 +3618,7 @@ pub(super) fn execute_cargo_test_batch(
                     failed: stats.failed,
                     skipped: stats.skipped,
                     errors: stats.errors,
-                    duration_ms: stats.duration_ms,
+                    duration_ms: stats.duration_ms.max(1).saturating_add(job.compile_share_ms),
                     failed_nodeids: stats.failed_nodeids,
                     output_snippet: if outcome.is_green() {
                         String::new()

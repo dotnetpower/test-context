@@ -85,12 +85,13 @@ fn is_safe_bare_third_party_pkg(raw: &str) -> bool {
     !NODE_BUILTINS.contains(&root_seg)
 }
 
-/// Returns `Some(bare_package_specs)` when the file uses `createRequire` / `"node:module"`
-/// in a provably static, bare-third-party-only form, or `None` when the file does not use
-/// `createRequire` safely (meaning the caller must keep existing fail-closed behavior).
+/// Returns `Some((bare_package_specs, anchor_data_refs))` when the file uses `createRequire` /
+/// `"node:module"` in a provably static, bare-third-party-only form, or `None` when the file
+/// does not use `createRequire` safely (meaning the caller must keep fail-closed behavior).
 pub(super) fn extract_safe_static_create_require_imports(
+    source: &str,
     tokens: &[JsToken],
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, Vec<String>)> {
     let n = tokens.len();
     let has_module_or_cr = tokens.iter().any(|t| {
         matches!(t, JsToken::Ident(id) if id == "createRequire")
@@ -201,9 +202,12 @@ pub(super) fn extract_safe_static_create_require_imports(
     }
 
     // 2. Validate every non-import occurrence of `createRequire` (or its alias) is
-    //    `const <req_ident> = createRequire(import.meta.url)`.
+    //    `const <req_ident> = createRequire(import.meta.url)` OR
+    //    `const <req_ident> = createRequire(<static_resolved_path>)` (e.g. `join(REPO_ROOT, "packages/web/package.json")`).
     let mut req_idents: BTreeSet<String> = BTreeSet::new();
     let mut decl_ident_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut anchor_data_refs: BTreeSet<String> = BTreeSet::new();
+    let mut lazy_static_paths: Option<super::frontend_static_paths::FrontendStaticPathIndex> = None;
 
     for (idx, tok) in tokens.iter().enumerate() {
         let JsToken::Ident(id) = tok else {
@@ -233,10 +237,13 @@ pub(super) fn extract_safe_static_create_require_imports(
         let Some(JsToken::Ident(req_ident)) = tokens.get(idx - 2) else {
             return None;
         };
-        // Must be followed by `( import . meta . url [,] )` and MUST NOT be immediately invoked
-        // or chained (rejecting `createRequire(import.meta.url)("./local.cjs")` or `.resolve(...)`).
-        let close_paren_idx = if matches!(tokens.get(idx + 1), Some(JsToken::LParen))
-            && matches!(tokens.get(idx + 2), Some(JsToken::Ident(k)) if k == "import")
+        if !matches!(tokens.get(idx + 1), Some(JsToken::LParen)) {
+            return None;
+        }
+        // Must be followed by `( import . meta . url [,] )` OR a single provably static path
+        // expression (e.g. `join(REPO_ROOT, "packages/web/package.json")`), and MUST NOT be immediately
+        // invoked or chained (rejecting `createRequire(...)("./local.cjs")` or `.resolve(...)`).
+        let close_paren_idx = if matches!(tokens.get(idx + 2), Some(JsToken::Ident(k)) if k == "import")
             && matches!(tokens.get(idx + 3), Some(JsToken::Dot))
             && matches!(tokens.get(idx + 4), Some(JsToken::Ident(k)) if k == "meta")
             && matches!(tokens.get(idx + 5), Some(JsToken::Dot))
@@ -252,7 +259,44 @@ pub(super) fn extract_safe_static_create_require_imports(
                 return None;
             }
         } else {
-            return None;
+            let sp = lazy_static_paths.get_or_insert_with(|| {
+                super::frontend_static_paths::FrontendStaticPathIndex::build(
+                    source,
+                    tokens,
+                    &BTreeSet::new(),
+                )
+            });
+            let resolved_anchor = sp.resolve_fs_arg_tokens(tokens, idx + 2)?;
+            // Walk to the matching closing `)` of `createRequire(...)` while ensuring only one arg.
+            let mut depth = 1usize;
+            let mut scan = idx + 2;
+            let mut top_level_comma_seen = false;
+            let mut close_idx = None;
+            while scan < n {
+                match tokens[scan] {
+                    JsToken::LParen => depth += 1,
+                    JsToken::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_idx = Some(scan);
+                            break;
+                        }
+                    }
+                    JsToken::Comma if depth == 1 => {
+                        if top_level_comma_seen
+                            || !matches!(tokens.get(scan + 1), Some(JsToken::RParen))
+                        {
+                            return None;
+                        }
+                        top_level_comma_seen = true;
+                    }
+                    _ => {}
+                }
+                scan += 1;
+            }
+            let cidx = close_idx?;
+            anchor_data_refs.insert(resolved_anchor);
+            cidx
         };
         let after_call_ok = match tokens.get(close_paren_idx + 1) {
             None | Some(JsToken::Semi | JsToken::RBrace) => true,
@@ -340,7 +384,7 @@ pub(super) fn extract_safe_static_create_require_imports(
         specs.insert(spec.clone());
     }
 
-    Some(specs.into_iter().collect())
+    Some((specs.into_iter().collect(), anchor_data_refs.into_iter().collect()))
 }
 
 #[cfg(test)]
@@ -370,6 +414,35 @@ addFormats(ajv);
         );
         assert!(parsed.imports.iter().any(|i| i.module == "ajv"));
         assert!(parsed.imports.iter().any(|i| i.module == "ajv-formats"));
+
+        let join_anchor_src = r#"
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
+export function loadBrowserDriver() {
+  const req = createRequire(join(REPO_ROOT, "packages/web/package.json"));
+  return req("browser-driver");
+}
+"#;
+        let join_parsed = parse_frontend_source(join_anchor_src);
+        assert!(
+            !join_parsed
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_import"),
+            "static join(REPO_ROOT, ...) createRequire must not emit fe_dynamic_import: {:?}",
+            join_parsed.defined_symbols
+        );
+        assert!(join_parsed.imports.iter().any(|i| i.module == "browser-driver"));
+        assert!(
+            join_parsed
+                .data_refs
+                .iter()
+                .any(|r| r == "../../../../packages/web/package.json"),
+            "static createRequire anchor must be hashed in data_refs: {:?}",
+            join_parsed.data_refs
+        );
     }
 
     #[test]

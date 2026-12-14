@@ -366,6 +366,7 @@ impl ManagedRoot {
             .filter(|l| matches!(*l, "jest" | "vitest"));
         let mut fe_runner_overridden_files: BTreeSet<String> = BTreeSet::new();
         let mut rust_shared_target_files: BTreeSet<String> = BTreeSet::new();
+        let mut pre_prune_rs_files: BTreeSet<String> = BTreeSet::new();
         let rust_args_cache_key = canonical_cacheable_rust_args_key(&req.pytest_args);
         let mut extra_warnings: Vec<String> = Vec::new();
         let mut stale_uncached_returned = false;
@@ -710,6 +711,11 @@ impl ManagedRoot {
                 && !req.targets.iter().any(|t| t.contains("::"))
                 && let Some(ref k_pat) = req.k
             {
+                pre_prune_rs_files = resolved_targets
+                    .iter()
+                    .filter(|tf| tf.ends_with(".rs"))
+                    .cloned()
+                    .collect();
                 resolved_targets = prune_targets_for_k_filter(&guard.graph, resolved_targets, k_pat);
             }
             target_test_files = resolved_targets;
@@ -1891,13 +1897,28 @@ impl ManagedRoot {
                                 || (cd != "." && cd.starts_with(&format!("{clean}/")))
                         })
                     };
+                    let has_k_filter = req.k.as_deref().is_some_and(|k| !k.trim().is_empty());
+                    let pre_prune_tested_crate_dirs: BTreeSet<String> = pre_prune_rs_files
+                        .iter()
+                        .map(|tf| {
+                            let d = rust_crate_dir_on_disk(&guard.spec.root, tf);
+                            if d.is_empty() { ".".to_string() } else { d }
+                        })
+                        .collect();
+                    let uncovered_basis = if has_k_filter && !pre_prune_rs_files.is_empty() {
+                        &pre_prune_rs_files
+                    } else {
+                        &covered_rs_files
+                    };
                     for cd in &rs_crate_dirs {
                         let cdir_abs = if cd == "." {
                             guard.spec.root.clone()
                         } else {
                             guard.spec.root.join(cd)
                         };
-                        if !tested_crate_dirs.contains(cd) {
+                        let crate_was_covered = tested_crate_dirs.contains(cd)
+                            || (has_k_filter && pre_prune_tested_crate_dirs.contains(cd));
+                        if !crate_was_covered {
                             if cargo_manifest_has_any_testable_target(&cdir_abs) {
                                 uncovered_rs_checks.push((cd.clone(), Vec::new()));
                             }
@@ -1905,7 +1926,7 @@ impl ManagedRoot {
                             for missing_targs in collect_uncovered_rust_targets_for_crate(
                                 &cdir_abs,
                                 cd,
-                                &covered_rs_files,
+                                uncovered_basis,
                                 &req.pytest_args,
                             ) {
                                 uncovered_rs_checks.push((cd.clone(), missing_targs));
@@ -4080,11 +4101,18 @@ impl ManagedRoot {
                 output_parts.push(cached_out.trim().to_string());
             }
         }
-        let effective_delta_stdout = if status == "passed" && skipped == 0 {
-            compact_passed_delta_stdout(&delta_stdout)
-        } else {
-            delta_stdout.trim().to_string()
-        };
+        let preserve_raw_stdout = req.pytest_args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--nocapture" | "--show-output" | "-s" | "--capture=no"
+            )
+        });
+        let effective_delta_stdout =
+            if status == "passed" && skipped == 0 && !preserve_raw_stdout {
+                compact_passed_delta_stdout(&delta_stdout)
+            } else {
+                delta_stdout.trim().to_string()
+            };
         if !effective_delta_stdout.is_empty() {
             output_parts.push(effective_delta_stdout);
         }

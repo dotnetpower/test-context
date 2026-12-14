@@ -536,6 +536,23 @@ impl ManagedRoot {
         // call can return non-blocking even if an immediate heavy test run holds `state`.
         let _ = arc.status();
 
+        let needs_idle_compaction = {
+            let guard = arc.lock_state();
+            guard.cache.needs_compaction_flush()
+        };
+        if needs_idle_compaction {
+            let weak_for_compact = Arc::downgrade(&arc);
+            let _ = std::thread::Builder::new()
+                .name("tctx-idle-compact".to_string())
+                .spawn(move || {
+                    if let Some(root) = weak_for_compact.upgrade()
+                        && !root.stopped.load(Ordering::Acquire)
+                    {
+                        root.flush_cache_detached();
+                    }
+                });
+        }
+
         if spec.policy.background_enabled {
             Self::spawn_background_worker(&arc)?;
         }

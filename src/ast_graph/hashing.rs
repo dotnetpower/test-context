@@ -895,8 +895,29 @@ impl DependencyGraph {
     /// contain dynamic/untrackable imports or environment accesses (`fe_dynamic_import` /
     /// `fe_dynamic_env`). Called at the end of EVERY full, incremental, and hash-only update.
     pub fn refresh_untrackable_tests(&mut self) {
-        self.untrackable_tests.clear();
-        self.untrackable_config_reasons_by_test.clear();
+        self.refresh_untrackable_tests_inner(None);
+    }
+
+    /// Recomputes untrackable status strictly for `targets` (and their transitive deps)
+    /// while preserving full soundness for newly dropped unindexed `tsconfig.json`/`package.json`
+    /// or `baseUrl` shadowing files without scanning unrelated tests across large monorepos.
+    pub fn refresh_untrackable_tests_for_targets(&mut self, targets: &[String]) {
+        if targets.is_empty() {
+            return;
+        }
+        self.refresh_untrackable_tests_inner(Some(targets));
+    }
+
+    fn refresh_untrackable_tests_inner(&mut self, target_filter: Option<&[String]>) {
+        if let Some(targets) = target_filter {
+            for t in targets {
+                self.untrackable_tests.remove(t);
+                self.untrackable_config_reasons_by_test.remove(t);
+            }
+        } else {
+            self.untrackable_tests.clear();
+            self.untrackable_config_reasons_by_test.clear();
+        }
         // Build `FrontendModuleIndex` lazily when ANY frontend config, frontend source, OR
         // stylesheet file has imports so we can fail closed on unresolved relative imports,
         // unresolved configured aliases (e.g. `@gen/*` -> gitignored file or `../shared`),
@@ -1115,7 +1136,7 @@ impl DependencyGraph {
                     .parsed
                     .defined_symbols
                     .iter()
-                    .any(|s| s == "fe_dynamic_import")
+                    .any(|s| s == "fe_dynamic_import" || s == "fe_dynamic_io")
                     || self.untrackable_data_ref_files.contains(p.as_str());
                 if self_dynamic {
                     return true;
@@ -1145,7 +1166,7 @@ impl DependencyGraph {
                                 .parsed
                                 .defined_symbols
                                 .iter()
-                                .any(|s| s == "fe_dynamic_import")
+                                .any(|s| s == "fe_dynamic_import" || s == "fe_dynamic_io")
                                 || self.untrackable_data_ref_files.contains(cp.as_str())
                                 || is_unresolved_code_rel_import(cp, cn))
                         {
@@ -1217,7 +1238,19 @@ impl DependencyGraph {
             .collect();
         let strict_rust_io = self.rust_strict_dynamic_io
             || std::env::var_os("TCTX_RUST_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
+        let strict_fe_io =
+            std::env::var_os("TCTX_FE_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
+        let target_set: Option<std::collections::HashSet<&str>> =
+            target_filter.map(|ts| ts.iter().map(String::as_str).collect());
+        // Memoize per-file `is_unresolved_code_rel_import` results across all tests so large
+        // monorepos evaluate each unique frontend file at most once instead of O(tests * deps).
+        let mut unresolved_fe_memo: Vec<Option<bool>> = vec![None; self.file_index_to_path.len()];
         for (test_path, reachable_ids) in &self.transitive_dep_ids_for_test {
+            if let Some(ref only) = target_set
+                && !only.contains(test_path.as_str())
+            {
+                continue;
+            }
             // Note: `py_dynamic_import` is audited at runtime by Zygote's `sys.addaudithook`
             // (and non-Zygote runs already have `dynamic_dependencies_complete == false`), while
             // `py_dynamic_env` / `rust_dynamic_env` / `fe_dynamic_env` are tracked soundly by
@@ -1229,8 +1262,9 @@ impl DependencyGraph {
             // (gitignored/escaping/oversized explicit fixtures or build scripts) always fail closed.
             let is_rust_test = test_path.ends_with(".rs");
             let has_untrackable_dep = reachable_ids.iter().any(|&dep_id| {
+                let dep_idx = dep_id as usize;
                 self.file_index_to_path
-                    .get(dep_id as usize)
+                    .get(dep_idx)
                     .and_then(|p| self.files.get(p).map(|n| (p, n)))
                     .is_some_and(|(p, n)| {
                         // Static frontend/CSS templates embedded or read as raw bytes by a Rust
@@ -1242,15 +1276,29 @@ impl DependencyGraph {
                         {
                             return false;
                         }
-                        self.untrackable_data_ref_files.contains(p.as_str())
+                        if self.untrackable_data_ref_files.contains(p.as_str())
                             || n.parsed.defined_symbols.iter().any(|s| {
                                 s == "fe_dynamic_import"
+                                    || (strict_fe_io && s == "fe_dynamic_io")
                                     || s == "rust_dynamic_include"
                                     || (strict_rust_io
                                         && (s == "rust_dynamic_io" || s == "rust_outdir_include"))
                             })
-                            || ((is_frontend_source_path(p) || is_stylesheet_path(p))
-                                && is_unresolved_code_rel_import(p, n))
+                        {
+                            return true;
+                        }
+                        if is_frontend_source_path(p) || is_stylesheet_path(p) {
+                            if let Some(cached) = unresolved_fe_memo.get(dep_idx).copied().flatten()
+                            {
+                                return cached;
+                            }
+                            let unresolved = is_unresolved_code_rel_import(p, n);
+                            if let Some(slot) = unresolved_fe_memo.get_mut(dep_idx) {
+                                *slot = Some(unresolved);
+                            }
+                            return unresolved;
+                        }
+                        false
                     })
             });
             let mut cfg_reasons: Vec<String> = Vec::new();

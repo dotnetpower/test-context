@@ -50,6 +50,12 @@ impl RootCache {
             })
     }
 
+    /// Returns `true` when the loaded cache needs a one-shot snapshot compaction/migration flush
+    /// even if no new test events have been recorded yet (e.g. paused/idle roots with bloated history).
+    pub(crate) fn needs_compaction_flush(&self) -> bool {
+        self.needs_binary_migration && !self.is_fail_closed()
+    }
+
     pub(super) fn snapshot_read_cap_bytes(max_cache_bytes: usize) -> u64 {
         // JSON escaping can expand strings up to 6x plus structural overhead; 8x (>= 256 MiB)
         // guarantees any policy-compliant self-written snapshot stays strictly below its read cap.
@@ -989,7 +995,11 @@ impl RootCache {
             });
         }
         let wal_path = Self::wal_path(&self.root)?;
-        if self.pending_events.is_empty() && !self.wal_needs_repair && wal_path.exists() {
+        if self.pending_events.is_empty()
+            && !self.wal_needs_repair
+            && !self.needs_binary_migration
+            && wal_path.exists()
+        {
             return Ok(());
         }
         let lock_path = Self::lock_path(&self.root)?;
@@ -1140,7 +1150,10 @@ impl RootCache {
             });
             self.last_saved_metrics = current_metrics;
         }
-        if self.pending_events.is_empty() && !self.wal_needs_repair {
+        if self.pending_events.is_empty()
+            && !self.wal_needs_repair
+            && !self.needs_binary_migration
+        {
             return None;
         }
         let events = std::mem::take(&mut self.pending_events);
@@ -1185,6 +1198,9 @@ impl RootCache {
             rebased.wal_valid_bytes = outcome.wal_valid_bytes;
             rebased.wal_needs_repair = false;
             rebased.wal_needs_newline = false;
+            if outcome.compaction_error.is_some() {
+                rebased.needs_binary_migration = false;
+            }
             rebased.last_snapshot_stamp = outcome.last_snapshot_stamp;
             rebased.last_wal_stamp = outcome.last_wal_stamp;
             rebased.persistence_error = outcome.compaction_error;
@@ -1215,6 +1231,9 @@ impl RootCache {
             self.wal_read_capped = true;
             self.persistence_error = Some(error);
             return;
+        }
+        if pending.events.is_empty() && pending.needs_binary_migration {
+            self.needs_binary_migration = false;
         }
         let mut restored = pending.events;
         restored.append(&mut self.pending_events);

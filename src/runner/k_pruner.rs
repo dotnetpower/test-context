@@ -127,6 +127,78 @@ fn resolve_custom_mod_path(declaring_file: &str, custom_path: &str) -> Option<St
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+fn resolve_crate_include_path(
+    graph: &DependencyGraph,
+    declaring_file: &str,
+    rel_from_crate: &str,
+) -> Option<String> {
+    let clean_rel = rel_from_crate.trim_start_matches('/');
+    if clean_rel.is_empty() {
+        return None;
+    }
+    let mut cur = declaring_file.rsplit_once('/').map_or("", |(d, _)| d);
+    loop {
+        let candidate_manifest = if cur.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{cur}/Cargo.toml")
+        };
+        if graph.files.contains_key(&candidate_manifest) {
+            return resolve_custom_mod_path(&candidate_manifest, clean_rel);
+        }
+        if cur.is_empty() {
+            break;
+        }
+        cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    None
+}
+
+/// Collects transitively included `.rs` files declared via static `include!("...")` or
+/// `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/..."))` so `-k` pruning never drops
+/// a parent module whose tests live inside an included fragment.
+/// Returns `(resolved_included_files, has_unresolved_or_dynamic_include)`.
+fn collect_static_rust_includes(graph: &DependencyGraph, root_file: &str) -> (Vec<String>, bool) {
+    let mut resolved = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(root_file.to_string());
+    queue.push_back(root_file.to_string());
+    let mut has_unresolved = false;
+
+    while let Some(cur) = queue.pop_front() {
+        let Some(node) = graph.files.get(&cur) else {
+            continue;
+        };
+        for sym in &node.parsed.defined_symbols {
+            let target_opt = if let Some(rel) = sym.strip_prefix("rust_static_include:") {
+                resolve_custom_mod_path(&cur, rel)
+            } else if let Some(rel) = sym.strip_prefix("rust_static_include_crate:") {
+                resolve_crate_include_path(graph, &cur, rel)
+            } else {
+                continue;
+            };
+            let Some(inc_path) = target_opt else {
+                has_unresolved = true;
+                continue;
+            };
+            if !graph.files.contains_key(&inc_path) {
+                has_unresolved = true;
+                continue;
+            }
+            if visited.insert(inc_path.clone()) {
+                resolved.push(inc_path.clone());
+                if resolved.len() >= 64 {
+                    has_unresolved = true;
+                    return (resolved, has_unresolved);
+                }
+                queue.push_back(inc_path);
+            }
+        }
+    }
+    (resolved, has_unresolved)
+}
+
 /// Prunes `.rs` target test files for a simple `-k` substring or `a|b` OR filter using the indexed
 /// `symbol_to_test_files` map, inline/custom `rust_mods`, and normalized module/path names.
 ///
@@ -216,6 +288,7 @@ pub(super) fn prune_targets_for_k_filter(
         total_rs += 1;
         let mod_path = normalized_rust_mod_path(tf);
         let node_opt = graph.files.get(tf);
+        let (included_files, has_unresolved_include) = collect_static_rust_includes(graph, tf);
         let mut any_term_matched = false;
 
         for (idx, term) in parsed_terms.iter().enumerate() {
@@ -231,6 +304,14 @@ pub(super) fn prune_targets_for_k_filter(
                     .rust_mods
                     .iter()
                     .any(|m| term_matches_mod_decl(m, term))
+            }) || included_files.iter().any(|inc| {
+                graph.files.get(inc).is_some_and(|inc_node| {
+                    inc_node
+                        .parsed
+                        .rust_mods
+                        .iter()
+                        .any(|m| term_matches_mod_decl(m, term))
+                })
             });
             let custom_path_hit = custom_path_targets_per_term[idx].contains(tf.as_str());
             let direct_sym = matched_rs_files_per_term[idx].contains(tf.as_str())
@@ -239,6 +320,16 @@ pub(super) fn prune_targets_for_k_filter(
                         .test_symbols
                         .iter()
                         .any(|sym| term_matches_symbol(sym, term))
+                })
+                || included_files.iter().any(|inc| {
+                    matched_rs_files_per_term[idx].contains(inc.as_str())
+                        || graph.files.get(inc).is_some_and(|inc_node| {
+                            inc_node
+                                .parsed
+                                .test_symbols
+                                .iter()
+                                .any(|sym| term_matches_symbol(sym, term))
+                        })
                 });
             if direct_sym || path_or_mod || inline_mod || custom_path_hit {
                 matched_per_term[idx] += 1;
@@ -250,14 +341,26 @@ pub(super) fn prune_targets_for_k_filter(
             kept.push(tf.clone());
             continue;
         }
-        let maybe_macro_or_include = node_opt.is_none_or(|node| {
-            node.parsed.test_symbols.is_empty()
-                || node
-                    .parsed
-                    .defined_symbols
-                    .iter()
-                    .any(|s| s == "rust_dynamic_include")
-        });
+        let included_maybe_macro_or_dynamic = has_unresolved_include
+            || included_files.iter().any(|inc| {
+                graph.files.get(inc).is_none_or(|inc_node| {
+                    inc_node.parsed.test_symbols.is_empty()
+                        || inc_node
+                            .parsed
+                            .defined_symbols
+                            .iter()
+                            .any(|s| s == "rust_dynamic_include")
+                })
+            });
+        let maybe_macro_or_include = included_maybe_macro_or_dynamic
+            || node_opt.is_none_or(|node| {
+                node.parsed.test_symbols.is_empty()
+                    || node
+                        .parsed
+                        .defined_symbols
+                        .iter()
+                        .any(|s| s == "rust_dynamic_include")
+            });
         if maybe_macro_or_include {
             kept.push(tf.clone());
         }
@@ -477,5 +580,85 @@ mod tests {
         let billing_pruned = prune_targets_for_k_filter(&graph, targets, "billing::tests");
         assert!(billing_pruned.contains(&"crates/a/src/impl_v2.rs".to_string()));
         assert!(!billing_pruned.contains(&"crates/a/src/other.rs".to_string()));
+    }
+
+    #[test]
+    fn preserves_parent_rust_test_file_for_static_include_test_symbols() {
+        let mut graph = DependencyGraph::new();
+        let mut parent = make_rs_node(
+            "crates/app/src/billing/tests.rs",
+            &["local_billing_smoke"],
+            Vec::new(),
+        );
+        parent
+            .parsed
+            .defined_symbols
+            .push("rust_static_include:billing_tests_tail.rs".to_string());
+        graph
+            .files
+            .insert("crates/app/src/billing/tests.rs".to_string(), parent);
+        graph.files.insert(
+            "crates/app/src/billing/billing_tests_tail.rs".to_string(),
+            make_rs_node(
+                "crates/app/src/billing/billing_tests_tail.rs",
+                &["billing_end_to_end_parity_gate"],
+                Vec::new(),
+            ),
+        );
+        graph.files.insert(
+            "crates/app/src/other/tests.rs".to_string(),
+            make_rs_node("crates/app/src/other/tests.rs", &["other_test"], Vec::new()),
+        );
+
+        let targets = vec![
+            "crates/app/src/billing/tests.rs".to_string(),
+            "crates/app/src/other/tests.rs".to_string(),
+        ];
+
+        // Searching for a test defined inside the statically included tail must keep parent tests.rs
+        let kept = prune_targets_for_k_filter(
+            &graph,
+            targets.clone(),
+            "billing_end_to_end_parity_gate",
+        );
+        assert_eq!(kept, vec!["crates/app/src/billing/tests.rs".to_string()]);
+
+        // Searching for an unrelated test still prunes parent tests.rs when both parent & tail symbols are known
+        let unrelated = prune_targets_for_k_filter(&graph, targets.clone(), "other_test");
+        assert_eq!(unrelated, vec!["crates/app/src/other/tests.rs".to_string()]);
+
+        // CARGO_MANIFEST_DIR include with the same basename as the declaring file must anchor at Cargo.toml, not self
+        graph.files.insert(
+            "crates/app/Cargo.toml".to_string(),
+            make_rs_node("crates/app/Cargo.toml", &[], Vec::new()),
+        );
+        let mut crate_parent = make_rs_node("crates/app/src/tests.rs", &["local_unit"], Vec::new());
+        crate_parent
+            .parsed
+            .defined_symbols
+            .push("rust_static_include_crate:tests.rs".to_string());
+        graph
+            .files
+            .insert("crates/app/src/tests.rs".to_string(), crate_parent);
+        graph.files.insert(
+            "crates/app/tests.rs".to_string(),
+            make_rs_node("crates/app/tests.rs", &["manifest_root_included_test"], Vec::new()),
+        );
+        let manifest_kept = prune_targets_for_k_filter(
+            &graph,
+            vec![
+                "crates/app/src/tests.rs".to_string(),
+                "crates/app/src/other/tests.rs".to_string(),
+            ],
+            "manifest_root_included_test",
+        );
+        assert_eq!(manifest_kept, vec!["crates/app/src/tests.rs".to_string()]);
+
+        // Unresolved static include must fail closed and keep parent tests.rs
+        graph
+            .files
+            .remove("crates/app/src/billing/billing_tests_tail.rs");
+        let missing = prune_targets_for_k_filter(&graph, targets, "other_test");
+        assert!(missing.contains(&"crates/app/src/billing/tests.rs".to_string()));
     }
 }

@@ -19,15 +19,19 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
     }
 
     let safe_create_require_imports =
-        static_create_require::extract_safe_static_create_require_imports(&tokens);
+        static_create_require::extract_safe_static_create_require_imports(source, &tokens);
     let skip_create_require_taint = safe_create_require_imports.is_some();
-    if let Some(ref specs) = safe_create_require_imports {
+    if let Some((ref specs, ref anchor_refs)) = safe_create_require_imports {
         for spec in specs {
             imports.insert(ImportSpec {
                 level: 0,
                 module: spec.clone(),
                 symbols: Vec::new(),
             });
+        }
+        for anchor in anchor_refs {
+            data_refs.insert(anchor.clone());
+            defined_symbols.insert(format!("fe_raw_url_fs:{anchor}"));
         }
     }
 
@@ -551,7 +555,7 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                         && is_node_fs_mod(mod_s)
                     {
                         if is_export {
-                            defined_symbols.insert("fe_dynamic_import".to_string());
+                            defined_symbols.insert("fe_dynamic_io".to_string());
                         } else {
                             for (al, is_meta) in local_aliases {
                                 if is_meta {
@@ -575,7 +579,7 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                         && let Some(JsToken::StringLit(mod_s)) = tokens.get(ek + 1)
                         && is_node_fs_mod(mod_s)
                     {
-                        defined_symbols.insert("fe_dynamic_import".to_string());
+                        defined_symbols.insert("fe_dynamic_io".to_string());
                     }
                 }
             }
@@ -723,7 +727,7 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                             && matches!(tokens.get(k + 4), Some(JsToken::StringLit(ms)) if is_node_fs_mod(ms))));
                 if is_fs_rhs {
                     if has_nested_or_complex {
-                        defined_symbols.insert("fe_dynamic_import".to_string());
+                        defined_symbols.insert("fe_dynamic_io".to_string());
                     } else {
                         for (al, is_meta) in local_aliases {
                             if is_meta {
@@ -1104,10 +1108,11 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                             && matches!(tokens.get(i - 5), Some(JsToken::Ident(r)) if r == "require")));
                 if is_call {
                     if is_meta_fn {
-                        // Directory listings (`readdirSync`, `readdir`, which observe empty subdirs)
-                        // and metadata queries (`statSync`, `lstatSync`, `accessSync`, which observe
-                        // permissions/timestamps) cannot be captured by file-byte hashes alone: fail closed.
-                        defined_symbols.insert("fe_dynamic_import".to_string());
+                        // Directory listings (`readdirSync`, `readdir`) and metadata queries
+                        // (`statSync`, `lstatSync`, `accessSync`, `existsSync`) are runtime filesystem
+                        // I/O rather than dynamic module loading; emit `fe_dynamic_io` (symmetric with
+                        // `rust_dynamic_io`) so config files fail closed while app code stays cacheable.
+                        defined_symbols.insert("fe_dynamic_io".to_string());
                         i += 1;
                         continue;
                     }
@@ -1157,8 +1162,8 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                             defined_symbols.insert(format!("fe_raw_fs:{clean}"));
                         } else {
                             // Normalized empty path (e.g. `"./"`), `"."`, literal edge whitespace,
-                            // POSIX literal backslash, or absolute path: fail closed!
-                            defined_symbols.insert("fe_dynamic_import".to_string());
+                            // POSIX literal backslash, or absolute path: emit `fe_dynamic_io`.
+                            defined_symbols.insert("fe_dynamic_io".to_string());
                         }
                     } else if let Some(resolved_rel) =
                         static_paths.resolve_fs_arg_tokens(&tokens, i + 2)
@@ -1175,17 +1180,17 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                     } else if !is_static_new_url
                         && !matches!(tokens.get(i + 2), Some(JsToken::RParen))
                     {
-                        defined_symbols.insert("fe_dynamic_import".to_string());
+                        defined_symbols.insert("fe_dynamic_io".to_string());
                     }
                 } else if is_fs_mod_member {
                     // Indirect filesystem function value (e.g. `const load = fs.readFileSync;`
-                    // or `const load = require('node:fs').readFileSync;`): fail closed.
-                    defined_symbols.insert("fe_dynamic_import".to_string());
+                    // or `const load = require('node:fs').readFileSync;`): emit `fe_dynamic_io`.
+                    defined_symbols.insert("fe_dynamic_io".to_string());
                 } else if is_aliased_fn
                     && !matches!(tokens.get(i.saturating_sub(1)), Some(JsToken::Dot | JsToken::LBrace | JsToken::Comma))
                     && !matches!(tokens.get(i + 1), Some(JsToken::RBrace | JsToken::Comma))
                 {
-                    defined_symbols.insert("fe_dynamic_import".to_string());
+                    defined_symbols.insert("fe_dynamic_io".to_string());
                 }
                 i += 1;
             }
