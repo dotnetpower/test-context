@@ -939,6 +939,11 @@ impl RootCache {
         cache.pending_events.clear();
         cache.trim_invocation_patterns();
         cache.cached_memory_bytes = None;
+        // Mark snapshot for compaction only AFTER WAL replay finishes so durable history
+        // stays intact for cross-process rebase flakiness detection before compact_snapshot runs.
+        if !cache.is_fail_closed() && history_prune::needs_compaction(&cache) {
+            cache.needs_binary_migration = true;
+        }
         let limit_policy = MemoryPolicy {
             max_cached_results,
             max_cache_bytes,
@@ -1305,6 +1310,7 @@ impl RootCache {
     }
 
     pub(super) fn compact_snapshot(&mut self, wal_path: &Path) -> Result<()> {
+        history_prune::compact_cache_history(self);
         let (_, max_bytes) = self.effective_limits();
         let max_snapshot_bytes = Self::snapshot_read_cap_bytes(max_bytes);
         let path = Self::storage_path(&self.root)?;

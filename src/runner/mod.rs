@@ -43,6 +43,7 @@ mod k_pruner;
 mod workspace_partition;
 mod stale_policy;
 mod clippy_cache;
+pub(crate) mod error_format;
 
 #[cfg(test)]
 mod tests;

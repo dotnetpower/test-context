@@ -12,6 +12,7 @@ use std::time::Duration;
 
 
 mod cargo_targets_gc;
+mod history_prune;
 mod snapshot_io;
 mod types;
 mod wal;

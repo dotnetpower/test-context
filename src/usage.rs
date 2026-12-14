@@ -74,6 +74,8 @@ pub fn summarize_usage(state_dir: &Path, hours: u64) -> Result<Value> {
     let mut total_executed_files = 0u64;
     let mut mode_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut instant_hit_latencies: Vec<u64> = Vec::new();
+    let mut singleflight_joins = 0u64;
+    let mut singleflight_join_latencies: Vec<u64> = Vec::new();
     let mut miss_reasons: BTreeMap<String, MissAgg> = BTreeMap::new();
     let mut error_codes: BTreeMap<String, MissAgg> = BTreeMap::new();
     let mut by_root: BTreeMap<String, RootAgg> = BTreeMap::new();
@@ -166,8 +168,14 @@ pub fn summarize_usage(state_dir: &Path, hours: u64) -> Result<Value> {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
                 *mode_counts.entry(mode.to_string()).or_insert(0) += 1;
+                let joined_bg = entry.get("joined_bg").and_then(Value::as_u64).unwrap_or(0);
                 if mode == "instant_cache_hit" {
-                    instant_hit_latencies.push(dur_ms);
+                    if joined_bg > 0 {
+                        singleflight_joins = singleflight_joins.saturating_add(1);
+                        singleflight_join_latencies.push(dur_ms);
+                    } else {
+                        instant_hit_latencies.push(dur_ms);
+                    }
                 }
                 if let Some(reason) = entry.get("cache_miss_reason").and_then(Value::as_str)
                     && !reason.is_empty()
@@ -189,6 +197,7 @@ pub fn summarize_usage(state_dir: &Path, hours: u64) -> Result<Value> {
     }
 
     instant_hit_latencies.sort_unstable();
+    singleflight_join_latencies.sort_unstable();
     let total_time_with_errors = total_duration_ms.saturating_add(error_duration_ms);
     let denom_time = total_time_with_errors.saturating_add(total_saved_ms);
     let time_eff_pct = if denom_time == 0 {
@@ -285,6 +294,8 @@ pub fn summarize_usage(state_dir: &Path, hours: u64) -> Result<Value> {
         "modes": mode_counts,
         "instant_cache_hit_p50_ms": percentile_u64(&instant_hit_latencies, 0.50),
         "instant_cache_hit_p95_ms": percentile_u64(&instant_hit_latencies, 0.95),
+        "singleflight_joins": singleflight_joins,
+        "singleflight_join_p50_ms": percentile_u64(&singleflight_join_latencies, 0.50),
         "cache_miss_reasons": miss_json,
         "error_codes": error_codes_json,
         "by_root": roots_json,
@@ -359,8 +370,21 @@ pub fn format_usage_table(summary: &Value) -> String {
     let saved_s = summary.get("total_saved_ms").and_then(Value::as_u64).unwrap_or(0) as f64 / 1000.0;
     let p50 = summary.get("instant_cache_hit_p50_ms").and_then(Value::as_u64).unwrap_or(0);
     let p95 = summary.get("instant_cache_hit_p95_ms").and_then(Value::as_u64).unwrap_or(0);
+    let sf_joins = summary
+        .get("singleflight_joins")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let sf_suffix = if sf_joins > 0 {
+        let sf_p50 = summary
+            .get("singleflight_join_p50_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        format!(", sf_joins={sf_joins} (p50={sf_p50}ms)")
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "tctx usage (last {hours}h): reqs={reqs}, runs={runs}, errors={errs} ({err_pct:.1}%), time_efficiency={eff:.1}%, file_cache_hit={hit:.1}%, spent={dur_s:.1}s, saved={saved_s:.1}s, instant_hit_p50={p50}ms, instant_hit_p95={p95}ms\n"
+        "tctx usage (last {hours}h): reqs={reqs}, runs={runs}, errors={errs} ({err_pct:.1}%), time_efficiency={eff:.1}%, file_cache_hit={hit:.1}%, spent={dur_s:.1}s, saved={saved_s:.1}s, instant_hit_p50={p50}ms, instant_hit_p95={p95}ms{sf_suffix}\n"
     );
     if let Some(misses) = summary.get("cache_miss_reasons").and_then(Value::as_object)
         && !misses.is_empty()
@@ -577,5 +601,67 @@ mod tests {
             table.contains("top_taint=[src/a.ts:fe_dynamic_import(2)]"),
             "{table}"
         );
+    }
+
+    #[test]
+    fn singleflight_joins_do_not_distort_instant_cache_hit_percentiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let lines = [
+            json!({
+                "unix_ms": now_ms - 1_000,
+                "op": "test_run",
+                "root": "/repo/a",
+                "mode": "instant_cache_hit",
+                "cached_files": 2,
+                "executed_files": 0,
+                "joined_bg": 0,
+                "saved_ms": 500,
+                "duration_ms": 4,
+                "cache_miss_reason": "hit"
+            }),
+            json!({
+                "unix_ms": now_ms - 2_000,
+                "op": "test_run",
+                "root": "/repo/a",
+                "mode": "instant_cache_hit",
+                "cached_files": 2,
+                "executed_files": 0,
+                "joined_bg": 2,
+                "saved_ms": 500,
+                "duration_ms": 42_000,
+                "cache_miss_reason": "hit"
+            }),
+            json!({
+                "unix_ms": now_ms - 3_000,
+                "op": "test_run",
+                "root": "/repo/a",
+                "mode": "hybrid_delta",
+                "cached_files": 2,
+                "executed_files": 3,
+                "joined_bg": 2,
+                "saved_ms": 500,
+                "duration_ms": 18_000,
+                "cache_miss_reason": "partial_hit"
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("metrics.jsonl"), body).unwrap();
+
+        let summary = summarize_usage(dir.path(), 24).unwrap();
+        assert_eq!(summary["instant_cache_hit_p50_ms"], 4);
+        assert_eq!(summary["instant_cache_hit_p95_ms"], 4);
+        assert_eq!(summary["singleflight_joins"], 1);
+        assert_eq!(summary["singleflight_join_p50_ms"], 42_000);
+        let table = format_usage_table(&summary);
+        assert!(table.contains("instant_hit_p50=4ms"), "{table}");
+        assert!(table.contains("sf_joins=1 (p50=42000ms)"), "{table}");
     }
 }

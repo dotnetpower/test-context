@@ -154,17 +154,24 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                 // may synthesize code from local files outside static imports: fail closed!
                 defined_symbols.insert("fe_dynamic_import".to_string());
             }
-            if let Some(clean_spec) = clean_frontend_import_specifier(lit) {
-                if clean_spec.len() > 4096 {
-                    defined_symbols.insert("fe_dynamic_import".to_string());
-                } else {
-                    if let Some(clean_ref) = normalize_data_ref(&clean_spec) {
-                        data_refs.insert(clean_ref);
-                    }
-                    if frontend_specifier_has_raw_query(lit) {
-                        defined_symbols.insert(format!("fe_raw_import:{clean_spec}"));
+            if frontend_string_context::is_import_specifier_string_token(&tokens, idx) {
+                if let Some(clean_spec) = clean_frontend_import_specifier(lit) {
+                    if clean_spec.len() > frontend_string_context::MAX_FRONTEND_SPECIFIER_BYTES {
+                        defined_symbols.insert("fe_dynamic_import".to_string());
+                    } else {
+                        if let Some(clean_ref) = normalize_data_ref(&clean_spec) {
+                            data_refs.insert(clean_ref);
+                        }
+                        if frontend_specifier_has_raw_query(lit) {
+                            defined_symbols.insert(format!("fe_raw_import:{clean_spec}"));
+                        }
                     }
                 }
+            } else if frontend_string_context::is_short_single_line_data_ref_candidate(lit)
+                && let Some(clean_spec) = clean_frontend_import_specifier(lit)
+                && let Some(clean_ref) = normalize_data_ref(&clean_spec)
+            {
+                data_refs.insert(clean_ref);
             }
         }
     }

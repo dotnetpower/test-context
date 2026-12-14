@@ -35,6 +35,7 @@ mod parser_python_lex;
 mod parser_python;
 mod parser_rust;
 mod frontend_static_paths;
+mod frontend_string_context;
 mod static_create_require;
 mod parser_frontend_lex;
 mod parser_frontend;

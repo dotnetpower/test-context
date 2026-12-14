@@ -471,6 +471,9 @@ impl DaemonHub {
                         let saved = value["saved_ms"].as_u64().unwrap_or(0);
                         let cached = value["cached_files_count"].as_u64().unwrap_or(0);
                         let executed = value["executed_files_count"].as_u64().unwrap_or(0);
+                        let joined_bg = value["joined_background_files_count"]
+                            .as_u64()
+                            .unwrap_or(0);
                         m.total_saved_ms = m.total_saved_ms.saturating_add(saved);
                         m.total_cached_files = m.total_cached_files.saturating_add(cached);
                         m.total_executed_files = m.total_executed_files.saturating_add(executed);
@@ -525,6 +528,7 @@ impl DaemonHub {
                             "mode": mode_s,
                             "cached_files": cached,
                             "executed_files": executed,
+                            "joined_bg": joined_bg,
                             "saved_ms": saved,
                             "duration_ms": elapsed_ms,
                             "has_k_filter": has_k_filter,
@@ -600,7 +604,10 @@ impl DaemonHub {
                         "root": req.root,
                         "ok": false,
                         "duration_ms": elapsed_ms,
-                        "error": err_msg.lines().next().unwrap_or(&err_msg),
+                        "error": crate::runner::error_format::truncate_metric_error_line(
+                            &err_msg,
+                            crate::runner::error_format::MAX_METRICS_ERROR_BYTES,
+                        ),
                     }));
                 }
                 Err(err_msg)

@@ -1803,9 +1803,14 @@ class TctxReporter:
         _current_pytest_config = None
         _current_pytest_basetemp = None
 
-    def pytest_collection_modifyitems(self, items):
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_finish(self, session):
+        # Record selected per-file item counts AFTER pytest `-k`/`-m` and all
+        # `pytest_collection_modifyitems` hooks finish deselecting items, so
+        # `-k` subfile runs are not misclassified as interrupted while `--maxfail`/`-x`
+        # early aborts still trigger `reported_count < expected`.
         counts = {}
-        for item in items:
+        for item in getattr(session, "items", ()) or ():
             nodeid = getattr(item, "nodeid", "")
             if "::" in nodeid:
                 rel_p = nodeid.split("::", 1)[0].replace("\\", "/")

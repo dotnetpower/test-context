@@ -62,6 +62,7 @@ const NODE_BUILTINS: &[&str] = &[
 fn is_safe_bare_third_party_pkg(raw: &str) -> bool {
     let spec = raw.trim();
     if spec.is_empty()
+        || spec.len() > super::frontend_string_context::MAX_FRONTEND_SPECIFIER_BYTES
         || spec != raw
         || spec.chars().any(char::is_whitespace)
         || spec.starts_with('.')

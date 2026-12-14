@@ -2262,19 +2262,23 @@ impl ManagedRoot {
                 }
                 if !req.no_cache
                     && !is_unified_rs_bypass
+                    && !fe_runner_overridden_files.contains(tf)
                     && !rust_shared_target_files.contains(tf)
                     && Self::is_test_cacheable_in_graph(&guard, tf)
-                    && tf.ends_with(".rs")
+                    && (tf.ends_with(".rs")
+                        || tf.ends_with(".py")
+                        || crate::ast_graph::is_frontend_source_path(tf))
                     && req.mark.is_none()
                     && args_cacheable
                     && requested_nodeids.is_empty()
-                    && is_node_cache_eligible
                     && let Some(k_pat) = req.k.as_deref().map(str::trim).filter(|k| !k.is_empty())
-                    && let Some(summary) = try_lookup_rust_subfile_k_cache(
+                    && let Some(summary) = try_lookup_polyglot_subfile_k_cache(
                         &guard,
                         tf,
                         &dep_hash,
                         k_pat,
+                        explicit_fe_runner,
+                        is_node_cache_eligible,
                         req.rerun_failed,
                         &mut saved_ms,
                         &mut observed_runner_exit_code,
@@ -2537,15 +2541,26 @@ impl ManagedRoot {
                     }
                 }
             }
-            let is_instant_cache_hit =
-                to_execute.is_empty() && !cached_summaries.is_empty() && !req.ruff_fix;
-            let to_check_unlocked: Vec<String> = if req.ruff_fix || !guard.pending_ruff_files.is_empty() {
+            let is_instant_cache_hit = to_execute.is_empty()
+                && !cached_summaries.is_empty()
+                && !req.ruff_fix
+                && guard.spec.policy.background_enabled;
+            let to_check_unlocked: Vec<String> = if is_instant_cache_hit {
+                // Keep pure instant cache hits strictly <5ms when background draining is active
+                // by serving cached lint diagnostics and waking the background worker for any
+                // pending lint files. In non-background mode, run pre-flight lint synchronously
+                // so lint-only edits are never silently suppressed.
+                if !guard.pending_ruff_files.is_empty() {
+                    self.condvar.notify_all();
+                }
+                Vec::new()
+            } else if req.ruff_fix || !guard.pending_ruff_files.is_empty() {
                 let pending: Vec<String> = guard
                     .pending_ruff_files
                     .iter()
                     .filter(|f| {
                         ruff_scope.contains(f.as_str())
-                            && ((!executing_rust && !is_instant_cache_hit) || !f.ends_with(".rs"))
+                            && (!executing_rust || !f.ends_with(".rs"))
                     })
                     .cloned()
                     .collect();
@@ -2612,6 +2627,8 @@ impl ManagedRoot {
                                                         .is_some_and(|nr| nr.outcome == *expected_out)
                                                 })
                                             })
+                                    } else if s.source.starts_with("cached_whole_for_k(") {
+                                        subfile_cache::cached_whole_for_k_record_matches(rec, s)
                                     } else {
                                         rec.outcome == s.outcome
                                             && rec.passed == s.passed
@@ -2637,7 +2654,10 @@ impl ManagedRoot {
                 if !stale_after_lint.is_empty() {
                     return Err(invalid(format!(
                         "SOURCE_CHANGED_DURING_TEST files={}; cached results invalidated during pre-flight lint, retry once edits settle",
-                        stale_after_lint.join(",")
+                        error_format::format_bounded_file_list(
+                            &stale_after_lint,
+                            error_format::MAX_ERROR_FILE_PREVIEW,
+                        )
                     ))
                     .into());
                 }
@@ -2907,6 +2927,8 @@ impl ManagedRoot {
                                                     .is_some_and(|nr| nr.outcome == *expected_out)
                                             })
                                         })
+                            } else if summary.source.starts_with("cached_whole_for_k(") {
+                                subfile_cache::cached_whole_for_k_record_matches(rec, summary)
                             } else {
                                 rec.outcome == summary.outcome
                                     && rec.passed == summary.passed
@@ -3061,10 +3083,11 @@ impl ManagedRoot {
                         )
                     {
                         guard.cache.insert(rec, &policy);
-                    } else if let Some(k_pat) = should_store_rust_subfile_k(
+                    } else if let Some(k_pat) = should_store_polyglot_subfile_k(
                         req,
                         &rec,
                         &rust_shared_target_files,
+                        &fe_runner_overridden_files,
                         &runtime_dep_untrackable,
                         rec_args_cacheable,
                         batch_has_rust_subk_match,
@@ -3076,7 +3099,11 @@ impl ManagedRoot {
                         )
                     {
                         let mut subk_rec = rec;
-                        subk_rec.dep_hash = effective_subfile_k_dep_hash(&subk_rec.dep_hash, &k_pat);
+                        subk_rec.dep_hash = effective_subfile_k_dep_hash_for_file(
+                            &subk_rec.test_file,
+                            &subk_rec.dep_hash,
+                            &k_pat,
+                        );
                         guard.cache.insert(subk_rec, &policy);
                     }
                 }
@@ -3125,7 +3152,10 @@ impl ManagedRoot {
                     }
                     extra_warnings.push(format!(
                         "SOURCE_CHANGED_DURING_TEST files={}: source changed while tests ran; failure diagnostics preserved (results not cached)",
-                        unstable_list.join(",")
+                        error_format::format_bounded_file_list(
+                            &unstable_list,
+                            error_format::MAX_ERROR_FILE_PREVIEW,
+                        )
                     ));
                 } else if !any_observed_failure
                     && unstable_passes.len() == unstable_list.len()
@@ -3155,7 +3185,10 @@ impl ManagedRoot {
                     }
                     extra_warnings.push(format!(
                         "SOURCE_CHANGED_DURING_TEST files={}: source changed during long Rust test; passing results preserved uncached ({requeued} requeued for background)",
-                        unstable_list.join(",")
+                        error_format::format_bounded_file_list(
+                            &unstable_list,
+                            error_format::MAX_ERROR_FILE_PREVIEW,
+                        )
                     ));
                 } else {
                     let _ = allow_partial_retry;
@@ -3164,7 +3197,10 @@ impl ManagedRoot {
                     self.flush_cache_detached();
                     return Err(invalid(format!(
                         "SOURCE_CHANGED_DURING_TEST files={}; result discarded ({requeued} requeued for background); the file was edited while tests ran, retry once edits settle",
-                        unstable_list.join(",")
+                        error_format::format_bounded_file_list(
+                            &unstable_list,
+                            error_format::MAX_ERROR_FILE_PREVIEW,
+                        )
                     ))
                     .into());
                 }
@@ -3833,6 +3869,8 @@ impl ManagedRoot {
                                                 .is_some_and(|nr| nr.outcome == *expected_out)
                                         })
                                     })
+                            } else if cs.source.starts_with("cached_whole_for_k(") {
+                                subfile_cache::cached_whole_for_k_record_matches(rec, cs)
                             } else {
                                 rec.outcome == cs.outcome
                                     && rec.passed == cs.passed
