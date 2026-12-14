@@ -225,7 +225,7 @@ fn memory_policy_rejects_excessive_limits_and_metrics_preserves_valid_prefix() {
         assert!(crate::catalog::is_executable_file(&non_exec));
     }
 
-    // Round 5: Bori's secondary MemoryPolicy bounds reject excessive batch & path-byte ceilings.
+    // Secondary MemoryPolicy bounds reject excessive batch & path-byte ceilings.
     let bad_batch = crate::policy::MemoryPolicy {
         background_batch_size: 512,
         ..Default::default()

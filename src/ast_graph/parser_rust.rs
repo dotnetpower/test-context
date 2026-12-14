@@ -1,4 +1,3 @@
-//! Layer: L6 | Domain: auto_healed
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

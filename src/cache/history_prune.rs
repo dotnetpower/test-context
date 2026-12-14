@@ -53,6 +53,17 @@ pub(super) fn needs_compaction(cache: &RootCache) -> bool {
                 return true;
             }
         }
+        if rec.dep_hash.starts_with("subk:") && !rec.node_results.is_empty() {
+            return true;
+        }
+        if !is_latest
+            && rec
+                .node_results
+                .values()
+                .any(|nr| nr.outcome.is_green() && !nr.output_snippet.is_empty())
+        {
+            return true;
+        }
         let is_subk = rec.dep_hash.starts_with("subk:");
         let protected = is_latest || cache.quarantined_keys.contains(k);
         let entry = counts
@@ -136,17 +147,29 @@ pub(super) fn compact_cache_history(cache: &mut RootCache) -> usize {
     }
 
     for (k, rec) in &mut cache.history_by_key {
-        if !rec.outcome.is_green() {
-            continue;
-        }
-        if latest_keys.contains(k) {
-            if truncate_utf8_in_place(&mut rec.output_snippet, MAX_GREEN_SNIPPET_BYTES) {
+        let is_latest = latest_keys.contains(k);
+        if rec.outcome.is_green() {
+            if is_latest {
+                if truncate_utf8_in_place(&mut rec.output_snippet, MAX_GREEN_SNIPPET_BYTES) {
+                    touched += 1;
+                }
+            } else if !rec.output_snippet.is_empty() {
+                rec.output_snippet.clear();
+                rec.output_snippet.shrink_to_fit();
                 touched += 1;
             }
-        } else if !rec.output_snippet.is_empty() {
-            rec.output_snippet.clear();
-            rec.output_snippet.shrink_to_fit();
+        }
+        if rec.dep_hash.starts_with("subk:") && !rec.node_results.is_empty() {
+            rec.node_results.clear();
             touched += 1;
+        } else if !is_latest {
+            for nr in rec.node_results.values_mut() {
+                if nr.outcome.is_green() && !nr.output_snippet.is_empty() {
+                    nr.output_snippet.clear();
+                    nr.output_snippet.shrink_to_fit();
+                    touched += 1;
+                }
+            }
         }
     }
 
@@ -300,5 +323,70 @@ mod tests {
             .filter(|r| r.dep_hash.starts_with("subk:"))
             .count();
         assert_eq!(subk_remaining, MAX_SUBK_HISTORY_PER_FILE);
+
+        // Superseded whole-file history preserves node_results entries (for branch-revert reuse)
+        // while clearing bloated green node.output_snippet payloads, and subk: records clear node_results.
+        let mut latest = mk_rec("src/lib.rs", "dh_latest", 200, TestOutcome::Passed, "ok");
+        latest.node_results.insert(
+            "test_active".to_string(),
+            CachedNodeResult {
+                nodeid: "test_active".to_string(),
+                outcome: TestOutcome::Passed,
+                duration_ms: 1,
+                output_snippet: "keep_latest".to_string(),
+            },
+        );
+        let mut old = mk_rec("src/lib.rs", "dh_old", 100, TestOutcome::Passed, "");
+        old.node_results.insert(
+            "test_old".to_string(),
+            CachedNodeResult {
+                nodeid: "test_old".to_string(),
+                outcome: TestOutcome::Passed,
+                duration_ms: 1,
+                output_snippet: "bloated_old_stdout".repeat(64),
+            },
+        );
+        let mut subk_rec = mk_rec("src/lib.rs", "subk:99", 150, TestOutcome::Passed, "");
+        subk_rec.node_results.insert(
+            "test_subk".to_string(),
+            CachedNodeResult {
+                nodeid: "test_subk".to_string(),
+                outcome: TestOutcome::Passed,
+                duration_ms: 1,
+                output_snippet: String::new(),
+            },
+        );
+        cache
+            .latest_by_file
+            .insert("src/lib.rs".to_string(), latest.clone());
+        cache
+            .history_by_key
+            .insert(RootCache::key("src/lib.rs", "dh_latest"), latest);
+        cache
+            .history_by_key
+            .insert(RootCache::key("src/lib.rs", "dh_old"), old);
+        cache
+            .history_by_key
+            .insert(RootCache::key("src/lib.rs", "subk:99"), subk_rec);
+        assert!(needs_compaction(&cache));
+        assert!(compact_cache_history(&mut cache) > 0);
+        let old_after = cache
+            .history_by_key
+            .get(&RootCache::key("src/lib.rs", "dh_old"))
+            .unwrap();
+        assert!(old_after.node_results.contains_key("test_old"));
+        assert!(old_after.node_results["test_old"].output_snippet.is_empty());
+        assert!(
+            cache
+                .history_by_key
+                .get(&RootCache::key("src/lib.rs", "subk:99"))
+                .unwrap()
+                .node_results
+                .is_empty()
+        );
+        assert_eq!(
+            cache.latest_by_file["src/lib.rs"].node_results["test_active"].output_snippet,
+            "keep_latest"
+        );
     }
 }

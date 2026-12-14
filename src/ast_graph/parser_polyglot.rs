@@ -1,4 +1,3 @@
-//! Layer: L6 | Domain: auto_healed
 use super::*;
 
 /// Parses polyglot source files within the supported scope:
@@ -387,13 +386,25 @@ pub(super) fn extract_c_includes_from_source(source: &str) -> Vec<(String, bool)
 }
 
 #[cfg(test)]
-mod bori_nl_oracle_mod_0a01d4ac {
-    #[allow(unused_imports)]
-    use super::*;
-
+mod proto_import_modifier_tests {
     #[test]
-    fn bori_nl_oracle_case_0a01d4ac() {
-        assert_eq!(crate::ast_graph::parse_polyglot_source("api.proto", "import weak \"common.proto\";\n").imports[0].module.as_str(), "common.proto");
-        assert_eq!(crate::ast_graph::parse_polyglot_source("api.proto", "import public \"common.proto\";\n").imports[0].module.as_str(), "common.proto");
+    fn parses_proto_weak_and_public_imports() {
+        assert_eq!(
+            crate::ast_graph::parse_polyglot_source("api.proto", "import weak \"common.proto\";\n")
+                .imports[0]
+                .module
+                .as_str(),
+            "common.proto"
+        );
+        assert_eq!(
+            crate::ast_graph::parse_polyglot_source(
+                "api.proto",
+                "import public \"common.proto\";\n"
+            )
+            .imports[0]
+            .module
+            .as_str(),
+            "common.proto"
+        );
     }
 }

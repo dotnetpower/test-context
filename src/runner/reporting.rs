@@ -1,4 +1,3 @@
-//! Layer: L6 | Domain: auto_healed
 use super::*;
 
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
@@ -1153,14 +1152,14 @@ pub(super) fn match_testcase_to_file(
 
 
 #[cfg(test)]
-mod bori_nl_oracle_mod_a66e48b6 {
-    #[allow(unused_imports)]
-    use super::*;
-
+mod target_sanitization_tests {
     #[test]
-    fn bori_nl_oracle_case_a66e48b6() {
+    fn sanitizes_control_chars_and_backticks_in_targets() {
         assert_eq!(crate::runner::clean_path_or_target("tests/a.py\0evil"), "");
         assert_eq!(crate::runner::clean_path_or_target("tests/a.py\nevil"), "");
-        assert_eq!(crate::runner::clean_path_or_target("`tests/a.py`"), "tests/a.py");
+        assert_eq!(
+            crate::runner::clean_path_or_target("`tests/a.py`"),
+            "tests/a.py"
+        );
     }
 }

@@ -1,4 +1,3 @@
-//! Layer: L6 | Domain: auto_healed
 use serde::{Deserialize, Serialize};
 
 pub const WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;

@@ -254,23 +254,70 @@ pub(super) fn prune_targets_for_k_filter(
     }
 
     // Collect files referenced by matching `#[path = "..."] mod ...;` declarations across the graph
-    // so renamed external module files are never dropped when filtering by module name.
+    // so renamed external module files are never dropped when filtering by module name, and also
+    // record every file declared as a standalone `mod` so pure `include!()` fragments can be folded
+    // into their kept owner file without dropping dual-role (`mod` + `include!()`) modules.
     let mut custom_path_targets_per_term: Vec<BTreeSet<String>> =
         vec![BTreeSet::new(); parsed_terms.len()];
+    let mut standalone_rs_mods: BTreeSet<String> = BTreeSet::new();
     for (decl_path, node) in &graph.files {
         if !decl_path.ends_with(".rs") {
             continue;
         }
+        let decl_dir = decl_path.rsplit_once('/').map_or("", |(d, _)| d);
+        let decl_stem = decl_path
+            .rsplit_once('/')
+            .map_or(decl_path.as_str(), |(_, f)| f)
+            .strip_suffix(".rs")
+            .unwrap_or("");
+        let mod_base_dir = if matches!(decl_stem, "lib" | "main" | "mod") {
+            decl_dir.to_string()
+        } else if decl_dir.is_empty() {
+            decl_stem.to_string()
+        } else {
+            format!("{decl_dir}/{decl_stem}")
+        };
+        let stem_anchor = if mod_base_dir.is_empty() {
+            "mod.rs".to_string()
+        } else {
+            format!("{mod_base_dir}/mod.rs")
+        };
         for m in &node.parsed.rust_mods {
-            let Some(cp) = m.custom_path.as_deref() else {
-                continue;
-            };
-            let Some(resolved_cp) = resolve_custom_mod_path(decl_path, cp) else {
-                continue;
-            };
-            for (idx, term) in parsed_terms.iter().enumerate() {
-                if term_matches_mod_decl(m, term) {
-                    custom_path_targets_per_term[idx].insert(resolved_cp.clone());
+            if let Some(cp) = m.custom_path.as_deref() {
+                for resolved_cp in [
+                    resolve_custom_mod_path(decl_path, cp),
+                    resolve_custom_mod_path(&stem_anchor, cp),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if graph.files.contains_key(&resolved_cp) {
+                        standalone_rs_mods.insert(resolved_cp.clone());
+                    }
+                    for (idx, term) in parsed_terms.iter().enumerate() {
+                        if term_matches_mod_decl(m, term) {
+                            custom_path_targets_per_term[idx].insert(resolved_cp.clone());
+                        }
+                    }
+                }
+            } else if !m.is_inline {
+                for base in [decl_dir, mod_base_dir.as_str()] {
+                    let c1 = if base.is_empty() {
+                        format!("{}.rs", m.name)
+                    } else {
+                        format!("{base}/{}.rs", m.name)
+                    };
+                    let c2 = if base.is_empty() {
+                        format!("{}/mod.rs", m.name)
+                    } else {
+                        format!("{base}/{}/mod.rs", m.name)
+                    };
+                    if graph.files.contains_key(&c1) {
+                        standalone_rs_mods.insert(c1);
+                    }
+                    if graph.files.contains_key(&c2) {
+                        standalone_rs_mods.insert(c2);
+                    }
                 }
             }
         }
@@ -279,6 +326,8 @@ pub(super) fn prune_targets_for_k_filter(
     let mut kept = Vec::with_capacity(targets.len());
     let mut matched_per_term = vec![0usize; parsed_terms.len()];
     let mut total_rs = 0usize;
+    let mut owner_includes: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
 
     for tf in &targets {
         if !tf.ends_with(".rs") {
@@ -338,6 +387,9 @@ pub(super) fn prune_targets_for_k_filter(
         }
 
         if any_term_matched {
+            if !included_files.is_empty() {
+                owner_includes.insert(tf.clone(), included_files);
+            }
             kept.push(tf.clone());
             continue;
         }
@@ -362,12 +414,71 @@ pub(super) fn prune_targets_for_k_filter(
                         .any(|s| s == "rust_dynamic_include")
             });
         if maybe_macro_or_include {
+            if !included_files.is_empty() {
+                owner_includes.insert(tf.clone(), included_files);
+            }
             kept.push(tf.clone());
         }
     }
 
     if total_rs == 0 || matched_per_term.contains(&0) {
         return targets;
+    }
+
+    // Fold pure static `include!()` fragments into their surviving same-crate owner file so
+    // subfile `-k` runs do not invoke Cargo separately on an unaddressable fragment (which always
+    // yields 0 matches and prevents instant cache hits). Preserve standalone `mod` files,
+    // crate/target roots, cross-crate includes, directly targeted fragments, and at least one
+    // surviving file in any cyclic `include!()` graph.
+    if kept.len() > 1 && !owner_includes.is_empty() {
+        let is_crate_target_root = |p: &str| -> bool {
+            let fname = p.rsplit_once('/').map_or(p, |(_, f)| f);
+            matches!(fname, "lib.rs" | "main.rs" | "build.rs")
+                || p.starts_with("tests/")
+                || p.contains("/tests/")
+                || p.starts_with("examples/")
+                || p.contains("/examples/")
+                || p.starts_with("benches/")
+                || p.contains("/benches/")
+                || p.starts_with("src/bin/")
+                || p.contains("/src/bin/")
+        };
+        let crate_dir_in_graph = |p: &str| -> Option<String> {
+            let mut cur = p.rsplit_once('/').map_or("", |(d, _)| d);
+            loop {
+                let manifest = if cur.is_empty() {
+                    "Cargo.toml".to_string()
+                } else {
+                    format!("{cur}/Cargo.toml")
+                };
+                if graph.files.contains_key(&manifest) {
+                    return Some(cur.to_string());
+                }
+                if cur.is_empty() {
+                    return None;
+                }
+                cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+        };
+        let mut folded: BTreeSet<String> = BTreeSet::new();
+        for f in &kept {
+            if !f.ends_with(".rs") || standalone_rs_mods.contains(f) || is_crate_target_root(f) {
+                continue;
+            }
+            let f_crate = crate_dir_in_graph(f);
+            let has_surviving_same_crate_owner = owner_includes.iter().any(|(owner, incs)| {
+                owner != f
+                    && !folded.contains(owner)
+                    && incs.iter().any(|inc| inc == f)
+                    && crate_dir_in_graph(owner) == f_crate
+            });
+            if has_surviving_same_crate_owner {
+                folded.insert(f.clone());
+            }
+        }
+        if !folded.is_empty() {
+            kept.retain(|f| !folded.contains(f));
+        }
     }
     kept
 }
@@ -653,6 +764,111 @@ mod tests {
             "manifest_root_included_test",
         );
         assert_eq!(manifest_kept, vec!["crates/app/src/tests.rs".to_string()]);
+
+        // Pure included fragment present alongside its owner in targets must fold into the owner
+        // so `-k` runs do not re-execute a 0-match fragment on every cached hit.
+        let folded = prune_targets_for_k_filter(
+            &graph,
+            vec![
+                "crates/app/src/billing/tests.rs".to_string(),
+                "crates/app/src/billing/billing_tests_tail.rs".to_string(),
+                "crates/app/src/other/tests.rs".to_string(),
+            ],
+            "billing_end_to_end_parity_gate",
+        );
+        assert_eq!(folded, vec!["crates/app/src/billing/tests.rs".to_string()]);
+
+        // Targeting the fragment alone without its owner must still preserve it
+        let direct_fragment = prune_targets_for_k_filter(
+            &graph,
+            vec!["crates/app/src/billing/billing_tests_tail.rs".to_string()],
+            "billing_end_to_end_parity_gate",
+        );
+        assert_eq!(
+            direct_fragment,
+            vec!["crates/app/src/billing/billing_tests_tail.rs".to_string()]
+        );
+
+        // If the included file is ALSO declared as a standalone `mod`, it must NOT be folded away
+        graph
+            .files
+            .get_mut("crates/app/src/billing/tests.rs")
+            .unwrap()
+            .parsed
+            .rust_mods
+            .push(RustModDecl {
+                name: "billing_tests_tail".to_string(),
+                custom_path: Some("billing_tests_tail.rs".to_string()),
+                is_inline: false,
+                is_cfg_test: false,
+            });
+        let dual_role = prune_targets_for_k_filter(
+            &graph,
+            vec![
+                "crates/app/src/billing/tests.rs".to_string(),
+                "crates/app/src/billing/billing_tests_tail.rs".to_string(),
+            ],
+            "billing_end_to_end_parity_gate",
+        );
+        assert_eq!(dual_role.len(), 2);
+
+        // Cyclic `include!()` between two files must NEVER fold both away to an empty list
+        let mut cyc_a = make_rs_node("crates/app/src/cyc_a.rs", &["cyc_test"], Vec::new());
+        cyc_a
+            .parsed
+            .defined_symbols
+            .push("rust_static_include:cyc_b.rs".to_string());
+        let mut cyc_b = make_rs_node("crates/app/src/cyc_b.rs", &["cyc_test"], Vec::new());
+        cyc_b
+            .parsed
+            .defined_symbols
+            .push("rust_static_include:cyc_a.rs".to_string());
+        graph
+            .files
+            .insert("crates/app/src/cyc_a.rs".to_string(), cyc_a);
+        graph
+            .files
+            .insert("crates/app/src/cyc_b.rs".to_string(), cyc_b);
+        let cyc_kept = prune_targets_for_k_filter(
+            &graph,
+            vec![
+                "crates/app/src/cyc_a.rs".to_string(),
+                "crates/app/src/cyc_b.rs".to_string(),
+            ],
+            "cyc_test",
+        );
+        assert!(
+            !cyc_kept.is_empty(),
+            "cyclic include!() must preserve at least one surviving owner"
+        );
+
+        // Cross-crate include must NOT fold away a file belonging to a different crate
+        graph.files.insert(
+            "crates/other_crate/Cargo.toml".to_string(),
+            make_rs_node("crates/other_crate/Cargo.toml", &[], Vec::new()),
+        );
+        let mut cross_owner =
+            make_rs_node("crates/other_crate/src/runner.rs", &["cross_test"], Vec::new());
+        cross_owner
+            .parsed
+            .defined_symbols
+            .push("rust_static_include:../../app/src/shared_frag.rs".to_string());
+        graph
+            .files
+            .insert("crates/other_crate/src/runner.rs".to_string(), cross_owner);
+        graph.files.insert(
+            "crates/app/src/shared_frag.rs".to_string(),
+            make_rs_node("crates/app/src/shared_frag.rs", &["cross_test"], Vec::new()),
+        );
+        let cross_kept = prune_targets_for_k_filter(
+            &graph,
+            vec![
+                "crates/other_crate/src/runner.rs".to_string(),
+                "crates/app/src/shared_frag.rs".to_string(),
+            ],
+            "cross_test",
+        );
+        assert_eq!(cross_kept.len(), 2);
 
         // Unresolved static include must fail closed and keep parent tests.rs
         graph

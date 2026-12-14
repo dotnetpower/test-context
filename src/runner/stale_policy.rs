@@ -2,7 +2,7 @@ use crate::cache::{CachedTestRecord, TestOutcome};
 
 /// Minimum Rust run duration (ms) before preserving concurrent-edit passing results as
 /// `passed_stale_uncached` instead of discarding multi-minute builds with a hard error.
-pub(super) const LONG_RUST_STALE_PRESERVE_MIN_MS: u64 = 15_000;
+pub(super) const LONG_RUST_STALE_PRESERVE_MIN_MS: u64 = 5_000;
 
 /// Decides whether passing Rust records that became stale due to a concurrent edit during a
 /// long compilation/execution should be returned with `passed_stale_uncached` (never written to
@@ -11,7 +11,7 @@ pub(super) const LONG_RUST_STALE_PRESERVE_MIN_MS: u64 = 15_000;
 /// Safety invariants:
 /// - `no_cache` explicit verification runs ALWAYS fail closed with `SOURCE_CHANGED_DURING_TEST`.
 /// - `TCTX_STRICT_STALE_ERROR=1` forces hard errors unconditionally.
-/// - Non-Rust tests (Python/Frontend) and fast runs (`< 15s`) keep strict error behavior.
+/// - Non-Rust tests (Python/Frontend) and fast runs (`< 5s`) keep strict error behavior.
 /// - Callers MUST NEVER insert preserved stale records into `RootCache`.
 #[must_use]
 pub(super) fn should_preserve_stale_rust_passes(

@@ -947,7 +947,14 @@ impl RootCache {
         cache.cached_memory_bytes = None;
         // Mark snapshot for compaction only AFTER WAL replay finishes so durable history
         // stays intact for cross-process rebase flakiness detection before compact_snapshot runs.
-        if !cache.is_fail_closed() && history_prune::needs_compaction(&cache) {
+        if !cache.is_fail_closed()
+            && (history_prune::needs_compaction(&cache)
+                || snapshot_io::should_compact_snapshot(
+                    cache.wal_valid_bytes,
+                    cache.last_snapshot_stamp.is_some(),
+                    false,
+                ))
+        {
             cache.needs_binary_migration = true;
         }
         let limit_policy = MemoryPolicy {

@@ -1,4 +1,3 @@
-//! Layer: L6 | Domain: auto_healed
 use crate::daemon::{self, Request};
 use crate::mcp::MAX_MESSAGE;
 use crate::runner::{
@@ -1882,12 +1881,12 @@ mod tests {
     fn rebases_relative_targets_when_subdir_root_is_promoted_to_workspace_root() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().canonicalize().unwrap();
-        let crate_dir = ws.join("lib_rs/bori_dev_discuss");
-        let sibling_dir = ws.join("lib_rs/bori_cog_kernels");
+        let crate_dir = ws.join("crates/core_service");
+        let sibling_dir = ws.join("crates/math_kernels");
         std::fs::create_dir_all(crate_dir.join("src")).unwrap();
         std::fs::create_dir_all(sibling_dir.join("src")).unwrap();
         std::fs::write(
-            crate_dir.join("src/owner_direct_discussion_answerer.rs"),
+            crate_dir.join("src/request_handler.rs"),
             "#[test] fn t() {}\n",
         )
         .unwrap();
@@ -1895,9 +1894,9 @@ mod tests {
 
         let mut run_args = json!({
             "targets": [
-                "src/owner_direct_discussion_answerer.rs",
-                "lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs",
-                "../bori_cog_kernels/src/lib.rs",
+                "src/request_handler.rs",
+                "crates/core_service/src/request_handler.rs",
+                "../math_kernels/src/lib.rs",
                 "."
             ]
         });
@@ -1911,10 +1910,10 @@ mod tests {
         assert_eq!(
             run_args["targets"],
             json!([
-                "lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs",
-                "lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs",
-                "lib_rs/bori_cog_kernels/src/lib.rs",
-                "lib_rs/bori_dev_discuss"
+                "crates/core_service/src/request_handler.rs",
+                "crates/core_service/src/request_handler.rs",
+                "crates/math_kernels/src/lib.rs",
+                "crates/core_service"
             ])
         );
 
@@ -1926,10 +1925,10 @@ mod tests {
             &crate_dir.to_string_lossy(),
             &crate_dir,
         );
-        assert_eq!(empty_run["targets"], json!(["lib_rs/bori_dev_discuss"]));
+        assert_eq!(empty_run["targets"], json!(["crates/core_service"]));
 
         let mut graph_args = json!({
-            "file": "src/owner_direct_discussion_answerer.rs"
+            "file": "src/request_handler.rs"
         });
         apply_subpath_root_to_arguments(
             "test_graph",
@@ -1940,7 +1939,7 @@ mod tests {
         );
         assert_eq!(
             graph_args["file"],
-            json!("lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs")
+            json!("crates/core_service/src/request_handler.rs")
         );
 
         let mut affected_empty = json!({"git_diff": true});
@@ -1953,7 +1952,7 @@ mod tests {
         );
         assert!(affected_empty.get("files").is_none());
 
-        let mut affected_explicit = json!({"files": ["src/owner_direct_discussion_answerer.rs"]});
+        let mut affected_explicit = json!({"files": ["src/request_handler.rs"]});
         apply_subpath_root_to_arguments(
             "test_affected",
             affected_explicit.as_object_mut().unwrap(),
@@ -1963,7 +1962,7 @@ mod tests {
         );
         assert_eq!(
             affected_explicit["files"],
-            json!(["lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs"])
+            json!(["crates/core_service/src/request_handler.rs"])
         );
     }
 
@@ -2007,12 +2006,19 @@ mod tests {
 }
 
 #[cfg(test)]
-mod bori_nl_oracle_mod_8934bf8d {
-    #[allow(unused_imports)]
-    use super::*;
-
+mod mcp_dispatch_argument_validation_tests {
     #[test]
-    fn bori_nl_oracle_case_8934bf8d() {
-        assert_eq!({ let r = crate::shared_mcp::dispatch_with_root(serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"test_workspaces","arguments":[1,2,3]}}), None).unwrap(); r["error"]["code"].to_string() }, "-32602");
+    fn rejects_non_object_tool_arguments_with_invalid_params() {
+        let r = crate::shared_mcp::dispatch_with_root(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "test_workspaces", "arguments": [1, 2, 3]}
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(r["error"]["code"].to_string(), "-32602");
     }
 }

@@ -1200,4 +1200,190 @@ const css = readFileSync(`${REPO_ROOT}a.css`, "utf8");
             "editing pinned excluded JSON shard must invalidate dep_hash"
         );
     }
+
+    #[test]
+    fn self_url_dynamic_asset_url_and_vite_configure_server_io_are_classified_precisely() {
+        // 1-arg `new URL(import.meta.url)` is a static self-path idiom: neither dynamic import nor dynamic io
+        let self_url_src = r#"
+import path from "node:path";
+const scriptDir = path.dirname(new URL(import.meta.url).pathname);
+export const rootDir = path.resolve(scriptDir, "..");
+"#;
+        let parsed_self = super::super::parse_frontend_source(self_url_src);
+        assert!(
+            !parsed_self
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_import" || s == "fe_dynamic_io"),
+            "1-arg new URL(import.meta.url) must stay clean: {:?}",
+            parsed_self.defined_symbols
+        );
+
+        // Dynamic asset `new URL(\`../../assets/\${name}/\`, import.meta.url)` outside Worker/import -> `fe_dynamic_io` only
+        let asset_url_src = r#"
+import { fileURLToPath } from "node:url";
+export function iconDir(name: string) {
+  return fileURLToPath(new URL(`../../assets/${name}/`, import.meta.url));
+}
+"#;
+        let parsed_asset = super::super::parse_frontend_source(asset_url_src);
+        assert!(
+            !parsed_asset
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_import"),
+            "asset-path dynamic new URL must not emit fe_dynamic_import: {:?}",
+            parsed_asset.defined_symbols
+        );
+        assert!(
+            parsed_asset
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_io"),
+            "asset-path dynamic new URL must still emit fe_dynamic_io: {:?}",
+            parsed_asset.defined_symbols
+        );
+
+        // Dynamic `new Worker(new URL(...))` MUST still fail closed with `fe_dynamic_import`
+        let worker_url_src = r#"
+export function spawn(name: string) {
+  return new Worker(new URL(`./workers/${name}.js`, import.meta.url));
+}
+"#;
+        let parsed_worker = super::super::parse_frontend_source(worker_url_src);
+        assert!(
+            parsed_worker
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_import"),
+            "dynamic Worker(new URL(...)) must fail closed with fe_dynamic_import: {:?}",
+            parsed_worker.defined_symbols
+        );
+
+        // Vite dev-server `configureServer` fs middleware does not taint config with `fe_dynamic_io`,
+        // while top-level config fs calls still fail closed.
+        let vite_dev_hook_src = r#"
+import fs from "node:fs";
+import path from "node:path";
+function serveWasm() {
+  return {
+    name: "serve-wasm",
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const p = path.resolve(server.config.root, "node_modules/pkg/a.wasm");
+        if (fs.existsSync(p)) {
+          fs.createReadStream(p).pipe(res);
+          return;
+        }
+        next();
+      });
+    },
+  };
+}
+export default { plugins: [serveWasm()] };
+"#;
+        let parsed_vite_hook = super::super::parse_frontend_source(vite_dev_hook_src);
+        assert!(
+            !parsed_vite_hook
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_import" || s == "fe_dynamic_io"),
+            "dev-only configureServer fs middleware must not emit fe_dynamic_io: {:?}",
+            parsed_vite_hook.defined_symbols
+        );
+
+        let vite_top_level_fs = r#"
+import fs from "node:fs";
+const entries = fs.readdirSync("./plugins");
+export default { define: { __PLUGINS__: JSON.stringify(entries) } };
+"#;
+        let parsed_vite_top = super::super::parse_frontend_source(vite_top_level_fs);
+        assert!(
+            parsed_vite_top
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_io"),
+            "top-level config fs.readdirSync must still emit fe_dynamic_io: {:?}",
+            parsed_vite_top.defined_symbols
+        );
+
+        // Adversarial: `if (configureServer(cfg)) { fs.readdirSync(...); }` and ASI call before
+        // `export default defineConfig(...)` must NOT suppress top-level config `fe_dynamic_io`!
+        let if_call_bypass = r#"
+import fs from "node:fs";
+if (configureServer(cfg)) {
+  const entries = fs.readdirSync("./plugins");
+}
+"#;
+        assert!(
+            super::super::parse_frontend_source(if_call_bypass)
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_io"),
+            "if (configureServer(cfg)) must NOT suppress fe_dynamic_io"
+        );
+        let asi_call_bypass = r#"
+import fs from "node:fs";
+configureServer(helper)
+export default defineConfig(() => {
+  const entries = fs.readdirSync("./plugins");
+  return { define: { __E__: JSON.stringify(entries) } };
+});
+"#;
+        assert!(
+            super::super::parse_frontend_source(asi_call_bypass)
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_io"),
+            "ASI configureServer(helper) before defineConfig must NOT suppress fe_dynamic_io"
+        );
+
+        // TS inline object return type on `configureServer` must still recognize the hook body
+        let ts_ret_hook = r#"
+import fs from "node:fs";
+export default {
+  plugins: [{
+    name: "ts-dev",
+    configureServer(server): { close(): void } | void {
+      if (fs.existsSync(server.config.root)) return;
+    },
+  }],
+};
+"#;
+        assert!(
+            !super::super::parse_frontend_source(ts_ret_hook)
+                .defined_symbols
+                .iter()
+                .any(|s| s == "fe_dynamic_io"),
+            "TS inline return type on configureServer must mask hook body fs I/O"
+        );
+
+        // Runtime HTTP URL `navigator.serviceWorker.register(scriptUrl)` must NOT falsely taint browser tests
+        assert!(
+            !super::super::parse_frontend_source(
+                "navigator.serviceWorker.register(scriptUrl, { scope });"
+            )
+            .defined_symbols
+            .iter()
+            .any(|s| s == "fe_dynamic_import"),
+            "runtime HTTP scriptUrl in serviceWorker.register must not emit fe_dynamic_import"
+        );
+
+        // Indirect and wrapped dynamic Worker / serviceWorker.register(import.meta) loaders must fail closed
+        for bad_worker in [
+            "const u = new URL(`./workers/${name}.js`, import.meta.url); new Worker(u);",
+            "new Worker(fileURLToPath(new URL(`./workers/${name}.js`, import.meta.url)));",
+            "navigator.serviceWorker.register(new URL(`./sw-${env}.js`, import.meta.url));",
+        ] {
+            let parsed = super::super::parse_frontend_source(bad_worker);
+            assert!(
+                parsed
+                    .defined_symbols
+                    .iter()
+                    .any(|s| s == "fe_dynamic_import"),
+                "indirect/wrapped dynamic worker must emit fe_dynamic_import for `{bad_worker}`: {:?}",
+                parsed.defined_symbols
+            );
+        }
+    }
 }

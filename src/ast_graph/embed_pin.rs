@@ -9,7 +9,11 @@ pub(crate) fn is_sensitive_or_secret_rel(rel: &Path) -> bool {
         let Some(name) = comp.as_os_str().to_str() else {
             return true;
         };
-        if is_excluded_dir_name(name) {
+        // Allow committed repository documentation/workflow templates under `.github/`
+        // (still subject to secret-filename, symlink, gitignore, and size checks below),
+        // while keeping VCS internals (`.git`), credentials (`.ssh`/`.aws`/`.env`), and
+        // build/cache directories strictly blocked.
+        if name != ".github" && is_excluded_dir_name(name) {
             return true;
         }
         let low = name.to_ascii_lowercase();
@@ -102,6 +106,40 @@ mod tests {
             dir.path(),
             rel,
             &full,
+            1024 * 1024
+        ));
+
+        // Committed static docs under `.github/` may be pinned, while `.github/` secrets and `.git/` remain blocked
+        let gh_rel = Path::new(".github/skills/guide/references/playbook.md");
+        let gh_full = dir.path().join(gh_rel);
+        std::fs::create_dir_all(gh_full.parent().unwrap()).unwrap();
+        std::fs::write(&gh_full, "# playbook\n").unwrap();
+        assert!(can_pin_excluded_compile_embed(
+            dir.path(),
+            gh_rel,
+            &gh_full,
+            1024 * 1024
+        ));
+
+        let gh_secret_rel = Path::new(".github/secrets/signing.pem");
+        let gh_secret_full = dir.path().join(gh_secret_rel);
+        std::fs::create_dir_all(gh_secret_full.parent().unwrap()).unwrap();
+        std::fs::write(&gh_secret_full, "key").unwrap();
+        assert!(!can_pin_excluded_compile_embed(
+            dir.path(),
+            gh_secret_rel,
+            &gh_secret_full,
+            1024 * 1024
+        ));
+
+        let git_rel = Path::new(".git/HEAD");
+        let git_full = dir.path().join(git_rel);
+        std::fs::create_dir_all(git_full.parent().unwrap()).unwrap();
+        std::fs::write(&git_full, "ref: refs/heads/main\n").unwrap();
+        assert!(!can_pin_excluded_compile_embed(
+            dir.path(),
+            git_rel,
+            &git_full,
             1024 * 1024
         ));
     }

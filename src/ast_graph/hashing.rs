@@ -1463,24 +1463,24 @@ mod wp5_cacheability_isolation_tests {
     fn rust_test_embedding_dynamic_browser_js_template_remains_cacheable() {
         let mut graph = DependencyGraph::new();
         graph.insert_file_bytes(
-            "console_rs/Cargo.toml",
-            b"[package]\nname = \"console_rs\"\nversion = \"0.1.0\"\n",
+            "web_console/Cargo.toml",
+            b"[package]\nname = \"web_console\"\nversion = \"0.1.0\"\n",
         );
         graph.insert_file_bytes(
-            "console_rs/templates/app.js",
+            "web_console/templates/app.js",
             b"export async function boot(name) { return await import(name); }\n",
         );
         graph.insert_file_bytes(
-            "console_rs/src/lib.rs",
+            "web_console/src/lib.rs",
             b"const TPL: &str = include_str!(\"../templates/app.js\");\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert!(!super::TPL.is_empty()); } }\n",
         );
         graph.recompute_edges();
         graph.recompute_all_test_hashes();
 
         assert!(
-            !graph.untrackable_tests.contains("console_rs/src/lib.rs"),
+            !graph.untrackable_tests.contains("web_console/src/lib.rs"),
             "Rust test embedding static browser JS must stay cacheable: {:?}",
-            graph.untrackable_reasons_for("console_rs/src/lib.rs")
+            graph.untrackable_reasons_for("web_console/src/lib.rs")
         );
     }
 

@@ -1,4 +1,3 @@
-//! Layer: L6 | Domain: auto_healed
 use super::*;
 
 /// Checks whether a Rust test file `test_file` (workspace-relative) belongs to an explicit Cargo
@@ -2103,13 +2102,30 @@ pub fn normalize_cargo_config_args(origin_dir: &Path, extra_args: &[String]) -> 
 
 
 #[cfg(test)]
-mod bori_nl_oracle_mod_467b8f22 {
-    #[allow(unused_imports)]
-    use super::*;
-
+mod cargo_target_tree_boundary_tests {
     #[test]
-    fn bori_nl_oracle_case_467b8f22() {
-        assert_eq!({ let base = std::env::temp_dir().join(format!("tctx_r8_bori_{}", std::process::id())); let crate_dir = base.join("crate_a"); let outside = base.join("outside.rs"); let _ = std::fs::create_dir_all(&crate_dir); let _ = std::fs::write(&outside, "pub fn x() {}\n"); let got = crate::runner::collect_rust_target_tree_files(&crate_dir, outside.to_str().unwrap(), false).len(); let _ = std::fs::remove_dir_all(&base); got.to_string() }, "0");
-        assert_eq!({ let base = std::env::temp_dir().join(format!("tctx_r8_bori_ok_{}", std::process::id())); let _ = std::fs::create_dir_all(base.join("src")); let _ = std::fs::write(base.join("src/lib.rs"), "pub fn ok() {}\n"); let got = crate::runner::collect_rust_target_tree_files(&base, "src/lib.rs", false).len(); let _ = std::fs::remove_dir_all(&base); got.to_string() }, "1");
+    fn rejects_external_target_file_and_collects_in_crate_lib() {
+        let base = std::env::temp_dir().join(format!("tctx_target_tree_{}", std::process::id()));
+        let crate_dir = base.join("crate_a");
+        let outside = base.join("outside.rs");
+        let _ = std::fs::create_dir_all(&crate_dir);
+        let _ = std::fs::write(&outside, "pub fn x() {}\n");
+        let outside_count = crate::runner::collect_rust_target_tree_files(
+            &crate_dir,
+            outside.to_str().unwrap(),
+            false,
+        )
+        .len();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(outside_count, 0);
+
+        let base_ok =
+            std::env::temp_dir().join(format!("tctx_target_tree_ok_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(base_ok.join("src"));
+        let _ = std::fs::write(base_ok.join("src/lib.rs"), "pub fn ok() {}\n");
+        let inside_count =
+            crate::runner::collect_rust_target_tree_files(&base_ok, "src/lib.rs", false).len();
+        let _ = std::fs::remove_dir_all(&base_ok);
+        assert_eq!(inside_count, 1);
     }
 }

@@ -751,6 +751,176 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
         &tokens,
         &node_fs_fn_aliases,
     );
+    // Collect brace-balanced token spans for Vite dev-server middleware hooks
+    // (`configureServer` / `configurePreviewServer`). Filesystem calls inside these
+    // hooks only run during `vite dev` / `vite preview`, never during unit test execution
+    // or module/alias resolution; `import(dyn)`, `eval`, and `child_process` remain strict.
+    let dev_server_hook_ranges: Vec<(usize, usize)> = {
+        let mut ranges = Vec::new();
+        let len = tokens.len();
+        let mut k = 0usize;
+        while k < len {
+            let is_decl_pos = k > 0
+                && match tokens.get(k - 1) {
+                    Some(JsToken::LBrace | JsToken::Comma | JsToken::Semi) => true,
+                    Some(JsToken::Ident(prev)) if prev == "async" => {
+                        k >= 2
+                            && matches!(
+                                tokens.get(k - 2),
+                                Some(JsToken::LBrace | JsToken::Comma | JsToken::Semi)
+                            )
+                    }
+                    _ => false,
+                };
+            if is_decl_pos
+                && matches!(
+                    &tokens[k],
+                    JsToken::Ident(name)
+                        if name == "configureServer" || name == "configurePreviewServer"
+                )
+            {
+                let mut cursor = k + 1;
+                let is_prop_colon = matches!(tokens.get(cursor), Some(JsToken::Colon));
+                let mut is_fn_expr = false;
+                if is_prop_colon {
+                    cursor += 1;
+                    if matches!(tokens.get(cursor), Some(JsToken::Ident(a)) if a == "async") {
+                        cursor += 1;
+                    }
+                    if matches!(tokens.get(cursor), Some(JsToken::Ident(f)) if f == "function") {
+                        is_fn_expr = true;
+                        cursor += 1;
+                    }
+                }
+                if matches!(tokens.get(cursor), Some(JsToken::LParen)) {
+                    let mut pdepth = 1usize;
+                    cursor += 1;
+                    while cursor < len && pdepth > 0 {
+                        match tokens[cursor] {
+                            JsToken::LParen => pdepth += 1,
+                            JsToken::RParen => pdepth -= 1,
+                            _ => {}
+                        }
+                        cursor += 1;
+                    }
+                    // After parameter `)`, allow ONLY:
+                    // - Optional TypeScript return-type annotation (`: <balanced type expr>`), and
+                    // - Arrow `=>` (`Other`) for colon-property arrow functions (not `function` expr),
+                    // immediately followed by the body `{`. Never cross statement/control keywords
+                    // or unmatched `)` so calls like `if (configureServer(x)) { ... }` or ASI
+                    // `configureServer(x)\nexport default ...` can never swallow unrelated blocks.
+                    let mut valid_sig = true;
+                    if matches!(tokens.get(cursor), Some(JsToken::Colon)) {
+                        cursor += 1;
+                        let mut type_depth = 0usize;
+                        let mut type_steps = 0usize;
+                        while cursor < len && type_steps < 64 {
+                            match &tokens[cursor] {
+                                JsToken::LBrace if type_depth == 0 => {
+                                    // Distinguish TS inline object return type `{ ... } | ...` or `{ ... } {`
+                                    // from the function body `{` by scanning balanced `{ ... }` and checking
+                                    // whether another `{` or `=>` or `|`/`&` follows!
+                                    let mut probe = cursor + 1;
+                                    let mut d = 1usize;
+                                    while probe < len && d > 0 {
+                                        match tokens[probe] {
+                                            JsToken::LBrace => d += 1,
+                                            JsToken::RBrace => d -= 1,
+                                            _ => {}
+                                        }
+                                        probe += 1;
+                                    }
+                                    if d == 0
+                                        && matches!(
+                                            tokens.get(probe),
+                                            Some(JsToken::LBrace | JsToken::Other)
+                                        )
+                                    {
+                                        cursor = probe;
+                                        type_steps += 1;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                JsToken::LParen | JsToken::LBracket | JsToken::LBrace => {
+                                    type_depth += 1;
+                                }
+                                JsToken::RParen | JsToken::RBracket | JsToken::RBrace => {
+                                    if type_depth == 0 {
+                                        valid_sig = false;
+                                        break;
+                                    }
+                                    type_depth -= 1;
+                                }
+                                JsToken::Semi => {
+                                    valid_sig = false;
+                                    break;
+                                }
+                                JsToken::Ident(kw)
+                                    if type_depth == 0
+                                        && matches!(
+                                            kw.as_str(),
+                                            "export"
+                                                | "import"
+                                                | "return"
+                                                | "if"
+                                                | "for"
+                                                | "while"
+                                                | "const"
+                                                | "let"
+                                                | "var"
+                                                | "function"
+                                                | "class"
+                                        ) =>
+                                {
+                                    valid_sig = false;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            cursor += 1;
+                            type_steps += 1;
+                        }
+                        if type_depth != 0 {
+                            valid_sig = false;
+                        }
+                    } else if is_prop_colon && !is_fn_expr {
+                        // Arrow property form `configureServer: (s) => { ... }` (`=>` tokenizes as `Other`)
+                        if matches!(tokens.get(cursor), Some(JsToken::Other)) {
+                            cursor += 1;
+                        } else {
+                            valid_sig = false;
+                        }
+                    }
+                    if valid_sig && matches!(tokens.get(cursor), Some(JsToken::LBrace)) {
+                        let start_body = cursor;
+                        let mut bdepth = 1usize;
+                        cursor += 1;
+                        while cursor < len && bdepth > 0 {
+                            match tokens[cursor] {
+                                JsToken::LBrace => bdepth += 1,
+                                JsToken::RBrace => bdepth -= 1,
+                                _ => {}
+                            }
+                            cursor += 1;
+                        }
+                        if bdepth == 0 {
+                            ranges.push((start_body, cursor));
+                            k = cursor;
+                            continue;
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+        ranges
+    };
+    let in_dev_server_hook = |tok_idx: usize| -> bool {
+        dev_server_hook_ranges
+            .iter()
+            .any(|&(s, e)| tok_idx >= s && tok_idx < e)
+    };
     let n = tokens.len();
     let mut i = 0usize;
 
@@ -1112,7 +1282,10 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                         // (`statSync`, `lstatSync`, `accessSync`, `existsSync`) are runtime filesystem
                         // I/O rather than dynamic module loading; emit `fe_dynamic_io` (symmetric with
                         // `rust_dynamic_io`) so config files fail closed while app code stays cacheable.
-                        defined_symbols.insert("fe_dynamic_io".to_string());
+                        // Skip emitting `fe_dynamic_io` inside Vite dev-server-only `configureServer` hooks.
+                        if !in_dev_server_hook(i) {
+                            defined_symbols.insert("fe_dynamic_io".to_string());
+                        }
                         i += 1;
                         continue;
                     }
@@ -1160,7 +1333,7 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                         {
                             data_refs.insert(clean.clone());
                             defined_symbols.insert(format!("fe_raw_fs:{clean}"));
-                        } else {
+                        } else if !in_dev_server_hook(i) {
                             // Normalized empty path (e.g. `"./"`), `"."`, literal edge whitespace,
                             // POSIX literal backslash, or absolute path: emit `fe_dynamic_io`.
                             defined_symbols.insert("fe_dynamic_io".to_string());
@@ -1179,18 +1352,95 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                         }
                     } else if !is_static_new_url
                         && !matches!(tokens.get(i + 2), Some(JsToken::RParen))
+                        && !in_dev_server_hook(i)
                     {
                         defined_symbols.insert("fe_dynamic_io".to_string());
                     }
-                } else if is_fs_mod_member {
+                } else if is_fs_mod_member && !in_dev_server_hook(i) {
                     // Indirect filesystem function value (e.g. `const load = fs.readFileSync;`
                     // or `const load = require('node:fs').readFileSync;`): emit `fe_dynamic_io`.
                     defined_symbols.insert("fe_dynamic_io".to_string());
                 } else if is_aliased_fn
+                    && !in_dev_server_hook(i)
                     && !matches!(tokens.get(i.saturating_sub(1)), Some(JsToken::Dot | JsToken::LBrace | JsToken::Comma))
                     && !matches!(tokens.get(i + 1), Some(JsToken::RBrace | JsToken::Comma))
                 {
                     defined_symbols.insert("fe_dynamic_io".to_string());
+                }
+                i += 1;
+            }
+            JsToken::Ident(kw)
+                if (kw == "Worker" || kw == "SharedWorker" || kw == "register")
+                    && matches!(tokens.get(i + 1), Some(JsToken::LParen)) =>
+            {
+                let is_service_worker_register = kw == "register"
+                    && i >= 2
+                    && matches!(tokens.get(i - 1), Some(JsToken::Dot))
+                    && matches!(tokens.get(i - 2), Some(JsToken::Ident(sw)) if sw == "serviceWorker");
+                let is_worker_ctor = (kw == "Worker" || kw == "SharedWorker")
+                    && i >= 1
+                    && matches!(tokens.get(i - 1), Some(JsToken::Ident(nw)) if nw == "new");
+                if is_worker_ctor || is_service_worker_register {
+                    let is_static_str = matches!(
+                        tokens.get(i + 2),
+                        Some(JsToken::StringLit(s)) if !s.is_empty()
+                    ) && matches!(
+                        tokens.get(i + 3),
+                        Some(JsToken::RParen | JsToken::Comma)
+                    );
+                    let static_url_after_rparen = if matches!(tokens.get(i + 12), Some(JsToken::RParen)) {
+                        Some(i + 13)
+                    } else if matches!(tokens.get(i + 12), Some(JsToken::Comma))
+                        && matches!(tokens.get(i + 13), Some(JsToken::RParen))
+                    {
+                        Some(i + 14)
+                    } else {
+                        None
+                    };
+                    let is_static_new_url = matches!(tokens.get(i + 2), Some(JsToken::Ident(nw)) if nw == "new")
+                        && matches!(tokens.get(i + 3), Some(JsToken::Ident(u)) if u == "URL")
+                        && matches!(tokens.get(i + 4), Some(JsToken::LParen))
+                        && matches!(tokens.get(i + 5), Some(JsToken::StringLit(s)) if !s.is_empty())
+                        && matches!(tokens.get(i + 6), Some(JsToken::Comma))
+                        && matches!(tokens.get(i + 7), Some(JsToken::Ident(im)) if im == "import")
+                        && matches!(tokens.get(i + 8), Some(JsToken::Dot))
+                        && matches!(tokens.get(i + 9), Some(JsToken::Ident(m)) if m == "meta")
+                        && matches!(tokens.get(i + 10), Some(JsToken::Dot))
+                        && matches!(tokens.get(i + 11), Some(JsToken::Ident(u)) if u == "url")
+                        && static_url_after_rparen.is_some_and(|after| {
+                            matches!(tokens.get(after), Some(JsToken::RParen | JsToken::Comma))
+                        });
+                    if is_worker_ctor {
+                        if !is_static_str && !is_static_new_url {
+                            defined_symbols.insert("fe_dynamic_import".to_string());
+                        }
+                    } else if is_service_worker_register && !is_static_str && !is_static_new_url {
+                        // `navigator.serviceWorker.register(httpScriptUrl)` normally receives a
+                        // runtime HTTP path string (e.g. `/sw.js`), never loaded as a local module
+                        // in unit tests; fail closed only when it computes a local `import.meta` URL.
+                        let mut j = i + 2;
+                        let mut depth = 1usize;
+                        let mut has_import_meta = false;
+                        while j < n && depth > 0 {
+                            match &tokens[j] {
+                                JsToken::LParen => depth += 1,
+                                JsToken::RParen => depth -= 1,
+                                JsToken::Ident(im)
+                                    if im == "import"
+                                        && matches!(tokens.get(j + 1), Some(JsToken::Dot))
+                                        && matches!(tokens.get(j + 2), Some(JsToken::Ident(m)) if m == "meta") =>
+                                {
+                                    has_import_meta = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if has_import_meta {
+                            defined_symbols.insert("fe_dynamic_import".to_string());
+                        }
+                    }
                 }
                 i += 1;
             }
@@ -1212,6 +1462,60 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                     continue;
                 }
                 if matches!(tokens.get(i + 1), Some(JsToken::LParen)) {
+                    // 1-arg static self-URL idiom: `new URL(import.meta.url)` (e.g.
+                    // `path.dirname(new URL(import.meta.url).pathname)`) resolves only to
+                    // the current module's own URL and is neither a dynamic import nor dynamic I/O.
+                    let self_url_advance: Option<usize> = if matches!(
+                        tokens.get(i + 2),
+                        Some(JsToken::Ident(im)) if im == "import"
+                    ) && matches!(tokens.get(i + 3), Some(JsToken::Dot))
+                        && matches!(tokens.get(i + 4), Some(JsToken::Ident(m)) if m == "meta")
+                        && matches!(tokens.get(i + 5), Some(JsToken::Dot))
+                        && matches!(tokens.get(i + 6), Some(JsToken::Ident(u)) if u == "url")
+                    {
+                        if matches!(tokens.get(i + 7), Some(JsToken::RParen)) {
+                            Some(8)
+                        } else if matches!(tokens.get(i + 7), Some(JsToken::Comma))
+                            && matches!(tokens.get(i + 8), Some(JsToken::RParen))
+                        {
+                            Some(9)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(adv) = self_url_advance {
+                        i += adv;
+                        continue;
+                    }
+                    // Determine whether this `new URL(...)` is directly feeding a module/worker loader
+                    // (`new Worker(new URL(...))`, `new SharedWorker(new URL(...))`, `import(new URL(...))`).
+                    let feeds_module_or_worker_loader = {
+                        let mut back = i;
+                        let mut found = false;
+                        for _ in 0..4 {
+                            if back == 0 {
+                                break;
+                            }
+                            back -= 1;
+                            match &tokens[back] {
+                                JsToken::Ident(prev) if prev == "new" => continue,
+                                JsToken::LParen => continue,
+                                JsToken::Ident(prev)
+                                    if matches!(
+                                        prev.as_str(),
+                                        "Worker" | "SharedWorker" | "import"
+                                    ) =>
+                                {
+                                    found = true;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        found
+                    };
                     if let Some(JsToken::StringLit(spec)) = tokens.get(i + 2)
                         && matches!(tokens.get(i + 3), Some(JsToken::Comma))
                         && matches!(tokens.get(i + 4), Some(JsToken::Ident(im)) if im == "import")
@@ -1336,44 +1640,54 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                                     defined_symbols.insert(format!("fe_raw_import:{rel_url}"));
                                 }
                             }
-                        } else if spec.is_empty() {
-                            // Interpolated template literal (`new URL(\`./assets/${name}.txt\`, import.meta.url)`)
-                            // tokenizes to an empty `StringLit("")`: fail closed!
-                            defined_symbols.insert("fe_dynamic_import".to_string());
-                        }
-                        i += advance;
-                        continue;
-                    }
-                    // Also check non-literal first argument OR parenthesized/computed `import.meta.*`
-                    // base (e.g. `new URL(relPath, import.meta.url)`, `new URL('./a.js', (import.meta.url))`,
-                    // or `new URL('./a.bin', import.meta.resolve('./other.js'))`) at any paren nesting depth:
-                    let mut j = i + 2;
-                    let mut depth = 1usize;
-                    let mut saw_import_meta = false;
-                    while j < n && depth > 0 {
-                        match &tokens[j] {
-                            JsToken::LParen => depth += 1,
-                            JsToken::RParen => depth -= 1,
-                            JsToken::Ident(im)
-                                if im == "import"
-                                    && matches!(tokens.get(j + 1), Some(JsToken::Dot))
-                                    && matches!(tokens.get(j + 2), Some(JsToken::Ident(m)) if m == "meta")
-                                    && matches!(tokens.get(j + 3), Some(JsToken::Dot))
-                                    && matches!(
-                                        tokens.get(j + 4),
-                                        Some(JsToken::Ident(u)) if u == "url" || u == "resolve"
-                                    ) =>
-                            {
-                                saw_import_meta = true;
-                                break;
+                            } else if spec.is_empty() {
+                                // Interpolated template literal (`new URL(`./assets/${name}.txt`, import.meta.url)`)
+                                // tokenizes to an empty `StringLit("")`: emit `fe_dynamic_import` when feeding
+                                // Worker/SharedWorker/import(), otherwise classify as runtime asset `fe_dynamic_io`.
+                                if feeds_module_or_worker_loader {
+                                    defined_symbols.insert("fe_dynamic_import".to_string());
+                                } else if !in_dev_server_hook(i) {
+                                    defined_symbols.insert("fe_dynamic_io".to_string());
+                                }
                             }
-                            _ => {}
+                            i += advance;
+                            continue;
                         }
-                        j += 1;
-                    }
-                    if saw_import_meta {
-                        defined_symbols.insert("fe_dynamic_import".to_string());
-                    }
+                        // Also check non-literal first argument OR parenthesized/computed `import.meta.*`
+                        // base (e.g. `new URL(relPath, import.meta.url)`, `new URL('./a.js', (import.meta.url))`,
+                        // or `new URL('./a.bin', import.meta.resolve('./other.js'))`) at any paren nesting depth:
+                        let mut j = i + 2;
+                        let mut depth = 1usize;
+                        let mut saw_import_meta_url = false;
+                        let mut saw_import_meta_resolve = false;
+                        while j < n && depth > 0 {
+                            match &tokens[j] {
+                                JsToken::LParen => depth += 1,
+                                JsToken::RParen => depth -= 1,
+                                JsToken::Ident(im)
+                                    if im == "import"
+                                        && matches!(tokens.get(j + 1), Some(JsToken::Dot))
+                                        && matches!(tokens.get(j + 2), Some(JsToken::Ident(m)) if m == "meta")
+                                        && matches!(tokens.get(j + 3), Some(JsToken::Dot)) =>
+                                {
+                                    if matches!(tokens.get(j + 4), Some(JsToken::Ident(u)) if u == "resolve")
+                                    {
+                                        saw_import_meta_resolve = true;
+                                        break;
+                                    } else if matches!(tokens.get(j + 4), Some(JsToken::Ident(u)) if u == "url")
+                                    {
+                                        saw_import_meta_url = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if saw_import_meta_resolve || (saw_import_meta_url && feeds_module_or_worker_loader) {
+                            defined_symbols.insert("fe_dynamic_import".to_string());
+                        } else if saw_import_meta_url && !in_dev_server_hook(i) {
+                            defined_symbols.insert("fe_dynamic_io".to_string());
+                        }
                 }
                 i += 1;
             }
