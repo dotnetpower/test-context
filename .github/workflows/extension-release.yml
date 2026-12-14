@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up stable Rust
         run: rustup toolchain install stable --profile minimal --component clippy
       - name: Install Python test dependencies

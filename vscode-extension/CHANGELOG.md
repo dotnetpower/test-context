@@ -1,13 +1,17 @@
 # Changelog
 
+## 0.1.9
+
+- Harden Rust and polyglot `-k` execution: support cycle-safe same-crate `include!()` fragment folding with `Cargo.toml`-anchored resolution and dual-base `standalone_rs_mods`, preserve pre-prune `.rs` coverage targets, extend isolated `subk:` subfile caching across Python/Rust/Frontend, and attribute Cargo compile duration into `saved_ms` while preserving `--nocapture` raw stdout (32 KiB cap).
+- Dramatically expand polyglot cacheability: pin committed non-secret `.github/` compile-time embeds, separate non-importing frontend `fe_dynamic_io` from dynamic imports while keeping `new Worker`/`new SharedWorker`/`serviceWorker.register(import.meta)` fail-closed, support 1-arg `new URL(import.meta.url)` and static `createRequire` anchors, scope Vite `configureServer`/`configurePreviewServer` dev hooks and spread analysis safely, and memoize per-`dep_id` untrackable refreshes.
+- Upgrade cache storage and Cargo resource governance: add `TCTXBIN2` binary snapshots, non-blocking idle snapshot/WAL auto-compaction (`tctx-idle-compact`) with load-time oversized-WAL triggers, superseded-history snippet pruning (preserving branch-revert `node_results`), bounded Cargo lanes and target-cache GC (`TCTX_HOME/cargo-targets`), and monorepo ESLint preflight config/cooldown hardening.
+- Prevent queued cache-miss requests from hitting false `TEST_RESOURCE_BUSY` errors while another foreground run still owns the resource, coalesce matching Rust flights with Cargo-argument-aware keys, exclude blocked waiters from active worker-budget accounting, keep `#[cfg(test)]` helpers out of test discovery, and make transient runtime probe failures deterministic.
+- Add `tctx usage --diagnose` and `<5ms` instant-hit telemetry for cross-workspace cacheability and latency forensics.
+
 ## 0.1.8
 
 - Add isolated `subk:` subfile caching (`src/runner/subfile_cache.rs`) for Rust `-k` test runs with whole-file `latest_by_file` isolation in `RootCache`, live watermark and `dep_hash` revalidation, explicit `Skipped` non-cacheability enforcement, and crate-level batch match guards.
 - Support `TCTX_PAUSE_RUST_BACKGROUND=idle_only` to defer speculative Rust background compilation and clippy to low-pressure idle windows without permanently disabling background warming.
-- Prevent queued cache-miss requests from hitting false `TEST_RESOURCE_BUSY` errors while another foreground run still owns the resource, coalesce matching Rust flights with Cargo-argument-aware keys, and exclude blocked waiters from active worker-budget accounting.
-- Keep Rust `#[cfg(test)]` helpers out of test-file discovery and quarantine only genuine Passed/Failed contradictions, so compile-error recovery can reach stable cache hits.
-- Make transient Python/Rust runtime probe failures deterministic so daemon restarts no longer generate a new cache partition on every transient probe timeout.
-- Isolate daemon-owned Cargo builds into a stable per-workspace `TCTX_HOME/cargo-targets` lane so direct Cargo sessions cannot force tctx children into repo-level target lock waits.
 - Prioritize `compiler-message` diagnostics and `stderr` over `compiler-artifact` JSON output on Cargo compilation failures, and emit `has_k_filter` / `cache_miss_reason` attribution fields in `metrics.jsonl`.
 - Exempt self-referential `node_modules/node_modules` symlinks from `dir_has_external_linked_node_modules` so monorepo frontend suites stay cacheable while external and broken symlinks remain fail-closed uncacheable.
 

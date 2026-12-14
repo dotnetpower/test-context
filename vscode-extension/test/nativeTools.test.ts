@@ -656,52 +656,52 @@ void test('formatToolResult, buildRunArguments, and UsageSummary avoid Python/ru
 
 void test('subdir root rebases relative targets and supports repo-name/subdir roots', () => {
   const workspaces = [
-    { root: '/home/user/dev/agent-san', scopes: ['.'], globs: [], excludes: [] },
+    { root: '/home/user/dev/monorepo', scopes: ['.'], globs: [], excludes: [] },
     { root: '/home/user/dev/my-avatar', scopes: ['.'], globs: [], excludes: [] },
   ];
 
   assert.equal(
-    resolveRegisteredRoot(workspaces, 'agent-san/lib_rs/bori_dev_discuss', []),
-    '/home/user/dev/agent-san',
+    resolveRegisteredRoot(workspaces, 'monorepo/crates/alpha_service', []),
+    '/home/user/dev/monorepo',
   );
 
   const rebasedRun = buildRunArguments(
     {
-      root: '/home/user/dev/agent-san/lib_rs/bori_dev_discuss',
+      root: '/home/user/dev/monorepo/crates/alpha_service',
       targets: [
-        'src/owner_direct_discussion_answerer.rs',
-        'lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs',
-        '../bori_cog_kernels/src/lib.rs',
+        'src/request_handler.rs',
+        'crates/alpha_service/src/request_handler.rs',
+        '../core_kernels/src/lib.rs',
         '.',
       ],
       k: 'numbered_questions',
     },
-    '/home/user/dev/agent-san',
+    '/home/user/dev/monorepo',
   );
   assert.deepEqual(rebasedRun.targets, [
-    'lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs',
-    'lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs',
-    'lib_rs/bori_cog_kernels/src/lib.rs',
-    'lib_rs/bori_dev_discuss',
+    'crates/alpha_service/src/request_handler.rs',
+    'crates/alpha_service/src/request_handler.rs',
+    'crates/core_kernels/src/lib.rs',
+    'crates/alpha_service',
   ]);
 
   const emptySubdirRun = buildRunArguments(
     {
-      root: '/home/user/dev/agent-san/lib_rs/bori_dev_discuss',
+      root: '/home/user/dev/monorepo/crates/alpha_service',
     },
-    '/home/user/dev/agent-san',
+    '/home/user/dev/monorepo',
   );
-  assert.deepEqual(emptySubdirRun.targets, ['lib_rs/bori_dev_discuss']);
+  assert.deepEqual(emptySubdirRun.targets, ['crates/alpha_service']);
 
   const rebasedNameSubdir = buildRunArguments(
     {
-      root: 'agent-san/lib_rs/bori_dev_discuss',
-      targets: ['src/owner_direct_discussion_answerer.rs'],
+      root: 'monorepo/crates/alpha_service',
+      targets: ['src/request_handler.rs'],
     },
-    '/home/user/dev/agent-san',
+    '/home/user/dev/monorepo',
   );
   assert.deepEqual(rebasedNameSubdir.targets, [
-    'lib_rs/bori_dev_discuss/src/owner_direct_discussion_answerer.rs',
+    'crates/alpha_service/src/request_handler.rs',
   ]);
 
   const rebasedGraph = buildGraphArguments(

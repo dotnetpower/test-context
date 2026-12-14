@@ -330,7 +330,7 @@ export class UsageSummary {
     const watcherDebounceMs = asOptionalNumber(pressureRec?.watcher_debounce_ms);
     const snapshot: DaemonStatusSnapshot = {
       ok: daemonRec.ok === true,
-      version: asString(daemonRec.version) ?? '0.1.8',
+      version: asString(daemonRec.version) ?? '0.1.9',
       ...(daemonPid !== undefined ? { pid: daemonPid } : {}),
       uptimeSecs: asNumber(daemonRec.uptime_secs),
       registeredRoots: asNumber(daemonRec.registered_roots),
