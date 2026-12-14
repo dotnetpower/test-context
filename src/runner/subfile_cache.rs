@@ -1,17 +1,26 @@
 use super::*;
 
+pub(super) fn canonical_rust_k_key(k_pat: &str) -> String {
+    let terms = super::k_pruner::split_rust_k_or_terms(k_pat);
+    if terms.len() <= 1 {
+        return k_pat.trim().to_string();
+    }
+    let mut uniq: BTreeSet<&str> = BTreeSet::new();
+    for term in terms {
+        uniq.insert(term);
+    }
+    uniq.into_iter().collect::<Vec<_>>().join("|")
+}
+
 pub(super) fn effective_subfile_k_dep_hash(
     base_effective_dep_hash: &str,
     k_pat: &str,
 ) -> String {
+    let canonical = canonical_rust_k_key(k_pat);
     format!(
         "subk:{}",
         sha256_hex(
-            format!(
-                "tctx-subfile-k-v1\0{base_effective_dep_hash}\0{}",
-                k_pat.trim()
-            )
-            .as_bytes()
+            format!("tctx-subfile-k-v1\0{base_effective_dep_hash}\0{canonical}").as_bytes()
         )
     )
 }
@@ -37,7 +46,9 @@ pub(super) fn try_match_whole_file_cache_for_rust_k(
     let mut matched = 0usize;
     let mut matched_duration_ms = 0u64;
     for (name, node) in &whole_rec.node_results {
-        if name.contains(trimmed) || node.nodeid.contains(trimmed) {
+        if super::k_pruner::rust_test_name_matches_k(name, trimmed, false)
+            || super::k_pruner::rust_test_name_matches_k(&node.nodeid, trimmed, false)
+        {
             if node.outcome != TestOutcome::Passed {
                 return None;
             }
@@ -343,11 +354,27 @@ mod tests {
             "multi-token -k expressions must fall back to cargo"
         );
 
+        // Unrelated `#[ignore]` skipped sibling tests in the same file must NOT prevent reusing
+        // verified Passed nodes for `-k token_`, while a Skipped matching node MUST miss cache.
         let mut with_skip = whole.clone();
         with_skip.skipped = 1;
+        with_skip.outcome = TestOutcome::Skipped;
+        with_skip.node_results.insert(
+            "tests::ignored_gamma".to_string(),
+            CachedNodeResult {
+                nodeid: "src/lib.rs::tests::ignored_gamma".to_string(),
+                outcome: TestOutcome::Skipped,
+                duration_ms: 0,
+                output_snippet: String::new(),
+            },
+        );
         assert!(
             try_match_whole_file_cache_for_rust_k(&with_skip, "token_").is_none(),
             "whole-file record with skipped tests must not serve -k hits"
+        );
+        assert!(
+            try_match_whole_file_cache_for_rust_k(&with_skip, "ignored_gamma").is_none(),
+            "matching skipped node must miss cache"
         );
     }
 }

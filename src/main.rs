@@ -60,6 +60,14 @@ enum Action {
     NativeBridge,
     Doctor,
     Status,
+    Usage {
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        diagnose: bool,
+    },
     Sync {
         #[arg(long)]
         wait: bool,
@@ -458,6 +466,51 @@ fn run() -> Result<i32> {
                 compact: false,
             })?;
             print_json(&res)?;
+            Ok(0)
+        }
+        Action::Usage {
+            hours,
+            json,
+            diagnose,
+        } => {
+            let state_dir = catalog::state_dir()?;
+            let mut summary = test_context::usage::summarize_usage(&state_dir, *hours)?;
+            if *diagnose {
+                let mut roots_to_probe: Vec<PathBuf> = summary
+                    .get("by_root")
+                    .and_then(Value::as_object)
+                    .map(|m| m.keys().map(PathBuf::from).collect())
+                    .unwrap_or_default();
+                if roots_to_probe.is_empty()
+                    && let Ok(canon) = args.root.canonicalize()
+                {
+                    roots_to_probe.push(canon);
+                }
+                let mut diag_by_root: serde_json::Map<String, Value> = serde_json::Map::new();
+                for root_path in roots_to_probe {
+                    if !root_path.exists() {
+                        continue;
+                    }
+                    if let Ok(status_val) = daemon::request_or_local(&daemon::Request {
+                        root: Some(root_path.clone()),
+                        name: "test_status".to_string(),
+                        arguments: json!({ "load": true }),
+                        compact: false,
+                    }) && let Some(row) =
+                        test_context::usage::extract_workspace_diagnostics(&status_val)
+                    {
+                        diag_by_root.insert(root_path.display().to_string(), row);
+                    }
+                }
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.insert("diagnose".to_string(), Value::Object(diag_by_root));
+                }
+            }
+            if *json {
+                print_json(&summary)?;
+            } else {
+                print!("{}", test_context::usage::format_usage_table(&summary));
+            }
             Ok(0)
         }
         Action::HookInstall { pre_push } => {

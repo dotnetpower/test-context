@@ -38,6 +38,10 @@ mod exec_cargo;
 mod exec_frontend;
 mod reporting;
 mod subfile_cache;
+mod k_pruner;
+mod workspace_partition;
+mod stale_policy;
+mod clippy_cache;
 
 #[cfg(test)]
 mod tests;
@@ -60,6 +64,9 @@ use exec_cargo::*;
 use exec_frontend::*;
 use reporting::*;
 use subfile_cache::*;
+use k_pruner::*;
+use workspace_partition::*;
+use stale_policy::*;
 
 pub use types::{TestRunRequest, RuffDiagnostic, StructuredFailure, FileRunSummary, TestRunResponse, AffectedTestStatus, RootLease, ManagedRoot, active_foreground_runs};
 pub use linters::{parse_clippy_json_output, parse_biome_json_output, parse_eslint_json_output, parse_ruff_json_output, sort_targets_fail_first};

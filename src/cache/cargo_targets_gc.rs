@@ -9,12 +9,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub const LANE_ORIGIN_FILE: &str = ".tctx-lane-origin";
-pub const DEFAULT_CARGO_TARGETS_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-pub const DEFAULT_CARGO_TARGET_RECENT_IDLE_SECS: u64 = 30 * 60;
+pub const DEFAULT_CARGO_TARGETS_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub const DEFAULT_CARGO_TARGETS_PER_ROOT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const DEFAULT_CARGO_TARGETS_ADAPTIVE_CAP_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+pub const DEFAULT_CARGO_TARGET_RECENT_IDLE_SECS: u64 = 2 * 60 * 60;
 pub const DEFAULT_CARGO_TARGET_STALE_LANE_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[must_use]
 pub fn configured_cargo_targets_max_bytes() -> u64 {
+    configured_cargo_targets_max_bytes_for_roots(1)
+}
+
+#[must_use]
+pub fn configured_cargo_targets_max_bytes_for_roots(active_rust_roots: usize) -> u64 {
     if let Ok(raw) = std::env::var("TCTX_MAX_CARGO_TARGETS_BYTES")
         && let Ok(bytes) = raw.trim().parse::<u64>()
         && bytes > 0
@@ -27,7 +34,12 @@ pub fn configured_cargo_targets_max_bytes() -> u64 {
     {
         return mb.saturating_mul(1024 * 1024);
     }
-    DEFAULT_CARGO_TARGETS_MAX_BYTES
+    let scaled = (active_rust_roots.max(1) as u64)
+        .saturating_mul(DEFAULT_CARGO_TARGETS_PER_ROOT_BYTES);
+    scaled.clamp(
+        DEFAULT_CARGO_TARGETS_MAX_BYTES,
+        DEFAULT_CARGO_TARGETS_ADAPTIVE_CAP_BYTES,
+    )
 }
 
 #[must_use]
@@ -582,6 +594,11 @@ struct SurvivingLane {
     bytes: u64,
     newest: Option<SystemTime>,
     idle_enough: bool,
+    is_aux_lane: bool,
+}
+
+fn is_auxiliary_cargo_lane(lane_name: &str) -> bool {
+    lane_name.contains(".lane-")
 }
 
 /// Garbage-collects `state_dir/cargo-targets/` safely:
@@ -667,6 +684,7 @@ pub fn gc_cargo_targets_in_dir(
             continue;
         };
 
+        let is_aux_lane = is_auxiliary_cargo_lane(lane_name);
         if lane_has_active_cargo_lock(&lane_dir, current_uid) {
             let stat = dir_stat_owned(&lane_dir, current_uid);
             stats.skipped_active_lanes += 1;
@@ -675,6 +693,7 @@ pub fn gc_cargo_targets_in_dir(
                 bytes: stat.bytes,
                 newest: stat.newest.or_else(|| meta.modified().ok()),
                 idle_enough: false,
+                is_aux_lane,
             });
             continue;
         }
@@ -768,13 +787,15 @@ pub fn gc_cargo_targets_in_dir(
             bytes: remaining_bytes,
             newest: initial_newest,
             idle_enough,
+            is_aux_lane,
         });
     }
 
-    // Phase 3: Enforce hard total disk budget across lanes (LRU oldest idle lanes first).
+    // Phase 3: Enforce hard total disk budget across lanes (evict auxiliary `.lane-N` overflow
+    // lanes before primary workspace lanes, oldest idle first within each tier).
     let mut total_bytes: u64 = surviving.iter().map(|l| l.bytes).sum();
     if total_bytes > max_total_bytes {
-        surviving.sort_by_key(|a| std::cmp::Reverse(elapsed_since(a.newest)));
+        surviving.sort_by_key(|a| (!a.is_aux_lane, std::cmp::Reverse(elapsed_since(a.newest))));
 
         // Pass 3a: Evict `incremental/` directories from oldest idle lanes first (preserves `.rlib`s).
         for lane in &mut surviving {
@@ -1037,5 +1058,66 @@ mod tests {
         );
         assert_eq!(parse_cargo_lane_root_hash(&format!("{h}.unknown")), None);
         assert_eq!(parse_cargo_lane_root_hash("short.lane-1"), None);
+    }
+
+    #[test]
+    fn gc_cargo_targets_evicts_auxiliary_overflow_lanes_before_primary_lanes() {
+        let state = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let targets = state.path().join("cargo-targets");
+        let h = sha256_hex(
+            repo.path()
+                .canonicalize()
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        let primary = targets.join(&h);
+        let aux = targets.join(format!("{h}.lane-1.sccache"));
+        record_cargo_target_lane_origin(&primary, repo.path());
+        record_cargo_target_lane_origin(&aux, repo.path());
+
+        std::fs::create_dir_all(primary.join("debug/deps")).unwrap();
+        std::fs::write(primary.join("debug/deps/libprimary.rlib"), vec![1u8; 8192]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        // Aux lane is NEWER than primary, yet must still be evicted first under budget pressure
+        std::fs::create_dir_all(aux.join("debug/deps")).unwrap();
+        std::fs::write(aux.join("debug/deps/libaux.rlib"), vec![2u8; 8192]).unwrap();
+
+        let res = gc_cargo_targets_in_dir(
+            &targets,
+            &[repo.path().to_path_buf()],
+            Duration::ZERO,
+            Duration::from_secs(3600),
+            10 * 1024,
+            true,
+        )
+        .unwrap();
+        assert_eq!(res["removed_lanes"], 1);
+        assert!(!aux.exists(), "overflow aux lane must be evicted first");
+        assert!(
+            primary.join("debug/deps/libprimary.rlib").exists(),
+            "primary lane must survive when evicting aux lane restores budget"
+        );
+    }
+
+    #[test]
+    fn adaptive_cargo_targets_budget_scales_with_active_roots_and_respects_bounds() {
+        if std::env::var_os("TCTX_MAX_CARGO_TARGETS_BYTES").is_none()
+            && std::env::var_os("TCTX_MAX_CARGO_TARGETS_MB").is_none()
+        {
+            assert_eq!(
+                configured_cargo_targets_max_bytes_for_roots(1),
+                16 * 1024 * 1024 * 1024
+            );
+            assert_eq!(
+                configured_cargo_targets_max_bytes_for_roots(3),
+                24 * 1024 * 1024 * 1024
+            );
+            assert_eq!(
+                configured_cargo_targets_max_bytes_for_roots(10),
+                32 * 1024 * 1024 * 1024
+            );
+        }
     }
 }

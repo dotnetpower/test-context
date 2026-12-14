@@ -588,8 +588,13 @@ pub(super) fn rust_toolchain_cache_key(dir: &Path) -> (PathBuf, String) {
         anc = d.parent();
     }
     let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")));
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".rustup"))
+        });
     let rustup_settings_stamp = rustup_home
         .as_ref()
         .and_then(|h| file_stamp(&h.join("settings.toml")));
@@ -635,17 +640,69 @@ pub(super) fn rust_toolchain_cache_key(dir: &Path) -> (PathBuf, String) {
 pub(super) fn rust_toolchain_dirs_for_graph(root: &Path, graph: Option<&DependencyGraph>) -> Vec<PathBuf> {
     let mut dirs = BTreeSet::new();
     dirs.insert(root.to_path_buf());
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // Inspect `$RUSTUP_HOME/settings.toml` (or `~/.rustup/settings.toml`) via the canonical TOML
+    // parser (`parse_rustup_override_dirs`) so nested crates without local or inherited
+    // `rust-toolchain[.toml]`, `.cargo/config[.toml]`, or a `rustup override` do not spawn
+    // redundant `rustc -vV` subprocesses (up to 60+ per large monorepo!).
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".rustup"))
+        });
+    let mut settings_unreadable = false;
+    if let Some(ref rh) = rustup_home {
+        let settings_path = rh.join("settings.toml");
+        if settings_path.exists() {
+            if std::fs::read_to_string(&settings_path).is_err() {
+                settings_unreadable = true;
+            } else {
+                for ov in cached_rustup_override_dirs().iter() {
+                    if (ov.starts_with(&canon_root) || ov.starts_with(root)) && ov.is_dir() {
+                        dirs.insert(ov.clone());
+                    }
+                }
+            }
+        }
+    }
     if let Some(g) = graph {
         for path in g.files.keys() {
             if path.ends_with("/rust-toolchain.toml") || path.ends_with("/rust-toolchain") {
                 if let Some(p) = Path::new(path).parent() {
                     dirs.insert(root.join(p));
                 }
+            } else if path.ends_with("/.cargo/config.toml") || path.ends_with("/.cargo/config") {
+                if let Some(p) = Path::new(path).parent().and_then(Path::parent) {
+                    dirs.insert(root.join(p));
+                }
             } else if path.ends_with("/Cargo.toml")
                 && let Some(p) = Path::new(path).parent()
             {
-                // Include every nested Cargo crate directory (covering `rustup override` too).
-                dirs.insert(root.join(p));
+                let crate_dir = root.join(p);
+                if settings_unreadable {
+                    dirs.insert(crate_dir);
+                    continue;
+                }
+                // Walk all intermediate directories between `crate_dir` and `root` so narrowed
+                // workspace `scopes` never miss an inherited `rust-toolchain[.toml]` or
+                // `.cargo/config[.toml]` residing in a parent directory above the scoped crate.
+                let mut cur: Option<&Path> = Some(&crate_dir);
+                while let Some(d) = cur {
+                    if d == root || d == canon_root.as_path() {
+                        break;
+                    }
+                    if d.join("rust-toolchain.toml").exists()
+                        || d.join("rust-toolchain").exists()
+                        || d.join(".cargo/config.toml").exists()
+                        || d.join(".cargo/config").exists()
+                    {
+                        dirs.insert(d.to_path_buf());
+                    }
+                    cur = d.parent();
+                }
             }
         }
     }
@@ -664,9 +721,15 @@ fn rust_toolchain_fingerprint_and_availability(dir: &Path) -> (String, bool) {
     let cache = RUSTC_TOOLCHAIN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some((captured, val, available)) = guard.get(&key)
-        && captured.elapsed() < Duration::from_secs(300)
     {
-        return (val.clone(), *available);
+        let ttl = if *available {
+            Duration::from_secs(3_600)
+        } else {
+            Duration::from_secs(15)
+        };
+        if captured.elapsed() < ttl {
+            return (val.clone(), *available);
+        }
     }
     let mut cmd = Command::new(&rustc_bin);
     cmd.current_dir(dir)
@@ -691,7 +754,14 @@ fn rust_toolchain_fingerprint_and_availability(dir: &Path) -> (String, bool) {
         // Bound cache at 2048 entries (pruning expired entries first) so large multi-crate
         // workspaces never thrash `rustc -vV` probes on every request.
         if guard.len() >= 2048 {
-            guard.retain(|_, (captured, _, _)| captured.elapsed() < Duration::from_secs(300));
+            guard.retain(|_, (captured, _, available)| {
+                let ttl = if *available {
+                    Duration::from_secs(3_600)
+                } else {
+                    Duration::from_secs(15)
+                };
+                captured.elapsed() < ttl
+            });
             if guard.len() >= 2048 {
                 guard.clear();
             }
@@ -1186,5 +1256,103 @@ mod fe_symlink_tests {
             dir_has_external_linked_node_modules(&site, &canon_root, Some(&ws)),
             "external symlink outside workspace root must remain fail-closed uncacheable"
         );
+    }
+
+    #[test]
+    fn rust_toolchain_dirs_skips_plain_nested_crates_and_keeps_overrides_and_local_configs() {
+        let root = tempfile::tempdir().unwrap();
+        let plain = root.path().join("crates/plain");
+        let pinned = root.path().join("crates/pinned");
+        let cfg_crate = root.path().join("crates/with_cfg");
+        let overridden = root.path().join("crates/overridden");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::create_dir_all(cfg_crate.join(".cargo")).unwrap();
+        std::fs::create_dir_all(&overridden).unwrap();
+        std::fs::write(
+            plain.join("Cargo.toml"),
+            "[package]\nname = \"plain\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pinned.join("Cargo.toml"),
+            "[package]\nname = \"pinned\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pinned.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"stable\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_crate.join("Cargo.toml"),
+            "[package]\nname = \"with_cfg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(cfg_crate.join(".cargo/config.toml"), "[build]\njobs = 2\n").unwrap();
+
+        let mut graph = DependencyGraph::new();
+        graph.insert_file_bytes(
+            "crates/plain/Cargo.toml",
+            b"[package]\nname = \"plain\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes(
+            "crates/pinned/Cargo.toml",
+            b"[package]\nname = \"pinned\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes(
+            "crates/pinned/rust-toolchain.toml",
+            b"[toolchain]\nchannel = \"stable\"\n",
+        );
+        graph.insert_file_bytes(
+            "crates/with_cfg/Cargo.toml",
+            b"[package]\nname = \"with_cfg\"\nversion = \"0.1.0\"\n",
+        );
+
+        let dirs = rust_toolchain_dirs_for_graph(root.path(), Some(&graph));
+        assert!(dirs.contains(&root.path().to_path_buf()));
+        assert!(
+            !dirs.contains(&plain),
+            "plain nested crate without toolchain/config override must not trigger duplicate rustc -vV probe: {dirs:?}"
+        );
+        assert!(
+            dirs.contains(&pinned),
+            "nested crate with rust-toolchain.toml must still be probed: {dirs:?}"
+        );
+        assert!(
+            dirs.contains(&cfg_crate),
+            "nested crate with .cargo/config.toml must still be probed: {dirs:?}"
+        );
+
+        // Also verify intermediate parent dir above a scoped crate (`scoped_parent/rust-toolchain.toml`)
+        // is discovered even when only `scoped_parent/child/Cargo.toml` is indexed in the graph.
+        let scoped_parent = root.path().join("scoped_parent");
+        let scoped_child = scoped_parent.join("child");
+        std::fs::create_dir_all(&scoped_child).unwrap();
+        std::fs::write(
+            scoped_parent.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"nightly\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scoped_child.join("Cargo.toml"),
+            "[package]\nname = \"child\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        graph.insert_file_bytes(
+            "scoped_parent/child/Cargo.toml",
+            b"[package]\nname = \"child\"\nversion = \"0.1.0\"\n",
+        );
+        let dirs2 = rust_toolchain_dirs_for_graph(root.path(), Some(&graph));
+        assert!(
+            dirs2.contains(&scoped_parent),
+            "intermediate parent directory with rust-toolchain.toml must be probed: {dirs2:?}"
+        );
+        let settings = format!(
+            "default_toolchain = \"stable\"\n\n[overrides] # comment\n\"{}\" = \"nightly\"\n\"/tmp/other\" = \"beta\"\n",
+            overridden.display()
+        );
+        let parsed = parse_rustup_override_dirs(&settings);
+        assert!(parsed.contains(&overridden.to_string_lossy().into_owned()));
     }
 }

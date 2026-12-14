@@ -1,0 +1,481 @@
+use crate::ast_graph::DependencyGraph;
+use std::collections::BTreeSet;
+
+fn normalized_rust_mod_path(tf: &str) -> String {
+    let stripped = tf.strip_suffix(".rs").unwrap_or(tf);
+    let stripped = stripped.strip_suffix("/mod").unwrap_or(stripped);
+    stripped.replace('/', "::")
+}
+
+/// Splits a safe Rust `-k` OR-expression (`a|b|c`) into individual libtest filter terms.
+/// Conservative: expressions with whitespace, leading `-` flags, or empty segments stay unsplit.
+#[must_use]
+pub(super) fn split_rust_k_or_terms(k_pat: &str) -> Vec<&str> {
+    let trimmed = k_pat.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) {
+        return vec![trimmed];
+    }
+    if trimmed.contains('|') {
+        let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        if parts.len() >= 2
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && !p.starts_with('-') && !p.chars().any(char::is_whitespace))
+        {
+            return parts;
+        }
+    }
+    vec![trimmed]
+}
+
+/// Evaluates whether a Rust test name matches `-k` (supporting safe `a|b|c` OR-expressions).
+#[must_use]
+pub(super) fn rust_test_name_matches_k(name: &str, k_pat: &str, exact: bool) -> bool {
+    let terms = split_rust_k_or_terms(k_pat);
+    if terms.is_empty() {
+        return true;
+    }
+    if exact {
+        terms.contains(&name)
+    } else {
+        terms.iter().any(|term| name.contains(*term))
+    }
+}
+
+fn is_generic_rust_mod_name(seg: &str) -> bool {
+    matches!(
+        seg,
+        "tests"
+            | "test"
+            | "mod"
+            | "unit"
+            | "units"
+            | "spec"
+            | "specs"
+            | "suite"
+            | "integration"
+            | "helpers"
+            | "common"
+    )
+}
+
+fn is_generic_rust_tail_segment(seg: &str) -> bool {
+    seg.len() <= 4 || is_generic_rust_mod_name(seg)
+}
+
+struct ParsedRustKTerm<'a> {
+    raw: &'a str,
+    specific_tail: Option<&'a str>,
+    parent_seg: Option<&'a str>,
+}
+
+fn parse_rust_k_term(term: &str) -> ParsedRustKTerm<'_> {
+    if let Some((prefix, tail)) = term.rsplit_once("::") {
+        let parent = prefix
+            .rsplit("::")
+            .find(|p| !p.is_empty() && !is_generic_rust_mod_name(p));
+        let specific_tail = (!tail.is_empty() && !is_generic_rust_tail_segment(tail)).then_some(tail);
+        ParsedRustKTerm {
+            raw: term,
+            specific_tail,
+            parent_seg: parent,
+        }
+    } else {
+        ParsedRustKTerm {
+            raw: term,
+            specific_tail: Some(term),
+            parent_seg: None,
+        }
+    }
+}
+
+fn term_matches_symbol(sym: &str, term: &ParsedRustKTerm<'_>) -> bool {
+    sym.contains(term.raw)
+        || term.specific_tail.is_some_and(|t| sym.contains(t))
+        || (term.specific_tail.is_none() && term.parent_seg.is_some_and(|p| sym.contains(p)))
+}
+
+fn term_matches_mod_decl(m: &crate::ast_graph::RustModDecl, term: &ParsedRustKTerm<'_>) -> bool {
+    m.name.contains(term.raw)
+        || term.specific_tail.is_some_and(|t| m.name.contains(t))
+        || (term.specific_tail.is_none() && term.parent_seg.is_some_and(|p| m.name.contains(p)))
+        || m.custom_path.as_deref().is_some_and(|cp| {
+            cp.contains(term.raw)
+                || (term.specific_tail.is_none() && term.parent_seg.is_some_and(|p| cp.contains(p)))
+        })
+}
+
+fn resolve_custom_mod_path(declaring_file: &str, custom_path: &str) -> Option<String> {
+    let parent = std::path::Path::new(declaring_file)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    let joined = parent.join(custom_path);
+    let mut parts: Vec<String> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Prunes `.rs` target test files for a simple `-k` substring or `a|b` OR filter using the indexed
+/// `symbol_to_test_files` map, inline/custom `rust_mods`, and normalized module/path names.
+///
+/// Soundness invariants (zero false negatives):
+/// - Non-`.rs` targets are never pruned here (preserving pytest/vitest `-k` boolean & case rules).
+/// - Patterns containing whitespace or leading flags (`-`) bypass pruning.
+/// - Generic trailing module names in scoped patterns (e.g. `foo::tests`) never match unrelated
+///   `mod tests` files across a crate; they anchor on the nearest non-generic parent segment (`foo`).
+/// - If any term in a `|` OR-expression has no non-generic anchor or matches 0 files statically,
+///   the original target list is returned unchanged.
+/// - Target files referenced via matching `#[path = "..."] mod ...;` declarations are preserved.
+/// - Any `.rs` file whose parsed `test_symbols` is empty (potential macro-generated tests) or
+///   that signals compile-time `include!` (`rust_dynamic_include`) is conservatively kept.
+pub(super) fn prune_targets_for_k_filter(
+    graph: &DependencyGraph,
+    targets: Vec<String>,
+    k_pat: &str,
+) -> Vec<String> {
+    let trimmed = k_pat.trim();
+    if targets.len() <= 1
+        || trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return targets;
+    }
+
+    let raw_terms = split_rust_k_or_terms(trimmed);
+    if raw_terms.is_empty() {
+        return targets;
+    }
+    let parsed_terms: Vec<ParsedRustKTerm<'_>> =
+        raw_terms.iter().map(|t| parse_rust_k_term(t)).collect();
+    if parsed_terms
+        .iter()
+        .any(|t| t.specific_tail.is_none() && t.parent_seg.is_none())
+    {
+        return targets;
+    }
+
+    let mut matched_rs_files_per_term: Vec<BTreeSet<&str>> =
+        vec![BTreeSet::new(); parsed_terms.len()];
+    for (sym, files) in &graph.symbol_to_test_files {
+        for (idx, term) in parsed_terms.iter().enumerate() {
+            if term_matches_symbol(sym, term) {
+                for f in files {
+                    if f.ends_with(".rs") {
+                        matched_rs_files_per_term[idx].insert(f.as_str());
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect files referenced by matching `#[path = "..."] mod ...;` declarations across the graph
+    // so renamed external module files are never dropped when filtering by module name.
+    let mut custom_path_targets_per_term: Vec<BTreeSet<String>> =
+        vec![BTreeSet::new(); parsed_terms.len()];
+    for (decl_path, node) in &graph.files {
+        if !decl_path.ends_with(".rs") {
+            continue;
+        }
+        for m in &node.parsed.rust_mods {
+            let Some(cp) = m.custom_path.as_deref() else {
+                continue;
+            };
+            let Some(resolved_cp) = resolve_custom_mod_path(decl_path, cp) else {
+                continue;
+            };
+            for (idx, term) in parsed_terms.iter().enumerate() {
+                if term_matches_mod_decl(m, term) {
+                    custom_path_targets_per_term[idx].insert(resolved_cp.clone());
+                }
+            }
+        }
+    }
+
+    let mut kept = Vec::with_capacity(targets.len());
+    let mut matched_per_term = vec![0usize; parsed_terms.len()];
+    let mut total_rs = 0usize;
+
+    for tf in &targets {
+        if !tf.ends_with(".rs") {
+            kept.push(tf.clone());
+            continue;
+        }
+        total_rs += 1;
+        let mod_path = normalized_rust_mod_path(tf);
+        let node_opt = graph.files.get(tf);
+        let mut any_term_matched = false;
+
+        for (idx, term) in parsed_terms.iter().enumerate() {
+            let path_or_mod = tf.contains(term.raw)
+                || mod_path.contains(term.raw)
+                || term.specific_tail.is_some_and(|t| mod_path.contains(t))
+                || (term.specific_tail.is_none()
+                    && term
+                        .parent_seg
+                        .is_some_and(|p| tf.contains(p) || mod_path.contains(p)));
+            let inline_mod = node_opt.is_some_and(|node| {
+                node.parsed
+                    .rust_mods
+                    .iter()
+                    .any(|m| term_matches_mod_decl(m, term))
+            });
+            let custom_path_hit = custom_path_targets_per_term[idx].contains(tf.as_str());
+            let direct_sym = matched_rs_files_per_term[idx].contains(tf.as_str())
+                || node_opt.is_some_and(|node| {
+                    node.parsed
+                        .test_symbols
+                        .iter()
+                        .any(|sym| term_matches_symbol(sym, term))
+                });
+            if direct_sym || path_or_mod || inline_mod || custom_path_hit {
+                matched_per_term[idx] += 1;
+                any_term_matched = true;
+            }
+        }
+
+        if any_term_matched {
+            kept.push(tf.clone());
+            continue;
+        }
+        let maybe_macro_or_include = node_opt.is_none_or(|node| {
+            node.parsed.test_symbols.is_empty()
+                || node
+                    .parsed
+                    .defined_symbols
+                    .iter()
+                    .any(|s| s == "rust_dynamic_include")
+        });
+        if maybe_macro_or_include {
+            kept.push(tf.clone());
+        }
+    }
+
+    if total_rs == 0 || matched_per_term.contains(&0) {
+        return targets;
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast_graph::{DependencyGraph, FileNode, ParsedPythonFile, RustModDecl};
+
+    fn make_rs_node(path: &str, test_symbols: &[&str], mods: Vec<RustModDecl>) -> FileNode {
+        FileNode {
+            path: path.to_string(),
+            sha256: "raw".to_string(),
+            semantic_sha256: "sem".to_string(),
+            api_semantic_sha256: "api".to_string(),
+            stamp: None,
+            is_test: true,
+            is_conftest: false,
+            is_config: false,
+            parsed: ParsedPythonFile {
+                test_symbols: test_symbols.iter().map(|s| (*s).to_string()).collect(),
+                rust_mods: mods,
+                ..ParsedPythonFile::default()
+            },
+        }
+    }
+
+    #[test]
+    fn prunes_unrelated_rust_files_while_matching_mod_paths_inline_mods_and_scoped_k() {
+        let mut graph = DependencyGraph::new();
+        graph.files.insert(
+            "crates/a/src/target/mod.rs".to_string(),
+            make_rs_node("crates/a/src/target/mod.rs", &["test_special_needle"], Vec::new()),
+        );
+        graph.files.insert(
+            "crates/a/src/inline_holder.rs".to_string(),
+            make_rs_node(
+                "crates/a/src/inline_holder.rs",
+                &["test_alpha"],
+                vec![RustModDecl {
+                    name: "custom_inline_suite".to_string(),
+                    custom_path: None,
+                    is_inline: true,
+                    is_cfg_test: true,
+                }],
+            ),
+        );
+        graph.files.insert(
+            "crates/a/src/unrelated.rs".to_string(),
+            make_rs_node("crates/a/src/unrelated.rs", &["test_beta"], Vec::new()),
+        );
+        graph.files.insert(
+            "crates/a/src/macro_only.rs".to_string(),
+            make_rs_node("crates/a/src/macro_only.rs", &[], Vec::new()),
+        );
+        graph.symbol_to_test_files.insert(
+            "test_special_needle".to_string(),
+            vec!["crates/a/src/target/mod.rs".to_string()],
+        );
+
+        let targets = vec![
+            "crates/a/src/target/mod.rs".to_string(),
+            "crates/a/src/inline_holder.rs".to_string(),
+            "crates/a/src/unrelated.rs".to_string(),
+            "crates/a/src/macro_only.rs".to_string(),
+            "tests/test_py.py".to_string(),
+        ];
+
+        // Scoped `mod::fn` pattern matches target/mod.rs (stripping `/mod.rs`) and drops unrelated.rs
+        let pruned = prune_targets_for_k_filter(&graph, targets.clone(), "target::test_special_needle");
+        assert!(pruned.contains(&"crates/a/src/target/mod.rs".to_string()));
+        assert!(pruned.contains(&"crates/a/src/macro_only.rs".to_string()));
+        assert!(pruned.contains(&"tests/test_py.py".to_string()));
+        assert!(!pruned.contains(&"crates/a/src/unrelated.rs".to_string()));
+
+        // Inline `mod` name matches inline_holder.rs
+        let inline_pruned = prune_targets_for_k_filter(&graph, targets.clone(), "custom_inline_suite");
+        assert!(inline_pruned.contains(&"crates/a/src/inline_holder.rs".to_string()));
+        assert!(!inline_pruned.contains(&"crates/a/src/unrelated.rs".to_string()));
+
+        // Zero-match pattern falls back to original targets
+        let fallback = prune_targets_for_k_filter(&graph, targets.clone(), "nonexistent_symbol");
+        assert_eq!(fallback, targets);
+    }
+
+    #[test]
+    fn scoped_generic_tests_tail_does_not_match_unrelated_mod_tests_files() {
+        let mut graph = DependencyGraph::new();
+        let make_inline_tests = || {
+            vec![RustModDecl {
+                name: "tests".to_string(),
+                custom_path: None,
+                is_inline: true,
+                is_cfg_test: true,
+            }]
+        };
+        graph.files.insert(
+            "crates/a/src/route_competition/tests.rs".to_string(),
+            make_rs_node("crates/a/src/route_competition/tests.rs", &["test_route"], Vec::new()),
+        );
+        graph.files.insert(
+            "crates/a/src/other_a.rs".to_string(),
+            make_rs_node("crates/a/src/other_a.rs", &["test_a"], make_inline_tests()),
+        );
+        graph.files.insert(
+            "crates/a/src/other_b.rs".to_string(),
+            make_rs_node("crates/a/src/other_b.rs", &["test_b"], make_inline_tests()),
+        );
+        let targets = vec![
+            "crates/a/src/route_competition/tests.rs".to_string(),
+            "crates/a/src/other_a.rs".to_string(),
+            "crates/a/src/other_b.rs".to_string(),
+        ];
+
+        let pruned = prune_targets_for_k_filter(&graph, targets, "route_competition::tests");
+        assert_eq!(pruned, vec!["crates/a/src/route_competition/tests.rs".to_string()]);
+    }
+
+    #[test]
+    fn splits_and_prunes_pipe_or_rust_k_patterns() {
+        assert_eq!(split_rust_k_or_terms("alpha|beta|gamma"), vec!["alpha", "beta", "gamma"]);
+        assert_eq!(split_rust_k_or_terms("alpha|-flag"), vec!["alpha|-flag"]);
+        assert!(rust_test_name_matches_k("mod_x::beta_case", "alpha|beta", false));
+        assert!(!rust_test_name_matches_k("mod_x::delta_case", "alpha|beta", false));
+
+        let mut graph = DependencyGraph::new();
+        graph.files.insert(
+            "crates/a/src/f1.rs".to_string(),
+            make_rs_node("crates/a/src/f1.rs", &["test_alpha_one"], Vec::new()),
+        );
+        graph.files.insert(
+            "crates/a/src/f2.rs".to_string(),
+            make_rs_node("crates/a/src/f2.rs", &["test_beta_two"], Vec::new()),
+        );
+        graph.files.insert(
+            "crates/a/src/f3.rs".to_string(),
+            make_rs_node("crates/a/src/f3.rs", &["test_gamma_three"], Vec::new()),
+        );
+        let targets = vec![
+            "crates/a/src/f1.rs".to_string(),
+            "crates/a/src/f2.rs".to_string(),
+            "crates/a/src/f3.rs".to_string(),
+        ];
+        let pruned = prune_targets_for_k_filter(&graph, targets.clone(), "alpha_one|beta_two");
+        assert_eq!(
+            pruned,
+            vec![
+                "crates/a/src/f1.rs".to_string(),
+                "crates/a/src/f2.rs".to_string(),
+            ]
+        );
+
+        // If any term in a `|` expression has 0 static matches, fall back to full targets
+        let partial_unmatched =
+            prune_targets_for_k_filter(&graph, targets.clone(), "alpha_one|unknown_term");
+        assert_eq!(partial_unmatched, targets);
+    }
+
+    #[test]
+    fn preserves_short_parent_mod_and_custom_path_mod_targets() {
+        let mut graph = DependencyGraph::new();
+        graph.files.insert(
+            "crates/a/src/auth.rs".to_string(),
+            make_rs_node(
+                "crates/a/src/auth.rs",
+                &["ok"],
+                vec![RustModDecl {
+                    name: "tests".to_string(),
+                    custom_path: None,
+                    is_inline: true,
+                    is_cfg_test: true,
+                }],
+            ),
+        );
+        graph.files.insert(
+            "crates/a/src/other.rs".to_string(),
+            make_rs_node("crates/a/src/other.rs", &["other_ok"], Vec::new()),
+        );
+        graph.files.insert(
+            "crates/a/src/lib.rs".to_string(),
+            make_rs_node(
+                "crates/a/src/lib.rs",
+                &["lib_ok"],
+                vec![RustModDecl {
+                    name: "billing".to_string(),
+                    custom_path: Some("impl_v2.rs".to_string()),
+                    is_inline: false,
+                    is_cfg_test: false,
+                }],
+            ),
+        );
+        graph.files.insert(
+            "crates/a/src/impl_v2.rs".to_string(),
+            make_rs_node("crates/a/src/impl_v2.rs", &["ok"], Vec::new()),
+        );
+
+        let targets = vec![
+            "crates/a/src/auth.rs".to_string(),
+            "crates/a/src/other.rs".to_string(),
+            "crates/a/src/lib.rs".to_string(),
+            "crates/a/src/impl_v2.rs".to_string(),
+        ];
+
+        // Short 4-char parent segment (`auth::tests`) must keep `auth.rs` and prune `other.rs`
+        let auth_pruned = prune_targets_for_k_filter(&graph, targets.clone(), "auth::tests");
+        assert!(auth_pruned.contains(&"crates/a/src/auth.rs".to_string()));
+        assert!(!auth_pruned.contains(&"crates/a/src/other.rs".to_string()));
+
+        // `#[path = "impl_v2.rs"] mod billing;` must keep `impl_v2.rs` for `billing::tests`
+        let billing_pruned = prune_targets_for_k_filter(&graph, targets, "billing::tests");
+        assert!(billing_pruned.contains(&"crates/a/src/impl_v2.rs".to_string()));
+        assert!(!billing_pruned.contains(&"crates/a/src/other.rs".to_string()));
+    }
+}

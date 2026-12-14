@@ -1217,12 +1217,242 @@ pub(super) fn parse_manifest_metadata(text: &str, file_name: &str) -> ParsedPyth
             }
         }
     }
+    if file_name == "Cargo.toml" {
+        collect_cargo_manifest_path_deps(text, &mut defined_symbols);
+    }
     ParsedPythonFile {
         defined_symbols: defined_symbols.into_iter().collect(),
         data_refs: data_refs.into_iter().collect(),
         module_markers: module_markers.into_iter().collect(),
         ..ParsedPythonFile::default()
     }
+}
+
+fn extract_toml_inline_string_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut search = line;
+    while let Some(idx) = search.find(key) {
+        let before_ok = idx == 0
+            || !search.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && search.as_bytes()[idx - 1] != b'_'
+                && search.as_bytes()[idx - 1] != b'-';
+        let after = &search[idx + key.len()..];
+        let trimmed = after.trim_start();
+        if before_ok && let Some(eq_rest) = trimmed.strip_prefix('=') {
+            let val_rest = eq_rest.trim_start();
+            let quote = val_rest.as_bytes().first().copied()?;
+            if quote == b'"' || quote == b'\'' {
+                let inner = &val_rest[1..];
+                let end = inner.find(quote as char)?;
+                return Some(&inner[..end]);
+            }
+        }
+        search = after;
+    }
+    None
+}
+
+fn has_toml_workspace_true(line: &str) -> bool {
+    let mut search = line;
+    while let Some(idx) = search.find("workspace") {
+        let before_ok = idx == 0
+            || !search.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && search.as_bytes()[idx - 1] != b'_'
+                && search.as_bytes()[idx - 1] != b'-';
+        let after = &search[idx + "workspace".len()..];
+        if before_ok
+            && let Some(eq_rest) = after.trim_start().strip_prefix('=')
+            && eq_rest.trim_start().starts_with("true")
+        {
+            return true;
+        }
+        search = after;
+    }
+    false
+}
+
+fn is_cargo_dep_table_section(section: &str) -> bool {
+    matches!(
+        section,
+        "dependencies" | "dev-dependencies" | "build-dependencies" | "workspace.dependencies"
+    ) || section.ends_with(".dependencies")
+        || section.ends_with(".dev-dependencies")
+        || section.ends_with(".build-dependencies")
+}
+
+fn cargo_subtable_dep_name(section: &str) -> Option<(bool, &str)> {
+    if let Some(name) = section.strip_prefix("workspace.dependencies.")
+        && !name.is_empty()
+        && !name.contains('.')
+    {
+        return Some((true, name));
+    }
+    for prefix in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
+        if let Some(name) = section.strip_prefix(prefix)
+            && !name.is_empty()
+            && !name.contains('.')
+        {
+            return Some((false, name));
+        }
+    }
+    for marker in [".dependencies.", ".dev-dependencies.", ".build-dependencies."] {
+        if let Some((_, name)) = section.rsplit_once(marker)
+            && !name.is_empty()
+            && !name.contains('.')
+        {
+            return Some((false, name));
+        }
+    }
+    None
+}
+
+fn strip_toml_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                quote = None;
+            }
+        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+            quote = Some(bytes[i]);
+        } else if bytes[i] == b'#' {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
+fn brace_delta_outside_quotes(text: &str) -> isize {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut delta = 0isize;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                quote = None;
+            }
+        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+            quote = Some(bytes[i]);
+        } else if bytes[i] == b'{' {
+            delta += 1;
+        } else if bytes[i] == b'}' {
+            delta -= 1;
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn emit_cargo_dep_record(
+    is_ws: bool,
+    ident: &str,
+    body: &str,
+    defined_symbols: &mut BTreeSet<String>,
+) {
+    if ident.is_empty() {
+        return;
+    }
+    if let Some(raw_path) = extract_toml_inline_string_value(body, "path") {
+        let clean = raw_path.trim().replace('\\', "/");
+        if !clean.is_empty() {
+            let pfx = if is_ws {
+                "cargo_ws_path_dep:"
+            } else {
+                "cargo_path_dep:"
+            };
+            defined_symbols.insert(format!("{pfx}{ident}={clean}"));
+        }
+    } else if !is_ws && has_toml_workspace_true(body) {
+        let pkg_ident = extract_toml_inline_string_value(body, "package")
+            .map(|p| p.trim().replace('-', "_"))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| ident.to_string());
+        defined_symbols.insert(format!("cargo_ws_dep:{ident}={pkg_ident}"));
+    }
+}
+
+fn collect_cargo_manifest_path_deps(source: &str, defined_symbols: &mut BTreeSet<String>) {
+    let mut section = String::new();
+    let mut pending_inline: Option<(bool, String, String, isize)> = None;
+    let mut pending_subtable: Option<(bool, String, String)> = None;
+
+    let flush_subtable =
+        |pending: &mut Option<(bool, String, String)>, out: &mut BTreeSet<String>| {
+            if let Some((is_ws, ident, body)) = pending.take() {
+                emit_cargo_dep_record(is_ws, &ident, &body, out);
+            }
+        };
+    let flush_inline =
+        |pending: &mut Option<(bool, String, String, isize)>, out: &mut BTreeSet<String>| {
+            if let Some((is_ws, ident, body, _)) = pending.take() {
+                emit_cargo_dep_record(is_ws, &ident, &body, out);
+            }
+        };
+
+    for raw_line in source.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            flush_inline(&mut pending_inline, defined_symbols);
+            flush_subtable(&mut pending_subtable, defined_symbols);
+            section = line.trim_matches(['[', ']']).trim().to_string();
+            if let Some((is_ws, raw_name)) = cargo_subtable_dep_name(&section) {
+                let ident = raw_name.trim_matches(['"', '\'']).replace('-', "_");
+                if !ident.is_empty() {
+                    pending_subtable = Some((is_ws, ident, String::new()));
+                }
+            }
+            continue;
+        }
+        if let Some((is_ws, ident, mut body, mut depth)) = pending_inline.take() {
+            body.push(' ');
+            body.push_str(line);
+            depth += brace_delta_outside_quotes(line);
+            if depth <= 0 {
+                emit_cargo_dep_record(is_ws, &ident, &body, defined_symbols);
+            } else {
+                pending_inline = Some((is_ws, ident, body, depth));
+            }
+            continue;
+        }
+        if let Some((_, _, ref mut body)) = pending_subtable {
+            body.push(' ');
+            body.push_str(line);
+            continue;
+        }
+        if !is_cargo_dep_table_section(&section) {
+            continue;
+        }
+        let Some((raw_key, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let ident = raw_key.trim().trim_matches(['"', '\'']).replace('-', "_");
+        if ident.is_empty() || ident.contains(' ') {
+            continue;
+        }
+        let is_ws = section == "workspace.dependencies";
+        let depth = brace_delta_outside_quotes(rhs);
+        if depth > 0 {
+            pending_inline = Some((is_ws, ident, rhs.to_string(), depth));
+        } else {
+            emit_cargo_dep_record(is_ws, &ident, rhs, defined_symbols);
+        }
+    }
+    flush_inline(&mut pending_inline, defined_symbols);
+    flush_subtable(&mut pending_subtable, defined_symbols);
 }
 
 

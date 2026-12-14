@@ -12,6 +12,7 @@ use std::time::Duration;
 
 
 mod cargo_targets_gc;
+mod snapshot_io;
 mod types;
 mod wal;
 mod store;
@@ -24,7 +25,8 @@ use wal::*;
 
 pub use cargo_targets_gc::{
     configured_cargo_target_idle_age, configured_cargo_target_stale_lane_age,
-    configured_cargo_targets_max_bytes, gc_cargo_targets_dir, record_cargo_target_lane_origin,
+    configured_cargo_targets_max_bytes, configured_cargo_targets_max_bytes_for_roots,
+    gc_cargo_targets_dir, record_cargo_target_lane_origin,
 };
 pub use types::{TestOutcome, CachedNodeResult, ExternalModuleStamp, CachedTestRecord, InvocationPattern, RootCache};
 pub use wal::{PendingWalFlush, WalFlushOutcome};

@@ -27,6 +27,9 @@ pub fn rust_crate_dir(rel_path: &str) -> String {
 #[derive(Default)]
 pub(super) struct RustModuleIndex {
     pub(super) crate_to_src_dirs: BTreeMap<String, BTreeSet<String>>,
+    pub(super) crate_path_deps_by_dir: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    pub(super) own_crate_names_by_dir: BTreeMap<String, BTreeSet<String>>,
+    pub(super) isolated_workspace_src_dirs: BTreeMap<String, String>,
     pub(super) pyo3_module_to_lib_rs: BTreeMap<String, BTreeSet<String>>,
     pub(super) reexports:
         std::collections::HashMap<String, std::collections::HashMap<String, BTreeSet<String>>>,
@@ -35,6 +38,13 @@ pub(super) struct RustModuleIndex {
 impl RustModuleIndex {
     pub(super) fn build(files: &BTreeMap<String, FileNode>) -> Self {
         let mut crate_to_src_dirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut crate_path_deps_by_dir: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> =
+            BTreeMap::new();
+        let mut own_crate_names_by_dir: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut ws_path_deps_by_dir: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> =
+            BTreeMap::new();
+        let mut ws_dep_refs_by_dir: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut isolated_workspace_src_dirs: BTreeMap<String, String> = BTreeMap::new();
         let mut pyo3_module_to_lib_rs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut crate_dirs = BTreeSet::new();
 
@@ -74,6 +84,14 @@ impl RustModuleIndex {
                     .defined_symbols
                     .iter()
                     .any(|s| s.starts_with("pyo3:"));
+                let is_cargo_ws = node
+                    .parsed
+                    .module_markers
+                    .iter()
+                    .any(|m| m == "cargo_workspace");
+                if is_cargo_ws && !cdir.is_empty() {
+                    isolated_workspace_src_dirs.insert(src_dir.clone(), cdir.clone());
+                }
                 for sym in &node.parsed.defined_symbols {
                     if let Some(pyo3_name) = sym.strip_prefix("pyo3:") {
                         if has_lib {
@@ -82,7 +100,62 @@ impl RustModuleIndex {
                                 .or_default()
                                 .insert(lib_rs.clone());
                         }
+                    } else if let Some(rest) = sym.strip_prefix("cargo_path_dep:") {
+                        if let Some((dep_ident, rel_dep)) = rest.split_once('=') {
+                            let joined = if cdir.is_empty() {
+                                Path::new(rel_dep).to_path_buf()
+                            } else {
+                                Path::new(&cdir).join(rel_dep)
+                            };
+                            if let Some(norm) = normalize_lexical_rel(&joined) {
+                                let target_src = if norm.is_empty() {
+                                    "src".to_string()
+                                } else {
+                                    format!("{norm}/src")
+                                };
+                                crate_path_deps_by_dir
+                                    .entry(cdir.clone())
+                                    .or_default()
+                                    .entry(dep_ident.to_string())
+                                    .or_default()
+                                    .insert(target_src);
+                            }
+                        }
+                    } else if let Some(rest) = sym.strip_prefix("cargo_ws_path_dep:") {
+                        if let Some((dep_ident, rel_dep)) = rest.split_once('=') {
+                            let joined = if cdir.is_empty() {
+                                Path::new(rel_dep).to_path_buf()
+                            } else {
+                                Path::new(&cdir).join(rel_dep)
+                            };
+                            if let Some(norm) = normalize_lexical_rel(&joined) {
+                                let target_src = if norm.is_empty() {
+                                    "src".to_string()
+                                } else {
+                                    format!("{norm}/src")
+                                };
+                                ws_path_deps_by_dir
+                                    .entry(cdir.clone())
+                                    .or_default()
+                                    .entry(dep_ident.to_string())
+                                    .or_default()
+                                    .insert(target_src);
+                            }
+                        }
+                    } else if let Some(rest) = sym.strip_prefix("cargo_ws_dep:") {
+                        let (dep_ident, pkg_ident) =
+                            rest.split_once('=').unwrap_or((rest, rest));
+                        ws_dep_refs_by_dir
+                            .entry(cdir.clone())
+                            .or_default()
+                            .push((dep_ident.to_string(), pkg_ident.to_string()));
+                    } else if sym.starts_with("cargo_build_script:") {
+                        // Metadata symbol, not a crate name.
                     } else {
+                        own_crate_names_by_dir
+                            .entry(cdir.clone())
+                            .or_default()
+                            .insert(sym.clone());
                         crate_to_src_dirs
                             .entry(sym.clone())
                             .or_default()
@@ -96,6 +169,59 @@ impl RustModuleIndex {
                     }
                 }
             }
+        }
+
+        // Resolve `dep = { workspace = true }` (including renamed `dep = { package = "pkg", workspace = true }`)
+        // against nearest ancestor `[workspace.dependencies]`.
+        for (cdir, dep_pairs) in ws_dep_refs_by_dir {
+            for (dep_ident, pkg_ident) in dep_pairs {
+                let mut cur = cdir.as_str();
+                loop {
+                    if let Some(target_srcs) = ws_path_deps_by_dir
+                        .get(cur)
+                        .and_then(|m| m.get(&pkg_ident))
+                    {
+                        let entry = crate_path_deps_by_dir
+                            .entry(cdir.clone())
+                            .or_default()
+                            .entry(dep_ident.clone())
+                            .or_default();
+                        for ts in target_srcs {
+                            entry.insert(ts.clone());
+                        }
+                        break;
+                    }
+                    if cur.is_empty() {
+                        break;
+                    }
+                    cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
+                }
+            }
+        }
+
+        // Also bind each path dependency's custom `[lib] name` (when `[lib] name != [package] name`)
+        // so `use custom_lib_name::...` resolves against the explicitly declared target crate.
+        let extra_lib_bindings: Vec<(String, String, String)> = crate_path_deps_by_dir
+            .iter()
+            .flat_map(|(cdir, dep_map)| {
+                dep_map.values().flatten().flat_map(|target_src| {
+                    let target_cdir = target_src.strip_suffix("/src").unwrap_or("");
+                    own_crate_names_by_dir
+                        .get(target_cdir)
+                        .into_iter()
+                        .flatten()
+                        .map(|lib_name| (cdir.clone(), lib_name.clone(), target_src.clone()))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for (cdir, lib_name, target_src) in extra_lib_bindings {
+            crate_path_deps_by_dir
+                .entry(cdir)
+                .or_default()
+                .entry(lib_name)
+                .or_default()
+                .insert(target_src);
         }
 
         // Pre-index all `src/lib.rs` paths once so maturin/PyO3 fallback never rescans all files per config.
@@ -164,6 +290,9 @@ impl RustModuleIndex {
 
         let mut index = Self {
             crate_to_src_dirs,
+            crate_path_deps_by_dir,
+            own_crate_names_by_dir,
+            isolated_workspace_src_dirs,
             pyo3_module_to_lib_rs,
             reexports: std::collections::HashMap::new(),
         };
@@ -539,18 +668,46 @@ impl RustModuleIndex {
         // 1. Check relative to importer's parent directory (e.g. `use common::setup` in `tests/test_api.rs`)
         add_rust_module_candidates(&parent_dir, &parts, &spec.symbols, files, &mut resolved);
 
-        // 2. Check registered crate names (`use my_crate::module::Item`)
-        if let Some(target_src_dirs) = self.crate_to_src_dirs.get(parts[0]) {
-            let tail = &parts[1..];
+        // 2. Check registered crate names (`use my_crate::module::Item`), honoring explicit
+        //    `Cargo.toml` path dependencies and own-crate identity before falling back to
+        //    workspace-wide name lookup (preventing duplicate/legacy standalone `[workspace]`
+        //    copies from leaking unrelated `build.rs` or crate edges across workspace boundaries).
+        let importer_cdir = src_dir.strip_suffix("/src").unwrap_or("");
+        let tail = &parts[1..];
+        let resolve_against_src = |target_src: &str, out: &mut BTreeSet<String>| {
+            let before = out.len();
+            add_rust_module_candidates(target_src, tail, &spec.symbols, files, out);
+            if out.len() == before {
+                let lib_rs = format!("{target_src}/lib.rs");
+                if files.contains_key(&lib_rs) {
+                    out.insert(lib_rs);
+                }
+            }
+        };
+        if let Some(exact_srcs) = self
+            .crate_path_deps_by_dir
+            .get(importer_cdir)
+            .and_then(|m| m.get(parts[0]))
+        {
+            for exact_src in exact_srcs {
+                resolve_against_src(exact_src, &mut resolved);
+            }
+        } else if self
+            .own_crate_names_by_dir
+            .get(importer_cdir)
+            .is_some_and(|names| names.contains(parts[0]))
+        {
+            resolve_against_src(src_dir, &mut resolved);
+        } else if let Some(target_src_dirs) = self.crate_to_src_dirs.get(parts[0]) {
             for target_src in target_src_dirs {
-                let before = resolved.len();
-                add_rust_module_candidates(target_src, tail, &spec.symbols, files, &mut resolved);
-                if resolved.len() == before {
-                    let lib_rs = format!("{target_src}/lib.rs");
-                    if files.contains_key(&lib_rs) {
-                        resolved.insert(lib_rs);
+                if let Some(ws_root) = self.isolated_workspace_src_dirs.get(target_src) {
+                    let inside_ws = importer_cdir == ws_root.as_str()
+                        || importer_cdir.starts_with(&format!("{ws_root}/"));
+                    if !inside_ws {
+                        continue;
                     }
                 }
+                resolve_against_src(target_src, &mut resolved);
             }
         }
 

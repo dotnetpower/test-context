@@ -38,6 +38,7 @@ pub struct PendingWalFlush {
     pub(super) base_metrics: (u64, u64, u64, u64),
     pub(super) max_cached_results: usize,
     pub(super) max_cache_bytes: usize,
+    pub(super) needs_binary_migration: bool,
 }
 
 pub struct WalFlushOutcome {
@@ -208,7 +209,11 @@ impl PendingWalFlush {
             durable.pending_invocation_idx.clear();
             // WAL events are already durably synced; if post-sync compaction fails, never return Err
             // (which would cause `restore_failed_flush` to re-append already-committed events).
-            let compaction_error = if durable.wal_valid_bytes > 2 * 1024 * 1024 {
+            let compaction_error = if snapshot_io::should_compact_snapshot(
+                durable.wal_valid_bytes,
+                durable.last_snapshot_stamp.is_some(),
+                durable.needs_binary_migration || self.needs_binary_migration,
+            ) {
                 durable
                     .compact_snapshot(&wal_path)
                     .err()
@@ -283,7 +288,11 @@ impl PendingWalFlush {
         }
         let new_seq = next_sequence.saturating_sub(1);
         let new_pos = wal.stream_position()?;
-        if new_pos > 2 * 1024 * 1024 {
+        if snapshot_io::should_compact_snapshot(
+            new_pos,
+            self.last_snapshot_stamp.is_some(),
+            self.needs_binary_migration,
+        ) {
             let mut durable = RootCache::load_unlocked_with_limits(
                 &self.root,
                 self.max_cached_results,

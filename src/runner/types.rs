@@ -88,6 +88,8 @@ pub struct TestRunResponse {
     pub cached_files_count: usize,
     pub joined_background_files_count: usize,
     pub executed_files_count: usize,
+    #[serde(default)]
+    pub untrackable_files_count: usize,
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
@@ -587,6 +589,7 @@ pub(super) struct RootState {
     pub(super) ruff_rs_config_gen: u64,
     pub(super) ruff_fe_config_gen: u64,
     pub(super) ruff_crate_generations: std::collections::HashMap<String, u64>,
+    pub(super) clippy_target_cache: super::clippy_cache::ClippyTargetCache,
     pub(super) pending_ruff_files: BTreeSet<String>,
     /// True whenever a required Go embed/cgo directory OR an ordinary workspace directory watch
     /// could not be installed (e.g. `max_watch_dirs` budget exhausted or `notify` watch error).
@@ -620,6 +623,9 @@ pub(super) struct RootState {
     /// True when the effective Rust toolchain could not be probed within its bounded timeout:
     /// execute uncached while still keeping the diagnostic fingerprint deterministic.
     pub(super) rs_env_uncacheable: bool,
+    /// Tracks `(test_file -> dep_hash)` already attempted by idle hot-test pre-warming so
+    /// uncacheable/failing hot tests are never re-queued in an infinite background loop.
+    pub(super) prewarm_attempted: BTreeMap<String, String>,
 }
 
 pub struct RootLease {
@@ -696,6 +702,8 @@ pub struct ManagedRoot {
     pub(super) watcher_workspace: Arc<Mutex<Workspace>>,
     pub(super) watcher_testpaths: Arc<Mutex<Vec<String>>>,
     pub(super) watcher_required_dirs: Arc<Mutex<BTreeSet<String>>>,
+    pub(super) watcher_pinned_files: Arc<Mutex<BTreeSet<String>>>,
+    pub(super) watcher_referenced_dirs: Arc<Mutex<BTreeSet<String>>>,
     pub(super) cached_status_snapshot: Mutex<Option<(Instant, StatusCacheKey, serde_json::Value)>>,
     pub(super) background_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) ast_save_worker: Mutex<Option<std::thread::JoinHandle<()>>>,

@@ -816,6 +816,7 @@ fn parses_clippy_structured_failures_and_junit_sarif_reports() {
         cached_files_count: 0,
         joined_background_files_count: 0,
         executed_files_count: 1,
+        untrackable_files_count: 0,
         passed: 0,
         failed: 1,
         skipped: 0,

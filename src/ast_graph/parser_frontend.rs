@@ -720,6 +720,11 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
         }
     }
 
+    let static_paths = super::frontend_static_paths::FrontendStaticPathIndex::build(
+        source,
+        &tokens,
+        &node_fs_fn_aliases,
+    );
     let n = tokens.len();
     let mut i = 0usize;
 
@@ -1088,6 +1093,15 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                     // `fs.promises.open("assets/input.bin", "r")`, aliased `load("input.bin")`,
                     // `existsSync(...)`) regardless of extension AND hash their raw bytes.
                     // Fail closed on computed paths unless handled via exact `new URL('<static>', import.meta.url)`.
+                    let static_url_after_rparen = if matches!(tokens.get(i + 12), Some(JsToken::RParen)) {
+                        Some(i + 13)
+                    } else if matches!(tokens.get(i + 12), Some(JsToken::Comma))
+                        && matches!(tokens.get(i + 13), Some(JsToken::RParen))
+                    {
+                        Some(i + 14)
+                    } else {
+                        None
+                    };
                     let is_static_new_url = matches!(tokens.get(i + 2), Some(JsToken::Ident(nw)) if nw == "new")
                         && matches!(tokens.get(i + 3), Some(JsToken::Ident(u)) if u == "URL")
                         && matches!(tokens.get(i + 4), Some(JsToken::LParen))
@@ -1098,8 +1112,9 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                         && matches!(tokens.get(i + 9), Some(JsToken::Ident(m)) if m == "meta")
                         && matches!(tokens.get(i + 10), Some(JsToken::Dot))
                         && matches!(tokens.get(i + 11), Some(JsToken::Ident(u)) if u == "url")
-                        && matches!(tokens.get(i + 12), Some(JsToken::RParen))
-                        && matches!(tokens.get(i + 13), Some(JsToken::RParen | JsToken::Comma));
+                        && static_url_after_rparen.is_some_and(|after| {
+                            matches!(tokens.get(after), Some(JsToken::RParen | JsToken::Comma))
+                        });
                     if let Some(JsToken::StringLit(path_lit)) = tokens.get(i + 2)
                         && matches!(tokens.get(i + 3), Some(JsToken::RParen | JsToken::Comma))
                     {
@@ -1123,6 +1138,18 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                             // POSIX literal backslash, or absolute path: fail closed!
                             defined_symbols.insert("fe_dynamic_import".to_string());
                         }
+                    } else if let Some(resolved_rel) =
+                        static_paths.resolve_fs_arg_tokens(&tokens, i + 2)
+                    {
+                        data_refs.insert(resolved_rel.clone());
+                        defined_symbols.insert(format!("fe_raw_url_fs:{resolved_rel}"));
+                    } else if matches!(tokens.get(i + 2), Some(JsToken::Other))
+                        && let Some(tpl_paths) = static_paths.static_template_paths_for(kw.as_str())
+                    {
+                        for resolved_rel in tpl_paths {
+                            data_refs.insert(resolved_rel.clone());
+                            defined_symbols.insert(format!("fe_raw_url_fs:{resolved_rel}"));
+                        }
                     } else if !is_static_new_url
                         && !matches!(tokens.get(i + 2), Some(JsToken::RParen))
                     {
@@ -1141,7 +1168,22 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                 i += 1;
             }
             JsToken::Ident(kw) if kw == "URL" => {
-                // `new URL('./worker.ts', import.meta.url)` or `new URL('fixture.bin', import.meta.url)`
+                // `new URL('./worker.ts', import.meta.url)` or multi-line trailing comma
+                // `new URL('./worker.ts', import.meta.url,)`
+                let url_close_advance: Option<usize> =
+                    if matches!(tokens.get(i + 9), Some(JsToken::RParen)) {
+                        Some(10)
+                    } else if matches!(tokens.get(i + 9), Some(JsToken::Comma))
+                        && matches!(tokens.get(i + 10), Some(JsToken::RParen))
+                    {
+                        Some(11)
+                    } else {
+                        None
+                    };
+                if static_paths.should_skip_pure_dir_anchor_url(i) {
+                    i += url_close_advance.unwrap_or(10);
+                    continue;
+                }
                 if matches!(tokens.get(i + 1), Some(JsToken::LParen)) {
                     if let Some(JsToken::StringLit(spec)) = tokens.get(i + 2)
                         && matches!(tokens.get(i + 3), Some(JsToken::Comma))
@@ -1150,7 +1192,7 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                         && matches!(tokens.get(i + 6), Some(JsToken::Ident(m)) if m == "meta")
                         && matches!(tokens.get(i + 7), Some(JsToken::Dot))
                         && matches!(tokens.get(i + 8), Some(JsToken::Ident(u)) if u == "url")
-                        && matches!(tokens.get(i + 9), Some(JsToken::RParen))
+                        && let Some(advance) = url_close_advance
                     {
                         // Per WHATWG URL basic URL parser: strip ONLY leading/trailing ASCII C0
                         // controls (`\x00..=\x1F`) and ASCII space (`0x20`) — preserving non-ASCII
@@ -1272,7 +1314,7 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
                             // tokenizes to an empty `StringLit("")`: fail closed!
                             defined_symbols.insert("fe_dynamic_import".to_string());
                         }
-                        i += 10;
+                        i += advance;
                         continue;
                     }
                     // Also check non-literal first argument OR parenthesized/computed `import.meta.*`

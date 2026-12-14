@@ -1,8 +1,8 @@
 use super::*;
 use std::cell::Cell;
 
-pub const DEFAULT_CARGO_LANES: usize = 3;
-pub const MAX_CARGO_LANES: usize = 4;
+pub const DEFAULT_CARGO_LANES: usize = 4;
+pub const MAX_CARGO_LANES: usize = 6;
 
 thread_local! {
     static CURRENT_CARGO_LANE: Cell<Option<usize>> = const { Cell::new(None) };

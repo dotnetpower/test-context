@@ -707,10 +707,16 @@ pub(super) fn build_file_node_from_bytes(
                 }
             }
         }
+        let cfg_semantic_sha = if file_name == "Cargo.toml" {
+            let sem = semantic_cargo_toml_hash(bytes);
+            if sem == sha { String::new() } else { sem }
+        } else {
+            String::new()
+        };
         return FileNode {
             path: rel_str.to_string(),
             sha256: sha,
-            semantic_sha256: String::new(),
+            semantic_sha256: cfg_semantic_sha,
             api_semantic_sha256: String::new(),
             stamp,
             is_test: false,

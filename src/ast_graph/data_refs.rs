@@ -20,6 +20,7 @@ impl DependencyGraph {
         self.referenced_data_dirs.clear();
         self.required_watch_dirs.clear();
         self.missing_data_ref_candidates.clear();
+        self.pinned_embed_files.clear();
         let mut total_fresh = 0usize;
         let mut total_source_bytes: usize = self
             .files
@@ -159,13 +160,48 @@ impl DependencyGraph {
                 .filter_map(|s| s.strip_prefix("rust_raw_embed_crate:"))
                 .collect();
             let is_rs_source = src_path.ends_with(".rs");
+            let is_fe_source = is_frontend_source_path(&src_path);
+            let fe_static_rel_import_refs: std::collections::HashSet<String> = if is_fe_source {
+                node.parsed
+                    .imports
+                    .iter()
+                    .filter(|imp| imp.module.starts_with("./") || imp.module.starts_with("../"))
+                    .filter_map(|imp| normalize_data_ref(&imp.module))
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
             let is_rs_build_script = src_path == "build.rs" || src_path.ends_with("/build.rs");
             let strict_rust_io = self.rust_strict_dynamic_io
                 || std::env::var_os("TCTX_RUST_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
             let is_py_source = src_path.ends_with(".py");
             let mut candidates = BTreeSet::new();
             let mut missing_candidates = BTreeSet::new();
+            let mut rs_strict_candidates = BTreeSet::new();
+            let mut pinned_embeds_for_src = BTreeSet::new();
             for data_ref in &node.parsed.data_refs {
+                let is_cwd_runtime_io = cwd_raw_fs_refs.contains(data_ref.as_str());
+                let is_url_source_only =
+                    url_raw_fs_refs.contains(data_ref.as_str()) && !is_cwd_runtime_io;
+                let is_fe_static_rel_import = is_fe_source
+                    && fe_static_rel_import_refs.contains(data_ref.as_str())
+                    && !is_cwd_runtime_io;
+                let is_rs_parent_only = is_rs_source
+                    && rs_embed_parent_refs.contains(data_ref.as_str())
+                    && !rs_embed_crate_refs.contains(data_ref.as_str())
+                    && !is_cwd_runtime_io;
+                let is_rs_crate_only = is_rs_source
+                    && rs_embed_crate_refs.contains(data_ref.as_str())
+                    && !rs_embed_parent_refs.contains(data_ref.as_str())
+                    && !is_cwd_runtime_io;
+                let is_rs_compile_embed = is_rs_source
+                    && (rs_embed_parent_refs.contains(data_ref.as_str())
+                        || rs_embed_crate_refs.contains(data_ref.as_str()));
+                let allow_excluded_compile_embed_pin = (is_rs_source
+                    && (is_rs_parent_only || is_rs_crate_only))
+                    || (is_fe_source && (is_fe_static_rel_import || is_url_source_only));
+                let is_rs_strict_ref =
+                    strict_rust_io || is_rs_build_script || is_rs_compile_embed;
                 let mut ref_budget_exceeded = false;
                 let mut consider_ref = |cand_rel: String,
                                         candidates: &mut BTreeSet<String>,
@@ -199,6 +235,11 @@ impl DependencyGraph {
                                     return;
                                 }
                                 ref_budget_exceeded = true;
+                                // Excluded/gitignored absent targets already fail closed via
+                                // `ref_budget_exceeded` (or are ignored for default-mode Rust
+                                // runtime literals); never install inotify watches on excluded
+                                // runtime directories (e.g. database WAL dirs) for them.
+                                return;
                             }
                             missing_candidates.insert(cand_rel);
                             return;
@@ -210,6 +251,26 @@ impl DependencyGraph {
                         if is_c_cpp_source {
                             return;
                         }
+                        // Explicit compile-time Rust embed (`include_str!`/`include_bytes!`) pointing
+                        // to a non-gitignored, non-secret, single regular file inside a workspace
+                        // `excludes` glob (e.g. `excludes: ["data/**"]`): pin and watch ONLY that
+                        // specific file rather than scanning the excluded directory or failing closed.
+                        if allow_excluded_compile_embed_pin
+                            && !workspace.is_gitignored_rel(p)
+                            && super::embed_pin::can_pin_excluded_compile_embed(
+                                &workspace.root,
+                                p,
+                                &full,
+                                policy.max_file_bytes,
+                            )
+                        {
+                            pinned_embeds_for_src.insert(cand_rel.clone());
+                            if is_rs_strict_ref {
+                                rs_strict_candidates.insert(cand_rel.clone());
+                            }
+                            candidates.insert(cand_rel);
+                            return;
+                        }
                         // Explicit reference points to an existing excluded/gitignored file (e.g.
                         // `cargo::rerun-if-changed=generated.json`, `include_bytes!("ignored.bin")`,
                         // or Python/Frontend `open("fixtures/expected.json")`): keep the exclusion
@@ -218,6 +279,9 @@ impl DependencyGraph {
                             ref_budget_exceeded = true;
                         }
                         return;
+                    }
+                    if is_rs_strict_ref {
+                        rs_strict_candidates.insert(cand_rel.clone());
                     }
                     // Permit existing directories (`cargo::rerun-if-changed=assets`) AND explicit
                     // file reads (`include_bytes!("model.bin")`, `readFileSync("fixtures/input.bin")`,
@@ -268,23 +332,13 @@ impl DependencyGraph {
                     }
                     false
                 };
-                let is_cwd_runtime_io = cwd_raw_fs_refs.contains(data_ref.as_str());
-                let is_url_source_only =
-                    url_raw_fs_refs.contains(data_ref.as_str()) && !is_cwd_runtime_io;
-                let is_rs_parent_only = is_rs_source
-                    && rs_embed_parent_refs.contains(data_ref.as_str())
-                    && !rs_embed_crate_refs.contains(data_ref.as_str())
-                    && !is_cwd_runtime_io;
-                let is_rs_crate_only = is_rs_source
-                    && rs_embed_crate_refs.contains(data_ref.as_str())
-                    && !rs_embed_parent_refs.contains(data_ref.as_str())
-                    && !is_cwd_runtime_io;
                 let mut escaped_ref_exists = false;
                 let mut any_base_inside = false;
-                if is_url_source_only || is_rs_parent_only {
-                    // `fe_raw_url_fs:` (WHATWG `new URL(..., import.meta.url)`) AND Rust
-                    // `include_str!`/`include_bytes!` (`rust_raw_embed:`) resolve EXCLUSIVELY
-                    // relative to the source file's containing directory (`parent`). Never test
+                if is_url_source_only || is_fe_static_rel_import || is_rs_parent_only {
+                    // `fe_raw_url_fs:` (WHATWG `new URL(..., import.meta.url)`), static relative ES
+                    // imports (`import x from "../../../data.json"`), AND Rust `include_str!` /
+                    // `include_bytes!` (`rust_raw_embed:`) resolve EXCLUSIVELY relative to the
+                    // source file's containing directory (`parent`). Never test
                     // `workspace.root.join(data_ref)` for these, or valid in-repo `../assets/...`
                     // paths would falsely escape `workspace.root`!
                     if raw_path_traverses_symlink(&workspace.root.join(parent), data_ref) {
@@ -385,8 +439,7 @@ impl DependencyGraph {
                     let rs_must_fail_closed = !is_rs_source
                         || strict_rust_io
                         || is_rs_build_script
-                        || is_rs_parent_only
-                        || is_rs_crate_only;
+                        || is_rs_compile_embed;
                     if rs_must_fail_closed {
                         self.untrackable_data_ref_files.insert(src_path.clone());
                     }
@@ -454,24 +507,36 @@ impl DependencyGraph {
                     }
                 }
             }
+            for pinned_rel in &pinned_embeds_for_src {
+                self.pinned_embed_files.insert(pinned_rel.clone());
+                if let Some(parent_dir) = Path::new(pinned_rel).parent() {
+                    let parent_str = normalize_rel_str(parent_dir);
+                    if !parent_str.is_empty() {
+                        self.required_watch_dirs.insert(parent_str);
+                    }
+                }
+            }
             for rel_str in candidates {
                 if self.files.contains_key(&rel_str) {
                     continue;
                 }
+                let is_rs_default_runtime_ref =
+                    is_rs_source && !rs_strict_candidates.contains(&rel_str);
                 let rel_path = Path::new(&rel_str);
                 let full_path = workspace.root.join(rel_path);
-                // Recursively expand referenced directories (e.g. `cargo:rerun-if-changed=assets`)
-                // so all descendant files inside the directory become tracked dependencies and
-                // watch directories. Skip directory expansion for Python sources whose runtime
-                // reads are audited dynamically by Zygote (avoiding watching gitignored runtime
-                // data directories mentioned as string constants in `.py` files).
+                // If an explicit data reference resolves to a directory (e.g.
+                // `cargo::rerun-if-changed=assets`), register it so watcher/daemon installs
+                // directory watches AND include its tracked descendant files while bounding
+                // watch directories. Skip directory expansion for Python sources (audited
+                // dynamically by Zygote) and default-mode Rust runtime string literals
+                // (consistent with line 380's `rs_must_fail_closed` policy).
                 let is_non_symlink_dir = match dir_exists_cache.get(&rel_str).copied() {
                     Some(v) => v,
                     None => std::fs::symlink_metadata(&full_path)
                         .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()),
                 };
                 if is_non_symlink_dir {
-                    if is_py_source {
+                    if is_py_source || is_rs_default_runtime_ref {
                         continue;
                     }
                     self.required_watch_dirs.insert(rel_str.clone());
@@ -570,7 +635,7 @@ impl DependencyGraph {
                 if let Some(stamp) = file_stamp(&full_path) {
                     let fsize = usize::try_from(stamp.size).unwrap_or(usize::MAX);
                     if fsize > policy.max_file_bytes {
-                        if !is_py_source {
+                        if !is_py_source && !is_rs_default_runtime_ref {
                             self.untrackable_data_ref_files.insert(src_path.clone());
                         }
                         continue;
@@ -616,6 +681,10 @@ impl DependencyGraph {
                         {
                             worklist.push_back(rel_str);
                         }
+                    } else if !is_py_source && !is_rs_default_runtime_ref {
+                        // File passed `file_stamp` but failed `read_known_with_limit` (e.g. EACCES
+                        // or TOCTOU symlink replacement): fail closed for `src_path`.
+                        self.untrackable_data_ref_files.insert(src_path.clone());
                     }
                 } else if full_path.exists()
                     || std::fs::symlink_metadata(&full_path).is_ok()
@@ -638,7 +707,7 @@ impl DependencyGraph {
                     if anc.is_dir() {
                         if let Ok(rel) = anc.strip_prefix(&workspace.root) {
                             let rel_s = normalize_rel_str(rel);
-                            if !rel_s.is_empty() {
+                            if !rel_s.is_empty() && !workspace.is_excluded_or_ignored_rel(rel) {
                                 self.required_watch_dirs.insert(rel_s);
                             }
                         }

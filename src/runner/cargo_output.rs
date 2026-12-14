@@ -498,7 +498,7 @@ pub fn cargo_compile_timeout_for_policy(policy: &crate::policy::MemoryPolicy) ->
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&s| (10..=7_200).contains(&s))
-        .unwrap_or_else(|| policy.pytest_timeout_secs.max(600));
+        .unwrap_or_else(|| policy.pytest_timeout_secs.max(900));
     Duration::from_secs(configured)
 }
 

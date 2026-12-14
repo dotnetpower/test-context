@@ -1042,6 +1042,39 @@ pub(super) fn run_direct_pytest_with_resource_retry<'a>(
     unreachable!()
 }
 
+pub(super) struct InFlightGuard<'a> {
+    root: &'a ManagedRoot,
+    keys: Vec<String>,
+}
+
+impl<'a> InFlightGuard<'a> {
+    pub(super) fn new(root: &'a ManagedRoot, keys: Vec<String>) -> Self {
+        Self { root, keys }
+    }
+
+    pub(super) fn release_locked(&mut self, guard: &mut RootState) {
+        if self.keys.is_empty() {
+            return;
+        }
+        for key in self.keys.drain(..) {
+            guard.in_flight.remove(&key);
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut guard = self.root.lock_state();
+        for key in self.keys.drain(..) {
+            guard.in_flight.remove(&key);
+        }
+        self.root.condvar.notify_all();
+    }
+}
+
 pub(super) struct ForegroundResourceGuard<'a> {
     pub(super) root: &'a ManagedRoot,
     pub(super) keys: Vec<String>,

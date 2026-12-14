@@ -336,17 +336,36 @@ impl ManagedRoot {
                 && crate::ast_graph::path_matches_testpaths(&rel_str, &guard.graph.testpaths);
             let matches_watched_dir = guard.graph.matches_any_watched_data_dir(&rel_str);
             let matches_missing_ref = guard.graph.matches_any_missing_data_ref(&rel_str);
+            let is_pinned_embed = guard.graph.pinned_embed_files.contains(&rel_str);
             let is_excluded_rel = guard.workspace.is_excluded_or_ignored_rel(rel);
-            if (matches_watched_dir || matches_missing_ref) && is_excluded_rel {
+            if !is_pinned_embed && (matches_watched_dir || matches_missing_ref) && is_excluded_rel {
                 // An excluded/gitignored file inside a referenced build-input directory or
                 // previously absent referenced fixture changed (or was deleted): preserve
-                // exclusions and re-run discovery so `discovery_budget_exceeded` stays accurate!
+                // exclusions and re-run discovery so `discovery_budget_exceeded` and pinned
+                // embeds stay accurate, triggering edge recomputation when files/pin sets change!
+                let prev_files = guard.graph.files.len();
+                let prev_pinned = guard.graph.pinned_embed_files.clone();
+                let prev_untrackable = guard.graph.untrackable_data_ref_files.clone();
                 guard
                     .graph
                     .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
+                if guard.graph.files.len() != prev_files
+                    || guard.graph.pinned_embed_files != prev_pinned
+                    || guard.graph.untrackable_data_ref_files != prev_untrackable
+                {
+                    structure_changed = true;
+                    changed_rels.push(rel_str);
+                    for req_dir in &guard.graph.required_watch_dirs {
+                        let abs = guard.workspace.root.join(req_dir);
+                        if abs.is_dir() && !guard.watched_dirs.contains(&abs) {
+                            new_watch_dirs.insert(abs);
+                        }
+                    }
+                }
                 continue;
             }
-            let is_known_data = guard.graph.files.contains_key(&rel_str)
+            let is_known_data = is_pinned_embed
+                || guard.graph.files.contains_key(&rel_str)
                 || matches_watched_dir
                 || matches_missing_ref
                 || is_under_explicit_testpath;
@@ -593,7 +612,9 @@ impl ManagedRoot {
                             );
                         let matches_watched_dir = guard.graph.matches_any_watched_data_dir(&rel_str);
                         let matches_missing_ref = guard.graph.matches_any_missing_data_ref(&rel_str);
-                        if (matches_watched_dir || matches_missing_ref)
+                        let is_pinned_embed = guard.graph.pinned_embed_files.contains(&rel_str);
+                        if !is_pinned_embed
+                            && (matches_watched_dir || matches_missing_ref)
                             && guard.workspace.is_excluded_or_ignored_rel(rel)
                         {
                             // Preserve exclusions during catch-up scans and re-evaluate referencing tests.
@@ -655,10 +676,31 @@ impl ManagedRoot {
                 }
             }
             if saw_excluded_watched_data {
+                let prev_files = guard.graph.files.len();
+                let prev_pinned = guard.graph.pinned_embed_files.clone();
+                let prev_untrackable = guard.graph.untrackable_data_ref_files.clone();
                 guard
                     .graph
                     .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
-                guard.graph.refresh_untrackable_tests();
+                if guard.graph.files.len() != prev_files
+                    || guard.graph.pinned_embed_files != prev_pinned
+                    || guard.graph.untrackable_data_ref_files != prev_untrackable
+                {
+                    let mut req_watches = BTreeSet::new();
+                    for req_dir in &guard.graph.required_watch_dirs {
+                        let abs = guard.workspace.root.join(req_dir);
+                        if abs.is_dir() && !guard.watched_dirs.contains(&abs) {
+                            req_watches.insert(abs);
+                        }
+                    }
+                    if !req_watches.is_empty() {
+                        self.add_watch_dirs_locked(guard, req_watches);
+                    }
+                    guard.graph.recompute_edges();
+                } else {
+                    guard.graph.refresh_untrackable_tests();
+                }
+                self.sync_watcher_data_directives_locked(guard);
                 guard.generation = guard.generation.saturating_add(1);
             }
             if scan_truncated {
@@ -754,6 +796,7 @@ impl ManagedRoot {
                     guard
                         .graph
                         .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
+                    self.sync_watcher_data_directives_locked(guard);
                 }
                 Self::refresh_required_watches_flag(guard);
                 if guard.graph.files.len() != prev_count {
@@ -874,7 +917,7 @@ impl ManagedRoot {
         }
     }
 
-    pub(super) fn ingest_explicit_paths_locked(guard: &mut RootState, raw_paths: &[String]) {
+    pub(super) fn ingest_explicit_paths_locked(&self, guard: &mut RootState, raw_paths: &[String]) {
         let mut added_any = false;
         let root_path = guard.workspace.root.clone();
         for raw in raw_paths {
@@ -913,6 +956,20 @@ impl ManagedRoot {
             guard
                 .graph
                 .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
+            let mut req_watches = BTreeSet::new();
+            for req_dir in &guard.graph.required_watch_dirs {
+                let abs = guard.workspace.root.join(req_dir);
+                if abs.is_dir() && !guard.watched_dirs.contains(&abs) {
+                    req_watches.insert(abs);
+                }
+            }
+            if !req_watches.is_empty() {
+                self.add_watch_dirs_locked(guard, req_watches);
+                guard
+                    .graph
+                    .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
+            }
+            self.sync_watcher_data_directives_locked(guard);
             guard.graph.recompute_edges();
         }
     }
@@ -1157,6 +1214,7 @@ impl ManagedRoot {
                 guard
                     .graph
                     .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
+                self.sync_watcher_data_directives_locked(guard);
             }
             Self::refresh_required_watches_flag(guard);
             for k in guard.graph.files.keys() {
@@ -1210,6 +1268,7 @@ impl ManagedRoot {
                 guard
                     .graph
                     .discover_referenced_data_files(&guard.workspace, &guard.spec.policy);
+                self.sync_watcher_data_directives_locked(guard);
                 // Re-scan newly watched `testpaths` directories via `files_limited` so files
                 // inside a newly configured hidden `testpaths` directory are indexed immediately.
                 if let Ok(inv2) = guard.workspace.files_limited(&guard.spec.policy) {
@@ -1904,23 +1963,56 @@ impl ManagedRoot {
                 buf.push(b'\n');
             }
             if let Some(ids) = guard.graph.transitive_dep_ids_for_test.get(tf) {
+                let any_rs_caller_sensitive = ids.iter().any(|&id| {
+                    guard
+                        .graph
+                        .file_index_to_path
+                        .get(id as usize)
+                        .and_then(|p| guard.graph.files.get(p))
+                        .is_some_and(|n| {
+                            n.parsed
+                                .defined_symbols
+                                .iter()
+                                .any(|s| s == "rust_caller_sensitive")
+                        })
+                });
                 for &id in ids {
                     if let Some(dep_path) = guard.graph.file_index_to_path.get(id as usize) {
                         if dep_path == "Cargo.lock" || dep_path.ends_with("/Cargo.lock") {
                             continue;
                         }
                         if let Some(node) = guard.graph.files.get(dep_path) {
+                            let force_raw = (any_rs_caller_sensitive && dep_path.ends_with(".rs"))
+                                || guard.graph.raw_embedded_files.contains(dep_path)
+                                || node.semantic_sha256.is_empty();
+                            let effective_sha = if force_raw {
+                                node.sha256.as_str()
+                            } else {
+                                node.semantic_sha256.as_str()
+                            };
                             buf.extend_from_slice(dep_path.as_bytes());
                             buf.push(b':');
-                            buf.extend_from_slice(node.sha256.as_bytes());
+                            buf.extend_from_slice(effective_sha.as_bytes());
                             buf.push(b'\n');
                         }
                     }
                 }
             } else if let Some(node) = guard.graph.files.get(tf) {
+                let force_raw = node
+                    .parsed
+                    .defined_symbols
+                    .iter()
+                    .any(|s| s == "rust_caller_sensitive")
+                    || guard.graph.raw_embedded_files.contains(tf)
+                    || node.semantic_sha256.is_empty();
+                let effective_sha = if force_raw {
+                    node.sha256.as_str()
+                } else {
+                    node.semantic_sha256.as_str()
+                };
                 buf.extend_from_slice(tf.as_bytes());
                 buf.push(b':');
-                buf.extend_from_slice(node.sha256.as_bytes());
+                buf.extend_from_slice(effective_sha.as_bytes());
                 buf.push(b'\n');
             }
             out.insert(tf.clone(), sha256_hex(&buf));
@@ -1978,9 +2070,9 @@ impl ManagedRoot {
         before_exec_shas: &BTreeMap<String, Option<String>>,
         non_lock_unstable: &BTreeSet<String>,
         records: &mut [CachedTestRecord],
-    ) -> bool {
+    ) -> (bool, bool) {
         if !executed_files.iter().any(|f| f.ends_with(".rs")) {
-            return false;
+            return (false, false);
         }
         let mut lock_changed = Vec::new();
         let mut created_new_lock = false;
@@ -2064,7 +2156,7 @@ impl ManagedRoot {
                 }
             }
         }
-        modified_existing_lock
+        (modified_existing_lock, created_new_lock)
     }
 
 }

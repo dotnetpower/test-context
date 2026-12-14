@@ -51,8 +51,10 @@ struct RawSystemMetrics {
     load_1m: f64,
     load_ratio_percent: f64,
     cpu_psi_avg10: f64,
+    cpu_psi_full_avg10: f64,
     io_psi_avg10: f64,
     mem_psi_avg10: f64,
+    mem_psi_avg60: f64,
     mem_available_percent: f64,
     self_rss_ratio_percent: f64,
 }
@@ -71,10 +73,40 @@ pub fn parse_loadavg_1m(raw: &str) -> Option<f64> {
 }
 
 #[must_use]
-pub fn parse_psi_some_avg10(raw: &str) -> Option<f64> {
+pub fn parse_psi_some_field(raw: &str, prefix: &str) -> Option<f64> {
     for line in raw.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with("some ") {
+            continue;
+        }
+        for token in trimmed.split_whitespace() {
+            if let Some(val) = token.strip_prefix(prefix)
+                && let Ok(parsed) = val.parse::<f64>()
+                && parsed.is_finite()
+                && parsed >= 0.0
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+#[must_use]
+pub fn parse_psi_some_avg10(raw: &str) -> Option<f64> {
+    parse_psi_some_field(raw, "avg10=")
+}
+
+#[must_use]
+pub fn parse_psi_some_avg60(raw: &str) -> Option<f64> {
+    parse_psi_some_field(raw, "avg60=")
+}
+
+#[must_use]
+pub fn parse_psi_full_avg10(raw: &str) -> Option<f64> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("full ") {
             continue;
         }
         for token in trimmed.split_whitespace() {
@@ -275,15 +307,23 @@ fn read_raw_system_metrics_uncached() -> RawSystemMetrics {
         .and_then(parse_loadavg_1m)
         .unwrap_or(0.0);
     let load_ratio_percent = (load_1m / cpus as f64) * 100.0;
-    let cpu_psi_avg10 = read_small_file_into("/proc/pressure/cpu", &mut stack_buf)
+    let cpu_psi_raw = read_small_file_into("/proc/pressure/cpu", &mut stack_buf);
+    let cpu_psi_avg10 = cpu_psi_raw
         .and_then(parse_psi_some_avg10)
+        .unwrap_or(0.0);
+    let cpu_psi_full_avg10 = cpu_psi_raw
+        .and_then(parse_psi_full_avg10)
         .unwrap_or(0.0);
     let io_psi_avg10 = read_small_file_into("/proc/pressure/io", &mut stack_buf)
         .and_then(parse_psi_some_avg10)
         .unwrap_or(0.0);
-    let mem_psi_avg10 = read_small_file_into("/proc/pressure/memory", &mut stack_buf)
+    let mem_psi_raw = read_small_file_into("/proc/pressure/memory", &mut stack_buf);
+    let mem_psi_avg10 = mem_psi_raw
         .and_then(parse_psi_some_avg10)
         .unwrap_or(0.0);
+    let mem_psi_avg60 = mem_psi_raw
+        .and_then(parse_psi_some_avg60)
+        .unwrap_or(mem_psi_avg10);
     let procfs_mounted = std::path::Path::new("/proc").is_dir();
     let host_mem_avail = read_small_file_into("/proc/meminfo", &mut stack_buf)
         .and_then(parse_meminfo_available_percent);
@@ -309,8 +349,10 @@ fn read_raw_system_metrics_uncached() -> RawSystemMetrics {
         load_1m,
         load_ratio_percent,
         cpu_psi_avg10,
+        cpu_psi_full_avg10,
         io_psi_avg10,
         mem_psi_avg10,
+        mem_psi_avg60,
         mem_available_percent,
         self_rss_ratio_percent,
     }
@@ -400,26 +442,29 @@ pub fn classify_pressure_level(
         mem_psi_avg10,
         mem_available_percent,
     );
-    if load >= 90.0
-        || cpu >= 50.0
-        || io >= 50.0
-        || mem_psi >= 30.0
-        || mem_avail < 10.0
-    {
+    // Composite memory gate: transient PSI spikes while ample RAM (>50%) is free must not
+    // trigger false-positive Critical/High pressure throttling or root evictions.
+    let mem_critical = mem_avail < 10.0
+        || (mem_avail < 20.0 && mem_psi >= 30.0)
+        || (mem_avail < 35.0 && mem_psi >= 60.0);
+    let mem_high = mem_avail < 15.0
+        || (mem_avail < 30.0 && mem_psi >= 15.0)
+        || (mem_avail < 50.0 && mem_psi >= 40.0);
+    let mem_elevated = mem_avail < 25.0
+        || (mem_avail < 45.0 && mem_psi >= 5.0)
+        || mem_psi >= 25.0;
+    // Composite CPU gate: on multi-core Linux/WSL2 hosts with many runnable threads,
+    // `/proc/pressure/cpu` `some avg10` can stay elevated (60–90%) even when host CPU load is
+    // moderate (<60%) and ample cores are idle. Require corroborating host load before escalating
+    // `some` CPU PSI spikes to High or Critical (full-CPU stalls are handled separately).
+    let cpu_critical = (load >= 80.0 && cpu >= 50.0) || (load >= 70.0 && cpu >= 85.0);
+    let cpu_high = (load >= 65.0 && cpu >= 35.0) || (load >= 60.0 && cpu >= 75.0);
+    let cpu_elevated = cpu >= 10.0;
+    if load >= 90.0 || cpu_critical || io >= 50.0 || mem_critical {
         PressureLevel::Critical
-    } else if load >= 70.0
-        || cpu >= 25.0
-        || io >= 30.0
-        || mem_psi >= 15.0
-        || mem_avail < 15.0
-    {
+    } else if load >= 70.0 || cpu_high || io >= 30.0 || mem_high {
         PressureLevel::High
-    } else if load >= 45.0
-        || cpu >= 10.0
-        || io >= 15.0
-        || mem_psi >= 5.0
-        || mem_avail < 25.0
-    {
+    } else if load >= 45.0 || cpu_elevated || io >= 15.0 || mem_elevated {
         PressureLevel::Elevated
     } else {
         PressureLevel::Normal
@@ -515,6 +560,23 @@ pub fn classify_pressure_level_with_rss(
 }
 
 #[must_use]
+pub fn cpu_full_pressure_level(cpu_psi_full_avg10: f64) -> PressureLevel {
+    if !cpu_psi_full_avg10.is_finite() {
+        return PressureLevel::High;
+    }
+    let full = cpu_psi_full_avg10.max(0.0);
+    if full >= 40.0 {
+        PressureLevel::Critical
+    } else if full >= 20.0 {
+        PressureLevel::High
+    } else if full >= 8.0 {
+        PressureLevel::Elevated
+    } else {
+        PressureLevel::Normal
+    }
+}
+
+#[must_use]
 pub fn current_pressure_level() -> PressureLevel {
     if !adaptive_enabled() {
         return PressureLevel::Normal;
@@ -527,7 +589,8 @@ pub fn current_pressure_level() -> PressureLevel {
         m.mem_psi_avg10,
         m.mem_available_percent,
         m.self_rss_ratio_percent,
-    );
+    )
+    .max(cpu_full_pressure_level(m.cpu_psi_full_avg10));
     stabilized_pressure_level(raw)
 }
 
@@ -574,11 +637,20 @@ pub fn classify_memory_pressure_level(
     } else {
         15.0
     };
-    let host_mem = if mem_avail < 10.0 || mem_psi >= 30.0 {
+    let host_mem = if mem_avail < 10.0
+        || (mem_avail < 20.0 && mem_psi >= 30.0)
+        || (mem_avail < 35.0 && mem_psi >= 60.0)
+    {
         PressureLevel::Critical
-    } else if mem_avail < 15.0 || mem_psi >= 15.0 {
+    } else if mem_avail < 15.0
+        || (mem_avail < 30.0 && mem_psi >= 15.0)
+        || (mem_avail < 50.0 && mem_psi >= 40.0)
+    {
         PressureLevel::High
-    } else if mem_avail < 25.0 || mem_psi >= 5.0 {
+    } else if mem_avail < 25.0
+        || (mem_avail < 45.0 && mem_psi >= 5.0)
+        || mem_psi >= 25.0
+    {
         PressureLevel::Elevated
     } else {
         PressureLevel::Normal
@@ -596,14 +668,20 @@ pub fn classify_memory_pressure_level(
 }
 
 #[must_use]
+pub fn host_memory_available_percent() -> f64 {
+    sampled_metrics().mem_available_percent
+}
+
+#[must_use]
 pub fn current_memory_pressure_level() -> PressureLevel {
     if !adaptive_enabled() {
         return PressureLevel::Normal;
     }
     let m = sampled_metrics();
+    // Use 60s sustained memory PSI so brief 10s host spikes do not evict warm resident roots.
     classify_memory_pressure_level(
         m.mem_available_percent,
-        m.mem_psi_avg10,
+        m.mem_psi_avg60,
         m.self_rss_ratio_percent,
     )
 }
@@ -999,7 +1077,9 @@ mod tests {
 
         let psi = "some avg10=14.75 avg60=8.20 avg300=4.10 total=12345\nfull avg10=2.00 avg60=1.00 avg300=0.50 total=999\n";
         assert_eq!(parse_psi_some_avg10(psi), Some(14.75));
+        assert_eq!(parse_psi_full_avg10(psi), Some(2.00));
         assert_eq!(parse_psi_some_avg10("full avg10=99.0\n"), None);
+        assert_eq!(parse_psi_full_avg10("some avg10=14.75\n"), None);
 
         let mem = "MemTotal:       100000000 kB\nMemFree:        10000000 kB\nMemAvailable:   25000000 kB\n";
         let avail = parse_meminfo_available_percent(mem).expect("meminfo percent");
@@ -1089,6 +1169,30 @@ mod tests {
         assert_eq!(tracker.stabilize(PressureLevel::High), PressureLevel::High);
         // Immediate downgrade is held by hysteresis anti-flapping window.
         assert_eq!(tracker.stabilize(PressureLevel::Normal), PressureLevel::High);
+
+        // Composite CPU PSI gate: noisy `some avg10` on moderate-load multi-core hosts caps at
+        // Elevated so foreground cargo jobs & background pre-warming are not falsely starved,
+        // while corroborated saturation or `full` CPU stalls still escalate promptly.
+        assert_eq!(
+            classify_pressure_level(42.1, 88.0, 4.9, 0.0, 72.8),
+            PressureLevel::Elevated
+        );
+        assert_eq!(
+            classify_pressure_level(55.4, 84.8, 1.2, 0.0, 72.8),
+            PressureLevel::Elevated
+        );
+        assert_eq!(
+            classify_pressure_level(65.0, 40.0, 1.0, 0.0, 70.0),
+            PressureLevel::High
+        );
+        assert_eq!(
+            classify_pressure_level(82.0, 55.0, 1.0, 0.0, 70.0),
+            PressureLevel::Critical
+        );
+        assert_eq!(cpu_full_pressure_level(0.0), PressureLevel::Normal);
+        assert_eq!(cpu_full_pressure_level(25.0), PressureLevel::High);
+        assert_eq!(cpu_full_pressure_level(45.0), PressureLevel::Critical);
+        assert_eq!(cpu_full_pressure_level(f64::NAN), PressureLevel::High);
     }
 
     #[test]
@@ -1166,6 +1270,24 @@ mod tests {
         assert_eq!(
             classify_memory_pressure_level(8.0, 0.0, 20.0),
             PressureLevel::Critical
+        );
+        // Transient host PSI spikes with ample available RAM (e.g. 83% free) must not falsely
+        // escalate to Critical or High and evict resident roots.
+        assert_eq!(
+            classify_memory_pressure_level(83.0, 35.0, 1.0),
+            PressureLevel::Elevated
+        );
+        assert_eq!(
+            classify_memory_pressure_level(83.0, 20.0, 1.0),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            classify_memory_pressure_level(18.0, 35.0, 1.0),
+            PressureLevel::Critical
+        );
+        assert_eq!(
+            parse_psi_some_avg60("some avg10=38.50 avg60=4.25 avg300=1.00 total=12345\n"),
+            Some(4.25)
         );
     }
 }

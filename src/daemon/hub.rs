@@ -242,9 +242,12 @@ impl DaemonHub {
         // Under sustained memory pressure, evict additional idle roots until under budget
         // (always keeping at least the most active root). Never evict purely due to CPU load.
         let mut pressure_evicted = 0usize;
+        let rss_significant = current_mem.is_none_or(|rss| rss >= max_mem / 4);
+        let host_mem_critical = crate::pressure::host_memory_available_percent() < 12.0;
         let critical_pressure = crate::pressure::adaptive_enabled()
             && crate::pressure::current_memory_pressure_level()
-                == crate::pressure::PressureLevel::Critical;
+                == crate::pressure::PressureLevel::Critical
+            && (rss_significant || host_mem_critical);
         while current_mem.is_some_and(|rss| rss > max_mem) || critical_pressure {
             let rss_over_budget = current_mem.is_some_and(|rss| rss > max_mem);
             let next_old = {
@@ -485,12 +488,21 @@ impl DaemonHub {
                             .get("k")
                             .and_then(Value::as_str)
                             .is_some_and(|s| !s.trim().is_empty());
+                        let has_untrackable = value["untrackable_files_count"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            > 0
+                            || value["untrackable_files"]
+                                .as_array()
+                                .is_some_and(|a| !a.is_empty());
                         let cache_miss_reason = if cached > 0 && executed == 0 {
-                            "hit"
+                            if mode_s == "instant_cache_hit" {
+                                "hit"
+                            } else {
+                                "uncovered_cargo_check"
+                            }
                         } else if cached > 0 && executed > 0 {
                             "partial_hit"
-                        } else if has_k_filter {
-                            "subfile_k_cold"
                         } else if req
                             .arguments
                             .get("no_cache")
@@ -498,6 +510,10 @@ impl DaemonHub {
                             .unwrap_or(false)
                         {
                             "no_cache_requested"
+                        } else if has_untrackable {
+                            "untrackable_dep"
+                        } else if has_k_filter {
+                            "subfile_k_cold"
                         } else {
                             "cold_or_stale"
                         };

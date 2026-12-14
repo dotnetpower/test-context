@@ -87,11 +87,16 @@ pub fn prune(apply: bool) -> Result<Value> {
     }
     let active_roots: Vec<PathBuf> = specs.into_iter().map(|s| s.root).collect();
     let cache_gc = crate::cache::gc_cache_dir(&active_roots, Duration::from_secs(300), apply)?;
+    let active_rust_roots = active_roots
+        .iter()
+        .filter(|r| r.join("Cargo.toml").is_file())
+        .count()
+        .max(1);
     let cargo_targets_gc = crate::cache::gc_cargo_targets_dir(
         &active_roots,
         crate::cache::configured_cargo_target_idle_age(),
         crate::cache::configured_cargo_target_stale_lane_age(),
-        crate::cache::configured_cargo_targets_max_bytes(),
+        crate::cache::configured_cargo_targets_max_bytes_for_roots(active_rust_roots),
         apply,
     )?;
     Ok(json!({

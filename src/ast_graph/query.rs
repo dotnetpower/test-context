@@ -179,6 +179,7 @@ impl DependencyGraph {
             && self.reverse_adj.len() == num_files
             && self.path_to_id.len() == num_files;
         let mut visited_ids = vec![false; if use_fast_adj { num_files } else { 0 }];
+        let mut seed_ids = vec![false; if use_fast_adj { num_files } else { 0 }];
         let mut id_queue: VecDeque<u32> = VecDeque::new();
 
         for raw in changed_files {
@@ -245,10 +246,12 @@ impl DependencyGraph {
             }
             if use_fast_adj
                 && let Some(&id) = self.path_to_id.get(&norm)
-                && !visited_ids[id as usize]
             {
-                visited_ids[id as usize] = true;
-                id_queue.push_back(id);
+                seed_ids[id as usize] = true;
+                if !visited_ids[id as usize] {
+                    visited_ids[id as usize] = true;
+                    id_queue.push_back(id);
+                }
             }
             // When a pure barrel file itself is edited (e.g. changing `export { a as foo }` to
             // `export { b as foo }`), seed its direct consumers without coupling sibling exports.
@@ -308,7 +311,17 @@ impl DependencyGraph {
                     }
                 }
             }
+            let block_non_seed_fe_to_rs = !seed_ids[curr_id as usize]
+                && (is_frontend_source_path(curr_path) || is_stylesheet_path(curr_path));
             for &imp_id in &self.reverse_adj[curr_id as usize] {
+                if block_non_seed_fe_to_rs
+                    && self
+                        .file_index_to_path
+                        .get(imp_id as usize)
+                        .is_some_and(|p| p.ends_with(".rs"))
+                {
+                    continue;
+                }
                 if !visited_ids[imp_id as usize] {
                     visited_ids[imp_id as usize] = true;
                     id_queue.push_back(imp_id);
@@ -343,6 +356,7 @@ impl DependencyGraph {
             && self.reverse_adj.len() == num_files
             && self.path_to_id.len() == num_files;
         let mut visited_ids = vec![false; if use_fast_adj { num_files } else { 0 }];
+        let mut seed_ids = vec![false; if use_fast_adj { num_files } else { 0 }];
         let mut parent_id = vec![u32::MAX; if use_fast_adj { num_files } else { 0 }];
         let mut id_queue: VecDeque<u32> = VecDeque::new();
         let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
@@ -424,12 +438,13 @@ impl DependencyGraph {
             // 3. Reverse import graph traversal
             if use_fast_adj {
                 let self_id_opt = self.path_to_id.get(&norm).copied();
-                if let Some(id) = self_id_opt
-                    && !visited_ids[id as usize]
-                {
-                    visited_ids[id as usize] = true;
+                if let Some(id) = self_id_opt {
+                    seed_ids[id as usize] = true;
                     parent_id[id as usize] = u32::MAX;
-                    id_queue.push_back(id);
+                    if !visited_ids[id as usize] {
+                        visited_ids[id as usize] = true;
+                        id_queue.push_back(id);
+                    }
                 }
                 if let Some(importers) = self.barrel_to_importers.get(&norm) {
                     for &imp_id in importers {
@@ -523,7 +538,17 @@ impl DependencyGraph {
                         }
                     }
                 }
+                let block_non_seed_fe_to_rs = !seed_ids[curr_id as usize]
+                    && (is_frontend_source_path(curr_path) || is_stylesheet_path(curr_path));
                 for &imp_id in &self.reverse_adj[curr_id as usize] {
+                    if block_non_seed_fe_to_rs
+                        && self
+                            .file_index_to_path
+                            .get(imp_id as usize)
+                            .is_some_and(|p| p.ends_with(".rs"))
+                    {
+                        continue;
+                    }
                     if !visited_ids[imp_id as usize] {
                         visited_ids[imp_id as usize] = true;
                         parent_id[imp_id as usize] = curr_id;
@@ -721,6 +746,25 @@ impl DependencyGraph {
         })
     }
 
+    /// Aggregates the most frequent untrackable taint sources across untrackable test files
+    /// (bounded to `limit` entries, sorted by affected test count descending).
+    #[must_use]
+    pub fn top_untrackable_taint_sources(&self, limit: usize) -> Vec<(String, usize)> {
+        if limit == 0 || self.untrackable_tests.is_empty() {
+            return Vec::new();
+        }
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for tf in self.untrackable_tests.iter().take(2_000) {
+            for reason in self.untrackable_reasons_for(tf) {
+                *counts.entry(reason).or_insert(0) += 1;
+            }
+        }
+        let mut items: Vec<(String, usize)> = counts.into_iter().collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(limit);
+        items
+    }
+
     pub fn untrackable_reasons_for(&self, rel_path: &str) -> Vec<String> {
         let mut reasons: Vec<String> = Vec::new();
         if self.discovery_budget_exceeded {
@@ -731,6 +775,7 @@ impl DependencyGraph {
         }
         let strict_rust_io = self.rust_strict_dynamic_io
             || std::env::var_os("TCTX_RUST_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
+        let is_rust_test = rel_path.ends_with(".rs");
         if let Some(ids) = self.transitive_dep_ids_for_test.get(rel_path) {
             for &dep_id in ids {
                 if reasons.len() >= 10 {
@@ -739,6 +784,9 @@ impl DependencyGraph {
                 let Some(p) = self.file_index_to_path.get(dep_id as usize) else {
                     continue;
                 };
+                if is_rust_test && (is_frontend_source_path(p) || is_stylesheet_path(p)) {
+                    continue;
+                }
                 if self.untrackable_data_ref_files.contains(p.as_str()) {
                     reasons.push(format!("{p}:untrackable_data_ref"));
                 }

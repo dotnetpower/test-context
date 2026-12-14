@@ -894,6 +894,9 @@ impl FrontendModuleIndex {
                         } else {
                             format!("{declaring_dir}/{rel_target}")
                         };
+                        if is_node_modules_alias_target(&mapped, files, workspace_root) {
+                            return Some(true);
+                        }
                         let mut tmp = BTreeSet::new();
                         if let Some(norm) = normalize_lexical_rel(Path::new(&mapped)) {
                             add_frontend_path_candidates(&norm, files, &mut tmp);
@@ -989,6 +992,9 @@ impl FrontendModuleIndex {
                         } else {
                             format!("{declaring_dir}/{rel_target}")
                         };
+                        if is_node_modules_alias_target(&mapped, files, workspace_root) {
+                            return Some(true);
+                        }
                         return Some(resolves_runtime_file(&mapped));
                     }
                 }
@@ -1057,15 +1063,178 @@ impl FrontendModuleIndex {
                 }
             }
             if best_alias_rank.is_some() {
-                return Some(
-                    winning_alias_targets
-                        .first()
-                        .is_some_and(|first_target| resolves_runtime_file(first_target)),
-                );
+                return Some(winning_alias_targets.first().is_some_and(|first_target| {
+                    is_node_modules_alias_target(first_target, files, workspace_root)
+                        || resolves_runtime_file(first_target)
+                }));
             }
         }
         None
     }
+}
 
+fn dir_is_monitored_fe_env_root(dir: &str, files: &BTreeMap<String, FileNode>) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    const MARKERS: [&str; 9] = [
+        "package.json",
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vitest.config.js",
+        "vitest.config.mjs",
+    ];
+    MARKERS
+        .iter()
+        .any(|m| files.contains_key(&format!("{dir}/{m}")))
+}
+
+fn path_targets_workspace_outside_node_modules(
+    candidate: &Path,
+    ws_canon: &Path,
+) -> bool {
+    let Ok(canon) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    let Ok(rel) = canon.strip_prefix(ws_canon) else {
+        return false;
+    };
+    !rel.components()
+        .any(|c| matches!(c, std::path::Component::Normal(s) if s == "node_modules"))
+}
+
+/// Returns true ONLY when a Vite or TypeScript `paths` alias maps cleanly inside a monitored
+/// workspace `node_modules/` directory (lexically normalized with no parent escape), its owning
+/// package directory is monitored by `frontend_environment_fingerprint`, AND (when `workspace_root`
+/// is known) the aliased package is NOT a symlink into a workspace-internal source directory
+/// (monorepo workspace symlinks rely on AST edges rather than lockfiles to detect source edits).
+fn is_node_modules_alias_target(
+    mapped: &str,
+    files: &BTreeMap<String, FileNode>,
+    workspace_root: Option<&Path>,
+) -> bool {
+    let Some(norm) = normalize_lexical_rel(Path::new(mapped)) else {
+        return false;
+    };
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(nm_idx) = parts.iter().position(|&p| p == "node_modules") else {
+        return false;
+    };
+    let owner_dir = parts[..nm_idx].join("/");
+    if !dir_is_monitored_fe_env_root(&owner_dir, files) {
+        return false;
+    }
+    if let Some(ws_root) = workspace_root
+        && let Ok(ws_canon) = std::fs::canonicalize(ws_root)
+    {
+        let nm_root = if owner_dir.is_empty() {
+            ws_root.join("node_modules")
+        } else {
+            ws_root.join(&owner_dir).join("node_modules")
+        };
+        let tail = &parts[nm_idx + 1..];
+        let pkg_len = if tail.first().is_some_and(|s| s.starts_with('@')) && tail.len() >= 2 {
+            2
+        } else if !tail.is_empty() {
+            1
+        } else {
+            0
+        };
+        if pkg_len > 0 {
+            let mut pkg_path = nm_root.clone();
+            for seg in &tail[..pkg_len] {
+                pkg_path.push(seg);
+            }
+            if path_targets_workspace_outside_node_modules(&pkg_path, &ws_canon) {
+                return false;
+            }
+        }
+        let full_target = ws_root.join(&norm);
+        if path_targets_workspace_outside_node_modules(&full_target, &ws_canon) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod node_modules_alias_tests {
+    use super::*;
+
+    fn empty_node(path: &str) -> FileNode {
+        FileNode {
+            path: path.to_string(),
+            sha256: "h".to_string(),
+            semantic_sha256: "s".to_string(),
+            api_semantic_sha256: "a".to_string(),
+            stamp: None,
+            is_test: false,
+            is_conftest: false,
+            is_config: true,
+            parsed: ParsedPythonFile::default(),
+        }
+    }
+
+    #[test]
+    fn recognizes_monitored_node_modules_aliases_and_rejects_escapes_unmonitored_and_ws_symlinks() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "console/package.json".to_string(),
+            empty_node("console/package.json"),
+        );
+
+        assert!(is_node_modules_alias_target(
+            "console/./node_modules/preact/compat/",
+            &files,
+            None
+        ));
+        assert!(is_node_modules_alias_target(
+            "node_modules/preact/compat",
+            &files,
+            None
+        ));
+        assert!(!is_node_modules_alias_target(
+            "unmonitored/node_modules/preact/compat",
+            &files,
+            None
+        ));
+        assert!(!is_node_modules_alias_target(
+            "../outside/node_modules/pkg",
+            &files,
+            None
+        ));
+        assert!(!is_node_modules_alias_target(
+            "console/src/compat",
+            &files,
+            None
+        ));
+
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let shared_src = tmp.path().join("packages/shared/src");
+            let nm_scope = tmp.path().join("console/node_modules/@org");
+            std::fs::create_dir_all(&shared_src).unwrap();
+            std::fs::create_dir_all(&nm_scope).unwrap();
+            std::fs::write(shared_src.join("index.ts"), "export const x = 1;").unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("packages/shared"),
+                nm_scope.join("shared"),
+            )
+            .unwrap();
+            assert!(
+                !is_node_modules_alias_target(
+                    "console/node_modules/@org/shared/src/index.ts",
+                    &files,
+                    Some(tmp.path())
+                ),
+                "workspace-internal symlink under node_modules must not short-circuit as external"
+            );
+        }
+    }
 }
 

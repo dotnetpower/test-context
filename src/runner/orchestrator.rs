@@ -368,10 +368,12 @@ impl ManagedRoot {
         let mut rust_shared_target_files: BTreeSet<String> = BTreeSet::new();
         let rust_args_cache_key = canonical_cacheable_rust_args_key(&req.pytest_args);
         let mut extra_warnings: Vec<String> = Vec::new();
+        let mut stale_uncached_returned = false;
         let learn_invocation = !has_subfile_filter && req.pytest_args.is_empty();
 
         let mut _fg_resource_guard: Option<ForegroundResourceGuard<'_>> = None;
         let mut _cargo_lane_guard: Option<CargoLaneGuard> = None;
+        let mut _in_flight_guard: Option<InFlightGuard<'_>> = None;
 
         let mut cached_summaries = Vec::new();
         let mut cached_failure_outputs = Vec::new();
@@ -513,7 +515,7 @@ impl ManagedRoot {
                     .into());
                 }
             }
-            Self::ingest_explicit_paths_locked(&mut guard, &norm_targets);
+            self.ingest_explicit_paths_locked(&mut guard, &norm_targets);
 
             if req.ruff_fix {
                 let lang_filter = req.language_filter.as_deref();
@@ -704,6 +706,12 @@ impl ManagedRoot {
                     }
                 }
             }
+            if req.mark.is_none()
+                && !req.targets.iter().any(|t| t.contains("::"))
+                && let Some(ref k_pat) = req.k
+            {
+                resolved_targets = prune_targets_for_k_filter(&guard.graph, resolved_targets, k_pat);
+            }
             target_test_files = resolved_targets;
             spec = guard.spec.clone();
             if let Some(ref part) = req.env_partition
@@ -876,6 +884,7 @@ impl ManagedRoot {
                                 cached_files_count: 0,
                                 joined_background_files_count: 0,
                                 executed_files_count: 0,
+                                untrackable_files_count: 0,
                                 passed: 0,
                                 failed: 0,
                                 skipped: 0,
@@ -921,6 +930,7 @@ impl ManagedRoot {
                                     cached_files_count: 0,
                                     joined_background_files_count: 0,
                                     executed_files_count: 0,
+                                untrackable_files_count: 0,
                                     passed: 0,
                                     failed: 0,
                                     skipped: 0,
@@ -1073,6 +1083,7 @@ impl ManagedRoot {
                                     cached_files_count: 0,
                                     joined_background_files_count: 0,
                                     executed_files_count: usize::from(ok_e),
+                                    untrackable_files_count: 0,
                                     passed: exec_passed,
                                     failed: exec_failed,
                                     skipped: exec_skipped,
@@ -1116,6 +1127,7 @@ impl ManagedRoot {
                                 cached_files_count: 0,
                                 joined_background_files_count: 0,
                                 executed_files_count: 0,
+                                untrackable_files_count: 0,
                                 passed: 0,
                                 failed: 0,
                                 skipped: 0,
@@ -1240,6 +1252,7 @@ impl ManagedRoot {
                         cached_files_count: 0,
                         joined_background_files_count: 0,
                         executed_files_count: 0,
+                                untrackable_files_count: 0,
                         passed: 0,
                         failed: 0,
                         skipped: 0,
@@ -1268,6 +1281,7 @@ impl ManagedRoot {
                     cached_files_count: 0,
                     joined_background_files_count: 0,
                     executed_files_count: 0,
+                                untrackable_files_count: 0,
                     passed: 0,
                     failed: 0,
                     skipped: 0,
@@ -1518,6 +1532,7 @@ impl ManagedRoot {
                                 cached_files_count: 0,
                                 joined_background_files_count: 0,
                                 executed_files_count: 0,
+                                untrackable_files_count: 0,
                                 passed: 0,
                                 failed: 0,
                                 skipped: 0,
@@ -1664,6 +1679,7 @@ impl ManagedRoot {
                                 cached_files_count: 0,
                                 joined_background_files_count: 0,
                                 executed_files_count: usize::from(ok_e && !is_info_only),
+                                untrackable_files_count: 0,
                                 passed: exec_passed,
                                 failed: exec_failed,
                                 skipped: exec_skipped,
@@ -1900,8 +1916,21 @@ impl ManagedRoot {
                 let ws_member_crates: Vec<String> = if is_ws {
                     rs_crate_dirs.iter().filter(|cd| crate_is_root_workspace_member(&guard.spec.root, cd)).cloned().collect()
                 } else { Vec::new() };
-                let unified = is_ws && ws_member_crates.len() >= 2
+                let has_explicit_rs_targets = has_explicit_rs_file_targets(&norm_targets, false);
+                let needs_unified_features = is_ws
+                    && ws_member_crates.len() >= 2
                     && workspace_needs_unified_cargo_features(&guard.spec.root, &ws_member_crates, &req.pytest_args);
+                // When explicit `.rs` targets span multiple unified-feature workspace crates,
+                // auto-partition per crate in `exec_cargo` while keeping single-crate cache
+                // read/write disabled (`rust_shared_target_files`) to prevent Merkle cache poisoning.
+                if needs_unified_features && has_explicit_rs_targets {
+                    for tf in &target_test_files {
+                        if tf.ends_with(".rs") {
+                            rust_shared_target_files.insert(tf.clone());
+                        }
+                    }
+                }
+                let unified = needs_unified_features && !has_explicit_rs_targets;
                 if unified {
                     unified_rs_check_crates = ws_member_crates.into_iter().filter(|cd| {
                         let cdir_abs = if cd == "." { guard.spec.root.clone() } else { guard.spec.root.join(cd) };
@@ -2440,10 +2469,17 @@ impl ManagedRoot {
                     }
                 }
             }
+            let mut inserted_flight_keys = Vec::with_capacity(to_execute.len());
             for tf in &to_execute {
                 if let Some(dh) = dep_hashes_for_exec.get(tf) {
-                    guard.in_flight.insert(flight_key(tf, dh));
+                    let fk = flight_key(tf, dh);
+                    if guard.in_flight.insert(fk.clone()) {
+                        inserted_flight_keys.push(fk);
+                    }
                 }
+            }
+            if !inserted_flight_keys.is_empty() {
+                _in_flight_guard = Some(InFlightGuard::new(self, inserted_flight_keys));
             }
 
             // Prioritize previously failed test files first (Fail-First scheduling), then faster files
@@ -2501,12 +2537,15 @@ impl ManagedRoot {
                     }
                 }
             }
+            let is_instant_cache_hit =
+                to_execute.is_empty() && !cached_summaries.is_empty() && !req.ruff_fix;
             let to_check_unlocked: Vec<String> = if req.ruff_fix || !guard.pending_ruff_files.is_empty() {
                 let pending: Vec<String> = guard
                     .pending_ruff_files
                     .iter()
                     .filter(|f| {
-                        ruff_scope.contains(f.as_str()) && (!executing_rust || !f.ends_with(".rs"))
+                        ruff_scope.contains(f.as_str())
+                            && ((!executing_rust && !is_instant_cache_hit) || !f.ends_with(".rs"))
                     })
                     .cloned()
                     .collect();
@@ -2525,29 +2564,14 @@ impl ManagedRoot {
             drop(guard);
             if !to_check_unlocked.is_empty() {
                 if scoped_cancelled.load(Ordering::Acquire) {
-                    let mut g = self.lock_state();
-                    for (tf, dh) in &dep_hashes_for_exec {
-                        g.in_flight.remove(&flight_key(tf, dh));
-                    }
-                    self.condvar.notify_all();
                     return Err(invalid("TEST_CANCELLED: request cancelled before lint").into());
                 }
                 self.ensure_ruff_cached_unlocked_tracked(&to_check_unlocked, Some(&scoped_pgids));
                 if scoped_cancelled.load(Ordering::Acquire) {
-                    let mut g = self.lock_state();
-                    for (tf, dh) in &dep_hashes_for_exec {
-                        g.in_flight.remove(&flight_key(tf, dh));
-                    }
-                    self.condvar.notify_all();
                     return Err(invalid("TEST_CANCELLED: request cancelled during lint").into());
                 }
             }
             if scoped_cancelled.load(Ordering::Acquire) {
-                let mut g = self.lock_state();
-                for (tf, dh) in &dep_hashes_for_exec {
-                    g.in_flight.remove(&flight_key(tf, dh));
-                }
-                self.condvar.notify_all();
                 return Err(invalid("TEST_CANCELLED: request cancelled before returning results").into());
             }
             let mut guard = self.lock_state();
@@ -2659,14 +2683,24 @@ impl ManagedRoot {
                 to_execute.clone()
             };
 
+            let cancel_runner_label = if to_execute.iter().all(|f| f.ends_with(".rs")) {
+                "cargo"
+            } else if to_execute
+                .iter()
+                .all(|f| crate::ast_graph::is_frontend_source_path(f))
+            {
+                "frontend"
+            } else if to_execute.iter().any(|f| f.ends_with(".py")) {
+                "pytest"
+            } else {
+                "test"
+            };
             let plugin_manifest = pytest_plugin_manifest_for_targets(&spec, &invocation_targets);
             if scoped_cancelled.load(Ordering::Acquire) {
-                let mut guard = self.lock_state();
-                for (test_file, dep_hash) in &dep_hashes_for_exec {
-                    guard.in_flight.remove(&flight_key(test_file, dep_hash));
-                }
-                self.condvar.notify_all();
-                return Err(invalid("TEST_CANCELLED: pytest process group was terminated").into());
+                return Err(invalid(format!(
+                    "TEST_CANCELLED: {cancel_runner_label} process group was terminated"
+                ))
+                .into());
             }
             let exec_pgids_ref: &Mutex<BTreeSet<i32>> = &scoped_pgids;
             let exec_single_pgid_ref: &AtomicI32 = &scoped_single_pgid;
@@ -2697,6 +2731,7 @@ impl ManagedRoot {
                     }
                 }
             }
+            let exec_wall_started = Instant::now();
             let exec_res = if parallel_delta && invocation_targets.len() > 1 {
                 execute_pytest_parallel(
                     &spec,
@@ -2729,33 +2764,23 @@ impl ManagedRoot {
                     capture_dynamic_dependencies,
                 )
             };
+            let exec_wall_elapsed_ms =
+                u64::try_from(exec_wall_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if scoped_cancelled.load(Ordering::Acquire) {
-                let mut guard = self.lock_state();
-                for (test_file, dep_hash) in &dep_hashes_for_exec {
-                    guard.in_flight.remove(&flight_key(test_file, dep_hash));
-                }
-                self.condvar.notify_all();
-                return Err(invalid("TEST_CANCELLED: pytest process group was terminated").into());
+                return Err(invalid(format!(
+                    "TEST_CANCELLED: {cancel_runner_label} process group was terminated"
+                ))
+                .into());
             }
-            let (records, raw_out) = match exec_res {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let mut guard = self.lock_state();
-                    for (tf, dh) in &dep_hashes_for_exec {
-                        guard.in_flight.remove(&flight_key(tf, dh));
-                    }
-                    self.condvar.notify_all();
-                    return Err(err);
-                }
-            };
+            let (records, raw_out) = exec_res?;
 
             self.warm_environment_probes_scoped_if_stale(
                 ProbeScope::for_concrete_files(&to_execute),
                 Duration::from_secs(60),
             );
             let mut guard = self.lock_state();
-            for (tf, dh) in &dep_hashes_for_exec {
-                guard.in_flight.remove(&flight_key(tf, dh));
+            if let Some(mut ig) = _in_flight_guard.take() {
+                ig.release_locked(&mut guard);
             }
             // Refresh cross-process WAL/snapshot updates BEFORE post-execution revalidation so
             // any invalidation (either of cached summaries OR of in-flight executed files) is
@@ -2798,16 +2823,17 @@ impl ManagedRoot {
                 .map(|(test_file, _)| test_file.clone())
                 .collect();
             let mut records = records;
-            let existing_lock_modified = Self::sync_cargo_locks_after_exec_locked(
-                &mut guard,
-                &to_execute,
-                &had_cargo_lock_before_exec,
-                &non_lock_unstable,
-                &mut records,
-            );
+            let (existing_lock_modified, created_new_lock) =
+                Self::sync_cargo_locks_after_exec_locked(
+                    &mut guard,
+                    &to_execute,
+                    &had_cargo_lock_before_exec,
+                    &non_lock_unstable,
+                    &mut records,
+                );
             // Update `dep_hashes_for_exec` ONLY for Rust tests that were NOT already unstable
-            // due to non-lock edits and ONLY when `cargo test` created a brand-new `Cargo.lock`.
-            if !existing_lock_modified && has_rs_exec {
+            // due to non-lock edits and ONLY when `cargo test` actually created a brand-new `Cargo.lock`.
+            if created_new_lock && !existing_lock_modified && has_rs_exec {
                 for rec in &mut records {
                     if rec.test_file.ends_with(".rs")
                         && !non_lock_unstable.contains(&rec.test_file)
@@ -2911,10 +2937,13 @@ impl ManagedRoot {
 
             let mut stable_records: Vec<CachedTestRecord> = Vec::new();
             let mut unstable_failures: Vec<CachedTestRecord> = Vec::new();
+            let mut unstable_passes: Vec<CachedTestRecord> = Vec::new();
             for rec in records {
                 if unstable_set.contains(&rec.test_file) {
                     if !rec.outcome.is_green() && rec.outcome != TestOutcome::Skipped {
                         unstable_failures.push(rec);
+                    } else {
+                        unstable_passes.push(rec);
                     }
                 } else {
                     stable_records.push(rec);
@@ -3061,6 +3090,10 @@ impl ManagedRoot {
                 // or compile-error diagnostics, preserve and return those failures (without
                 // writing to the cache!) so agents see the actual failure instead of losing a
                 // multi-minute Rust build to `SOURCE_CHANGED_DURING_TEST`.
+                let any_observed_failure = !unstable_failures.is_empty()
+                    || executed_summaries
+                        .iter()
+                        .any(|s| !s.outcome.is_green() && s.outcome != TestOutcome::Skipped);
                 let any_observed_rust_failure = unstable_failures
                     .iter()
                     .any(|r| r.test_file.ends_with(".rs"))
@@ -3070,6 +3103,7 @@ impl ManagedRoot {
                             && s.outcome != TestOutcome::Skipped
                     });
                 if any_observed_rust_failure {
+                    stale_uncached_returned = true;
                     for rec in unstable_failures {
                         if let Some(code) = rec.exit_code
                             && code != 0
@@ -3091,6 +3125,36 @@ impl ManagedRoot {
                     }
                     extra_warnings.push(format!(
                         "SOURCE_CHANGED_DURING_TEST files={}: source changed while tests ran; failure diagnostics preserved (results not cached)",
+                        unstable_list.join(",")
+                    ));
+                } else if !any_observed_failure
+                    && unstable_passes.len() == unstable_list.len()
+                    && should_preserve_stale_rust_passes(
+                        &unstable_passes,
+                        exec_wall_elapsed_ms,
+                        req.no_cache,
+                    )
+                {
+                    // Only preserve when EVERY unstable file is accounted for as a passing Rust
+                    // record (zero failures across all languages and zero dropped stale-cached or
+                    // runtime-invalidated files). Never cache or learn invocations from stale runs.
+                    stale_uncached_returned = true;
+                    for rec in unstable_passes {
+                        executed_summaries.push(FileRunSummary {
+                            test_file: rec.test_file,
+                            dep_hash: rec.dep_hash,
+                            outcome: rec.outcome,
+                            source: "passed_stale_uncached".to_string(),
+                            passed: rec.passed,
+                            failed: rec.failed,
+                            skipped: rec.skipped,
+                            errors: rec.errors,
+                            duration_ms: rec.duration_ms,
+                            failed_nodeids: rec.failed_nodeids,
+                        });
+                    }
+                    extra_warnings.push(format!(
+                        "SOURCE_CHANGED_DURING_TEST files={}: source changed during long Rust test; passing results preserved uncached ({requeued} requeued for background)",
                         unstable_list.join(",")
                     ));
                 } else {
@@ -3120,7 +3184,16 @@ impl ManagedRoot {
         // unified `cargo test -p ...` across `unified_rs_check_crates`!
         let executed_rs_in_delta = to_execute.iter().any(|f| f.ends_with(".rs"));
         let mut ran_uncovered_cargo_check = false;
-        let uncovered_cacheable = !req.no_cache && !req.rerun_failed && !has_subfile_filter && (req.pytest_args.is_empty() || rust_args_cache_key.is_some());
+        let subfile_k_only = req
+            .k
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+            && req.mark.is_none()
+            && !req.targets.iter().any(|t| t.contains("::"));
+        let uncovered_cacheable = !req.no_cache
+            && !req.rerun_failed
+            && (!has_subfile_filter || subfile_k_only)
+            && (req.pytest_args.is_empty() || rust_args_cache_key.is_some());
         let mut passed_uncovered_to_cache: Vec<(String, String, u64)> = Vec::new();
         let mut uncovered_start_watermarks: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         let check_pgids_ref: &Mutex<BTreeSet<i32>> = &scoped_pgids;
@@ -3143,16 +3216,28 @@ impl ManagedRoot {
             .map(|idx| norm_cargo_args[idx + 1..].to_vec())
             .unwrap_or_default();
         let append_cargo_filters = |cmd: &mut Command| {
-            if let Some(ref k) = req.k {
-                cmd.arg(k);
+            let k_terms: Vec<&str> = req
+                .k
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(split_rust_k_or_terms)
+                .unwrap_or_default();
+            if k_terms.len() == 1 {
+                cmd.arg(k_terms[0]);
             }
             for a in &extra_cargo_flags {
                 cmd.arg(a);
             }
             let wants_ignored = req.mark.as_deref().is_some_and(|m| m.contains("ignore"))
                 && !harness_tail_args.iter().any(|a| a == "--ignored");
-            if !harness_tail_args.is_empty() || wants_ignored {
+            if k_terms.len() > 1 || !harness_tail_args.is_empty() || wants_ignored {
                 cmd.arg("--");
+                if k_terms.len() > 1 {
+                    for term in &k_terms {
+                        cmd.arg(term);
+                    }
+                }
                 for a in &harness_tail_args {
                     cmd.arg(a);
                 }
@@ -3182,10 +3267,39 @@ impl ManagedRoot {
                     };
                     pkgs.push((cd.clone(), pn));
                 }
-                let unified_cache_key = format!("__tctx_unified_uncovered__:{}:{}", pkgs.iter().map(|(cd, _)| cd.as_str()).collect::<Vec<_>>().join(","), req.cargo_target.as_deref().unwrap_or(""));
+                let k_scope = if subfile_k_only {
+                    req.k
+                        .as_deref()
+                        .map(canonical_rust_k_key)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let ct_scope = req.cargo_target.as_deref().unwrap_or("");
+                let unified_key_digest = sha256_hex(
+                    format!(
+                        "tctx-unified-key-v3\0{}\0{ct_scope}\0{k_scope}",
+                        pkgs.iter().map(|(cd, _)| cd.as_str()).collect::<Vec<_>>().join(",")
+                    )
+                    .as_bytes(),
+                );
+                let unified_cache_key = format!("__tctx_unified_uncovered__:{unified_key_digest}");
                 let unified_check_hash = (!pkgs.is_empty()).then(|| {
-                    let mut fp_buf = format!("tctx:unified:v1\nrust_args:{}\n", rust_args_cache_key.as_deref().unwrap_or(""));
-                    for (cd, _) in &pkgs { fp_buf.push_str(cd); fp_buf.push('='); fp_buf.push_str(uncovered_crate_fingerprints.get(cd).map(String::as_str).unwrap_or("")); fp_buf.push('\n'); }
+                    let mut fp_buf = format!(
+                        "tctx:unified:v3\0ct:{ct_scope}\0k:{k_scope}\0rust_args:{}\0",
+                        rust_args_cache_key.as_deref().unwrap_or("")
+                    );
+                    for (cd, _) in &pkgs {
+                        fp_buf.push_str(cd);
+                        fp_buf.push('=');
+                        fp_buf.push_str(
+                            uncovered_crate_fingerprints
+                                .get(cd)
+                                .map(String::as_str)
+                                .unwrap_or(""),
+                        );
+                        fp_buf.push('\0');
+                    }
                     sha256_hex(fp_buf.as_bytes())
                 });
                 let unified_cache_hit = if uncovered_cacheable && let Some(ref ch) = unified_check_hash {
@@ -3398,15 +3512,27 @@ impl ManagedRoot {
                         continue;
                     }
                     let pn_label = pn_opt.as_deref().unwrap_or(cd.as_str());
-                    let uncovered_cache_key = format!(
-                        "__tctx_uncovered__:{cd}:{}",
-                        target_args.join(" ")
+                    let k_scope = if subfile_k_only {
+                        req.k
+                            .as_deref()
+                            .map(canonical_rust_k_key)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let uncovered_key_digest = sha256_hex(
+                        format!(
+                            "tctx-uncovered-key-v3\0{cd}\0{}\0{k_scope}",
+                            target_args.join("\x1f")
+                        )
+                        .as_bytes(),
                     );
+                    let uncovered_cache_key = format!("__tctx_uncovered__:{uncovered_key_digest}");
                     let uncovered_check_hash = uncovered_crate_fingerprints.get(cd).map(|fp| {
                         sha256_hex(
                             format!(
-                                "tctx:uncovered:v1\nfp:{fp}\nargs:{}\nrust_args:{}",
-                                target_args.join(" "),
+                                "tctx:uncovered:v3\0k:{k_scope}\0fp:{fp}\0args:{}\0rust_args:{}",
+                                target_args.join("\x1f"),
                                 rust_args_cache_key.as_deref().unwrap_or("")
                             )
                             .as_bytes(),
@@ -3855,11 +3981,11 @@ impl ManagedRoot {
         } else {
             "passed".to_string()
         };
-        if status == "passed" && learn_invocation {
+        if status == "passed" && learn_invocation && !stale_uncached_returned {
             let mut guard = self.lock_state();
             guard.cache.record_invocation(&target_test_files);
         }
-        let mode = if executed_summaries.is_empty() {
+        let mode = if executed_summaries.is_empty() && !ran_uncovered_cargo_check {
             "instant_cache_hit".to_string()
         } else if cached_summaries.is_empty() {
             "full_run".to_string()
@@ -3943,6 +4069,7 @@ impl ManagedRoot {
         let mut suspected_culprit_files = BTreeSet::new();
         let mut untested_modified_files = Vec::new();
         let flaky_tests: Vec<String>;
+        let untrackable_files_count: usize;
         let missing_prerequisites = if skipped > 0 {
             extract_missing_prerequisites(&stdout_summary)
         } else {
@@ -4006,6 +4133,10 @@ impl ManagedRoot {
             if !req.targets.is_empty() {
                 untested_modified_files = guard.graph.untested_modified_files(&req.targets);
             }
+            untrackable_files_count = target_test_files
+                .iter()
+                .filter(|tf| !Self::is_test_cacheable_in_graph(&guard, tf))
+                .count();
         }
 
         let final_runner_exit_code = observed_runner_exit_code.or_else(|| {
@@ -4027,6 +4158,7 @@ impl ManagedRoot {
             cached_files_count: cached_summaries.len(),
             joined_background_files_count: joined_bg_count,
             executed_files_count: executed_summaries.len(),
+            untrackable_files_count,
             passed,
             failed,
             skipped,

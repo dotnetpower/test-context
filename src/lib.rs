@@ -10,6 +10,7 @@ pub mod pressure;
 pub mod registration;
 pub mod runner;
 pub mod shared_mcp;
+pub mod usage;
 pub mod workspace;
 pub mod zygote;
 

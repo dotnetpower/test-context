@@ -173,6 +173,10 @@ impl ManagedRoot {
         let watcher_testpaths_for_cb = Arc::clone(&watcher_testpaths);
         let watcher_required_dirs = Arc::new(Mutex::new(graph.required_watch_dirs.clone()));
         let watcher_required_dirs_for_cb = Arc::clone(&watcher_required_dirs);
+        let watcher_pinned_files = Arc::new(Mutex::new(graph.pinned_embed_files.clone()));
+        let watcher_pinned_files_for_cb = Arc::clone(&watcher_pinned_files);
+        let watcher_referenced_dirs = Arc::new(Mutex::new(graph.referenced_data_dirs.clone()));
+        let watcher_referenced_dirs_for_cb = Arc::clone(&watcher_referenced_dirs);
         let initial_indexed_files = graph.files.len();
         let initial_pending_len = pending_queue.len();
         let policy_max_load_ratio_percent = spec.policy.background_max_load_ratio_percent;
@@ -229,6 +233,7 @@ impl ManagedRoot {
             ruff_rs_config_gen: 0,
             ruff_fe_config_gen: 0,
             ruff_crate_generations: std::collections::HashMap::new(),
+            clippy_target_cache: super::clippy_cache::ClippyTargetCache::default(),
             pending_ruff_files,
             required_watches_incomplete,
             unwatched_dirs,
@@ -241,6 +246,7 @@ impl ManagedRoot {
             fe_env_uncacheable: initial_fe_uncacheable,
             py_env_uncacheable: initial_py_uncacheable,
             rs_env_uncacheable: initial_rs_uncacheable,
+            prewarm_attempted: BTreeMap::new(),
         };
 
         let (fs_tx, fs_rx) = sync_channel(4096);
@@ -287,6 +293,8 @@ impl ManagedRoot {
                 watcher_workspace,
                 watcher_testpaths,
                 watcher_required_dirs,
+                watcher_pinned_files,
+                watcher_referenced_dirs,
                 cached_status_snapshot: Mutex::new(None),
                 background_worker: Mutex::new(None),
                 ast_save_worker: Mutex::new(ast_save_handle),
@@ -345,7 +353,11 @@ impl ManagedRoot {
                         Ignore,
                         Admit,
                         CheckTestpaths(PathBuf),
-                        CheckRequiredDirs { rel_norm: String, is_root_unexcluded: bool },
+                        CheckRequiredDirs {
+                            rel_norm: String,
+                            is_root_unexcluded: bool,
+                            is_excluded: bool,
+                        },
                     }
                     let pre_check = {
                         let ws_guard = watcher_workspace_for_cb
@@ -372,13 +384,15 @@ impl ManagedRoot {
                                     PreCheck::CheckTestpaths(relative.to_path_buf())
                                 } else if has_raw_or_data_watches_for_cb.load(Ordering::Acquire) {
                                     let rel_norm = normalize_rel_str(relative);
+                                    let is_excluded = ws_guard.is_excluded_or_ignored_rel(relative);
                                     let is_root_unexcluded = relative
                                         .parent()
                                         .is_none_or(|p| p.as_os_str().is_empty())
-                                        && !ws_guard.is_excluded_or_ignored_rel(relative);
+                                        && !is_excluded;
                                     PreCheck::CheckRequiredDirs {
                                         rel_norm,
                                         is_root_unexcluded,
+                                        is_excluded,
                                     }
                                 } else {
                                     PreCheck::Ignore
@@ -419,9 +433,32 @@ impl ManagedRoot {
                         PreCheck::CheckRequiredDirs {
                             rel_norm,
                             is_root_unexcluded,
+                            is_excluded,
                         } => {
                             if is_root_unexcluded {
                                 return false;
+                            }
+                            if is_excluded {
+                                let is_pinned = watcher_pinned_files_for_cb
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|pins| pins.contains(&rel_norm));
+                                if is_pinned {
+                                    return false;
+                                }
+                                let in_ref_dir = watcher_referenced_dirs_for_cb
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|dirs| {
+                                        dirs.iter().any(|d| {
+                                            !d.is_empty()
+                                                && (rel_norm == *d
+                                                    || (rel_norm.starts_with(d.as_str())
+                                                        && rel_norm.as_bytes().get(d.len())
+                                                            == Some(&b'/')))
+                                        })
+                                    });
+                                return !in_ref_dir;
                             }
                             let in_required_dir = watcher_required_dirs_for_cb
                                 .lock()
@@ -434,7 +471,8 @@ impl ManagedRoot {
                                             !d.is_empty()
                                                 && (rel_norm == *d
                                                     || (rel_norm.starts_with(d.as_str())
-                                                        && rel_norm.as_bytes().get(d.len()) == Some(&b'/')))
+                                                        && rel_norm.as_bytes().get(d.len())
+                                                            == Some(&b'/')))
                                         }
                                     })
                                 });
@@ -567,6 +605,14 @@ impl ManagedRoot {
             .watcher_required_dirs
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = required_dirs;
+        *self
+            .watcher_pinned_files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = guard.graph.pinned_embed_files.clone();
+        *self
+            .watcher_referenced_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = guard.graph.referenced_data_dirs.clone();
     }
 
     pub(super) fn recent_fs_events_per_sec(&self) -> u64 {
@@ -1021,6 +1067,45 @@ impl ManagedRoot {
                     }
                     // Recheck adaptive periodic safety & environment scan even while idle
                     self.maybe_safety_reconcile_locked(&mut guard);
+                    // Selectively pre-warm up to 4 hot uncached tests from historical invocation
+                    // patterns when predictive background execution is enabled and host is idle.
+                    if guard.pending_queue.is_empty()
+                        && guard.spec.policy.predictive_background_enabled
+                        && background_capacity_available(
+                            guard.spec.policy.background_max_load_ratio_percent,
+                        )
+                    {
+                        let pause_rs = rust_background_paused() || rust_background_idle_deferred();
+                        let hot = guard
+                            .cache
+                            .hot_uncached_candidates(&guard.graph.dep_hash_for_test, 4);
+                        for tf in hot {
+                            if pause_rs && tf.ends_with(".rs") {
+                                continue;
+                            }
+                            let Some(dh) = guard.graph.dep_hash_for_test.get(&tf).cloned() else {
+                                continue;
+                            };
+                            if guard.prewarm_attempted.get(&tf).map(String::as_str)
+                                == Some(dh.as_str())
+                            {
+                                continue;
+                            }
+                            if Self::is_test_cacheable_in_graph(&guard, &tf)
+                                && background_eligible_with_cache(&guard, &tf)
+                                && !Self::test_touches_unreadable_file(&guard, &tf)
+                                && !guard.pending_queue.contains(&tf)
+                            {
+                                if guard.prewarm_attempted.len() >= 512 {
+                                    guard.prewarm_attempted.clear();
+                                }
+                                guard.prewarm_attempted.insert(tf.clone(), dh);
+                                guard.pending_queue.push_back(tf);
+                                guard.prediction_enqueues =
+                                    guard.prediction_enqueues.saturating_add(1);
+                            }
+                        }
+                    }
                     self.sync_atomic_counters_locked(&guard);
                 }
             }
@@ -1337,14 +1422,14 @@ impl ManagedRoot {
                 .collect();
             let mut records_opt = exec_res;
             let existing_lock_modified = if let Ok((ref mut recs, _)) = records_opt {
-                let mod_existing = Self::sync_cargo_locks_after_exec_locked(
+                let (mod_existing, created_new_lock) = Self::sync_cargo_locks_after_exec_locked(
                     &mut guard,
                     &files_only,
                     &had_cargo_lock_before_exec,
                     &unstable,
                     recs,
                 );
-                if !mod_existing && has_rs_batch {
+                if created_new_lock && !mod_existing && has_rs_batch {
                     for rec in recs.iter() {
                         if rec.test_file.ends_with(".rs") && !unstable.contains(&rec.test_file) {
                             for (tf, dh) in &mut batch {

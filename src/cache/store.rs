@@ -38,6 +38,7 @@ impl RootCache {
             pending_invocation_idx: std::collections::HashMap::new(),
             configured_max_cached_results: default_policy.max_cached_results,
             configured_max_cache_bytes: default_policy.max_cache_bytes,
+            needs_binary_migration: false,
         }
     }
 
@@ -576,6 +577,44 @@ impl RootCache {
         self.trim_invocation_patterns();
     }
 
+    /// Returns up to `limit` hot uncached test files ranked by historical invocation frequency
+    /// and recency so the idle background worker can selectively pre-warm frequently run tests.
+    #[must_use]
+    pub fn hot_uncached_candidates(
+        &self,
+        dep_hashes: &BTreeMap<String, String>,
+        limit: usize,
+    ) -> Vec<String> {
+        if limit == 0 || self.invocation_patterns.is_empty() {
+            return Vec::new();
+        }
+        let mut ranked: Vec<&InvocationPattern> = self.invocation_patterns.values().collect();
+        ranked.sort_by(|a, b| {
+            b.frequency
+                .cmp(&a.frequency)
+                .then_with(|| b.last_used_unix_ms.cmp(&a.last_used_unix_ms))
+        });
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for pat in ranked {
+            for tf in &pat.test_files {
+                if out.len() >= limit {
+                    return out;
+                }
+                if !seen.insert(tf.as_str()) {
+                    continue;
+                }
+                if let Some(dh) = dep_hashes.get(tf)
+                    && self.get_matching(tf, dh).is_none()
+                    && !self.is_flaky_test_file(tf)
+                {
+                    out.push(tf.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub(super) fn trim_invocation_patterns(&mut self) {
         while self.invocation_patterns.len() > 128 {
             let Some(oldest) = self
@@ -712,19 +751,25 @@ impl RootCache {
                     if read_res.is_ok()
                         && !bytes.is_empty()
                         && bytes.len() <= max_snapshot_read_bytes as usize
-                        && let Ok(parsed) = serde_json::from_slice::<Self>(&bytes)
                     {
-                        if parsed.schema != current_cache_schema() {
-                            // Clean schema version upgrade: start fresh without treating as corruption
-                            Self::new(root.to_path_buf())
-                        } else if parsed.root == root {
-                            parsed
-                        } else {
-                            snapshot_corrupt = true;
-                            Self::new(root.to_path_buf())
+                        match snapshot_io::decode_snapshot_bytes(root, &bytes) {
+                            snapshot_io::SnapshotDecodeOutcome::Fresh => {
+                                Self::new(root.to_path_buf())
+                            }
+                            snapshot_io::SnapshotDecodeOutcome::Loaded {
+                                mut cache,
+                                from_legacy_json,
+                            } => {
+                                cache.needs_binary_migration = from_legacy_json;
+                                *cache
+                            }
+                            snapshot_io::SnapshotDecodeOutcome::Corrupt => {
+                                snapshot_corrupt = true;
+                                Self::new(root.to_path_buf())
+                            }
                         }
                     } else {
-                        // Existing snapshot file that is empty, oversized, unreadable, or corrupt JSON
+                        // Existing snapshot file that is empty, oversized, unreadable, or corrupt
                         snapshot_corrupt = true;
                         Self::new(root.to_path_buf())
                     }
@@ -1051,7 +1096,11 @@ impl RootCache {
             self.total_background_runs,
         );
 
-        if wal_bytes > 4 * 1024 * 1024 {
+        if snapshot_io::should_compact_snapshot(
+            wal_bytes,
+            self.last_snapshot_stamp.is_some(),
+            self.needs_binary_migration,
+        ) {
             self.compact_snapshot(&wal_path)?;
         }
         Ok(())
@@ -1096,6 +1145,7 @@ impl RootCache {
             base_metrics: current_metrics,
             max_cached_results: policy.max_cached_results,
             max_cache_bytes: policy.max_cache_bytes,
+            needs_binary_migration: self.needs_binary_migration,
         })
     }
 
@@ -1135,6 +1185,10 @@ impl RootCache {
         self.wal_valid_bytes = outcome.wal_valid_bytes;
         self.wal_needs_repair = false;
         self.wal_needs_newline = false;
+        if outcome.compaction_error.is_some() {
+            // Back off legacy binary migration retry on failure until normal WAL threshold.
+            self.needs_binary_migration = false;
+        }
         self.last_snapshot_stamp = outcome.last_snapshot_stamp;
         self.last_wal_stamp = outcome.last_wal_stamp;
         self.persistence_error = outcome.compaction_error;
@@ -1249,41 +1303,7 @@ impl RootCache {
         let (_, max_bytes) = self.effective_limits();
         let max_snapshot_bytes = Self::snapshot_read_cap_bytes(max_bytes);
         let path = Self::storage_path(&self.root)?;
-        let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        struct TempGuard(Option<PathBuf>);
-        impl Drop for TempGuard {
-            fn drop(&mut self) {
-                if let Some(p) = self.0.take() {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-        let mut tmp_guard = TempGuard(Some(tmp_path.clone()));
-        let write_res: Result<()> = (|| {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp_path)?;
-            let mut writer = BufWriter::with_capacity(64 * 1024, file);
-            serde_json::to_writer(&mut writer, self)?;
-            writer.flush()?;
-            let file = writer.into_inner().map_err(|e| e.into_error())?;
-            let written_len = file.metadata()?.len();
-            if written_len > max_snapshot_bytes {
-                return Err(crate::invalid(format!(
-                    "CACHE_SNAPSHOT_WRITE_OVERSIZE: {written_len} > {max_snapshot_bytes}"
-                ))
-                .into());
-            }
-            file.sync_all()?;
-            std::fs::rename(&tmp_path, &path)?;
-            tmp_guard.0 = None;
-            Ok(())
-        })();
-        write_res?;
+        snapshot_io::write_binary_snapshot_atomic(self, &path, max_snapshot_bytes)?;
         let cache_dir = catalog::cache_dir()?;
         std::fs::File::open(&cache_dir)?.sync_all()?;
         let wal = std::fs::OpenOptions::new()
@@ -1300,6 +1320,7 @@ impl RootCache {
         }
         self.wal_valid_bytes = 0;
         self.wal_read_capped = false;
+        self.needs_binary_migration = false;
         self.last_snapshot_stamp = Self::snapshot_stamp(&self.root);
         self.last_wal_stamp = Self::wal_stamp(&self.root);
         Ok(())
@@ -1334,188 +1355,8 @@ pub fn gc_cache_dir(
     orphan_min_age: Duration,
     apply: bool,
 ) -> Result<serde_json::Value> {
-    let cache_dir = catalog::cache_dir()?;
-    if !cache_dir.exists() {
-        return Ok(serde_json::json!({
-            "applied": apply,
-            "removed_files": 0,
-            "reclaimed_bytes": 0,
-            "removed_legacy_files": 0,
-            "removed_orphan_files": 0,
-        }));
-    }
-    let mut active_hashes: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(registered_roots.len());
-    for root in registered_roots {
-        if root.exists() {
-            active_hashes.insert(sha256_hex(root.as_os_str().as_encoded_bytes()));
-        }
-    }
-    let active_wal_suffix = format!(".v{}.wal.jsonl", current_cache_schema());
-    let active_ast_suffix = format!(".v{}.ast.bin", crate::ast_graph::AST_SNAPSHOT_SCHEMA);
     let current_uid = unsafe { libc::geteuid() };
-    let mut removed_files = 0usize;
-    let mut reclaimed_bytes = 0u64;
-    let mut removed_legacy_files = 0usize;
-    let mut removed_orphan_files = 0usize;
-    let mut candidate_orphan_hashes = BTreeSet::new();
-
-    for entry in std::fs::read_dir(&cache_dir)?.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != current_uid {
-            continue;
-        }
-        let age = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .unwrap_or(Duration::ZERO);
-
-        if name.contains(".tmp.") && age >= Duration::from_secs(60) {
-            reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
-            removed_files += 1;
-            removed_legacy_files += 1;
-            if apply {
-                let _ = std::fs::remove_file(&path);
-            }
-            continue;
-        }
-
-        if name.ends_with(".wal.jsonl") && !name.ends_with(&active_wal_suffix) {
-            reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
-            removed_files += 1;
-            removed_legacy_files += 1;
-            if apply {
-                let _ = std::fs::remove_file(&path);
-            }
-            continue;
-        }
-
-        if name.ends_with(".ast.bin") && !name.ends_with(&active_ast_suffix) {
-            reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
-            removed_files += 1;
-            removed_legacy_files += 1;
-            if apply {
-                let _ = std::fs::remove_file(&path);
-            }
-            continue;
-        }
-
-        let Some((hash, rest)) = name.split_once('.') else {
-            continue;
-        };
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-
-        if active_hashes.contains(hash) {
-            if rest == "json"
-                && let Ok(mut f) = std::fs::File::open(&path)
-            {
-                let mut head = vec![0u8; 512];
-                if let Ok(n) = f.read(&mut head) {
-                    let prefix = String::from_utf8_lossy(&head[..n]);
-                    let current_tag = format!("\"schema\":{}", current_cache_schema());
-                    let current_tag_sp = format!("\"schema\": {}", current_cache_schema());
-                    if prefix.contains("\"schema\"")
-                        && !prefix.contains(&current_tag)
-                        && !prefix.contains(&current_tag_sp)
-                    {
-                        let lock_path = cache_dir.join(format!("{hash}.lock"));
-                        let lock_ok = std::fs::OpenOptions::new()
-                            .create(true)
-                            .read(true)
-                            .write(true)
-                            .truncate(false)
-                            .mode(0o600)
-                            .open(&lock_path)
-                            .ok()
-                            .and_then(|lf| lf.try_lock_exclusive().ok().map(|()| lf));
-                        if lock_ok.is_some() {
-                            reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
-                            removed_files += 1;
-                            removed_legacy_files += 1;
-                            if apply {
-                                let _ = std::fs::remove_file(&path);
-                            }
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        if age >= orphan_min_age {
-            candidate_orphan_hashes.insert(hash.to_string());
-        }
-    }
-
-    for hash in candidate_orphan_hashes {
-        let wal_file = cache_dir.join(format!("{hash}{active_wal_suffix}"));
-        let ast_file = cache_dir.join(format!("{hash}{active_ast_suffix}"));
-        let json_file = cache_dir.join(format!("{hash}.json"));
-        let lock_file = cache_dir.join(format!("{hash}.lock"));
-        // Unconditionally create & lock the lock file BEFORE checking ages or deleting so a
-        // concurrent writer registering/updating this root cannot race an unlocked GC deletion.
-        let lock_guard = match std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_file)
-        {
-            Ok(lf) => {
-                if lf.try_lock_exclusive().is_err() {
-                    continue;
-                }
-                lf
-            }
-            Err(_) => continue,
-        };
-        let recent_sibling = [&wal_file, &ast_file, &json_file].iter().any(|p| {
-            std::fs::symlink_metadata(p)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age < orphan_min_age)
-        });
-        if recent_sibling {
-            drop(lock_guard);
-            continue;
-        }
-        // Never unlink `.lock` files: unlinking a lock file while another writer waits on its
-        // inode lets a third writer open a new inode and corrupt the WAL concurrently.
-        for target in [&wal_file, &ast_file, &json_file] {
-            if let Ok(meta) = std::fs::symlink_metadata(target)
-                && meta.is_file()
-                && !meta.file_type().is_symlink()
-                && meta.uid() == current_uid
-            {
-                reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
-                removed_files += 1;
-                removed_orphan_files += 1;
-                if apply {
-                    let _ = std::fs::remove_file(target);
-                }
-            }
-        }
-        drop(lock_guard);
-    }
-
-    Ok(serde_json::json!({
-        "applied": apply,
-        "removed_files": removed_files,
-        "reclaimed_bytes": reclaimed_bytes,
-        "removed_legacy_files": removed_legacy_files,
-        "removed_orphan_files": removed_orphan_files,
-    }))
+    snapshot_io::gc_cache_dir_with_uid(registered_roots, orphan_min_age, apply, current_uid)
 }
 
 impl RootCache {

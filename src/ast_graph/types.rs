@@ -148,6 +148,9 @@ pub struct DependencyGraph {
     /// `existsSync("fixtures/ready.bin")`) that do not yet exist on disk, so later creation
     /// emits a watcher event, admits the file, and invalidates tests.
     pub missing_data_ref_candidates: BTreeSet<String>,
+    /// Single regular non-gitignored, non-secret files pinned across workspace `excludes`
+    /// solely because they are referenced by compile-time Rust embeds (`include_str!`/`include_bytes!`).
+    pub pinned_embed_files: BTreeSet<String>,
     pub tsconfig_extends_rev: BTreeMap<String, BTreeSet<String>>,
     /// Per-importer pure barrel references `(barrel_path, imported_sym)` for O(1) exact hashing.
     pub barrel_imports_by_importer: BTreeMap<u32, Vec<(String, String)>>,

@@ -27,6 +27,7 @@ impl DependencyGraph {
             required_watch_dirs: BTreeSet::new(),
             workspace_root: None,
             missing_data_ref_candidates: BTreeSet::new(),
+            pinned_embed_files: BTreeSet::new(),
             tsconfig_extends_rev: BTreeMap::new(),
             barrel_imports_by_importer: BTreeMap::new(),
             barrel_to_importers: BTreeMap::new(),
@@ -665,10 +666,47 @@ impl DependencyGraph {
             if !matches_scope {
                 continue;
             }
+            let effective_cfg_sha_owned: Option<String> = if is_rs_test
+                && file_name == "Cargo.lock"
+                && let Some(ref ws_root) = self.workspace_root
+                && let Some(lock_idx) = cached_cargo_lock_index(ws_root, cfg_path, cfg_sha)
+            {
+                let mut rel_pkgs: BTreeSet<String> = BTreeSet::new();
+                if (root_scope_ok || rust_crate_dir(test_path).is_empty())
+                    && let Some(root_toml_sha) = self.config_hashes.get("Cargo.toml")
+                    && let Some(root_pkg) = cached_cargo_pkg_name(ws_root, "Cargo.toml", root_toml_sha)
+                {
+                    rel_pkgs.insert(root_pkg);
+                }
+                for dir in &reachable_dirs {
+                    let toml_rel = if dir.is_empty() {
+                        "Cargo.toml".to_string()
+                    } else {
+                        format!("{dir}/Cargo.toml")
+                    };
+                    if let Some(toml_sha) = self.config_hashes.get(&toml_rel)
+                        && let Some(pkg_name) = cached_cargo_pkg_name(ws_root, &toml_rel, toml_sha)
+                    {
+                        rel_pkgs.insert(pkg_name);
+                    }
+                }
+                lock_idx.scoped_hash(&rel_pkgs)
+            } else if is_rs_test
+                && file_name == "Cargo.toml"
+                && let Some(node) = self.files.get(cfg_path)
+                && !node.semantic_sha256.is_empty()
+            {
+                Some(node.semantic_sha256.clone())
+            } else {
+                None
+            };
+            let effective_cfg_sha = effective_cfg_sha_owned
+                .as_deref()
+                .unwrap_or(cfg_sha.as_str());
             hasher.update(b"cfg:");
             hasher.update(cfg_path.as_bytes());
             hasher.update(b":");
-            hasher.update(cfg_sha.as_bytes());
+            hasher.update(effective_cfg_sha.as_bytes());
             hasher.update(b"\n");
             let mut cfg_needs_dyn_env = self.files.get(cfg_path).is_some_and(node_has_dynamic_env);
             // Also hash transitive JS/TS helper modules imported by a config file (e.g.
@@ -1147,15 +1185,32 @@ impl DependencyGraph {
                 (dir, prefix)
             })
             .collect();
-        let dynamic_fe_config_dirs: Vec<(String, String)> = dynamic_fe_configs
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FeConfigScope {
+            AllFrontend,
+            PlaywrightE2eOnly,
+            CypressE2eOnly,
+        }
+        let dynamic_fe_config_dirs: Vec<(String, String, FeConfigScope)> = dynamic_fe_configs
             .into_iter()
-            .map(|(_, cfg_dir)| {
+            .map(|(cfg_path, cfg_dir)| {
+                let fname = Path::new(&cfg_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                let scope = if fname.starts_with("playwright.config.") {
+                    FeConfigScope::PlaywrightE2eOnly
+                } else if fname.starts_with("cypress.config.") {
+                    FeConfigScope::CypressE2eOnly
+                } else {
+                    FeConfigScope::AllFrontend
+                };
                 let prefix = if cfg_dir.is_empty() {
                     String::new()
                 } else {
                     format!("{cfg_dir}/")
                 };
-                (cfg_dir, prefix)
+                (cfg_dir, prefix, scope)
             })
             .collect();
         let strict_rust_io = self.rust_strict_dynamic_io
@@ -1170,11 +1225,21 @@ impl DependencyGraph {
             // preventing a single shared utility module from disabling caching across an entire crate.
             // `rust_dynamic_include` (computed compile-time includes) and `untrackable_data_ref_files`
             // (gitignored/escaping/oversized explicit fixtures or build scripts) always fail closed.
+            let is_rust_test = test_path.ends_with(".rs");
             let has_untrackable_dep = reachable_ids.iter().any(|&dep_id| {
                 self.file_index_to_path
                     .get(dep_id as usize)
                     .and_then(|p| self.files.get(p).map(|n| (p, n)))
                     .is_some_and(|(p, n)| {
+                        // Static frontend/CSS templates embedded or read as raw bytes by a Rust
+                        // test are already content-hashed via their file hash; browser/Node JS
+                        // dynamic imports or unresolved frontend specifiers inside static assets
+                        // do not execute in `cargo test` and must not taint Rust cacheability.
+                        if is_rust_test
+                            && (is_frontend_source_path(p) || is_stylesheet_path(p))
+                        {
+                            return false;
+                        }
                         self.untrackable_data_ref_files.contains(p.as_str())
                             || n.parsed.defined_symbols.iter().any(|s| {
                                 s == "fe_dynamic_import"
@@ -1199,13 +1264,38 @@ impl DependencyGraph {
                 });
             let has_untrackable_cfg = !dynamic_fe_config_dirs.is_empty()
                 && is_frontend_source_path(test_path)
-                && dynamic_fe_config_dirs.iter().any(|(cfg_dir, cfg_prefix)| {
-                    cfg_dir.is_empty()
-                        || test_path.starts_with(cfg_prefix.as_str())
-                        || matches!(cfg_dir.as_str(), "config" | "configs" | ".config")
-                        || cfg_dir.ends_with("/config")
-                        || cfg_dir.ends_with("/configs")
-                });
+                && {
+                    let test_node = self.files.get(test_path);
+                    let is_pw_test = test_path.contains("/e2e/")
+                        || test_path.starts_with("e2e/")
+                        || test_path.contains("/playwright/")
+                        || test_path.contains(".spec.")
+                        || test_node.is_some_and(|n| {
+                            n.parsed.markers.iter().any(|m| m == "playwright")
+                                || n.parsed.module_markers.iter().any(|m| m == "e2e")
+                        });
+                    let is_cy_test = test_path.contains("/cypress/")
+                        || test_path.starts_with("cypress/")
+                        || test_path.contains("/e2e/")
+                        || test_path.contains(".cy.")
+                        || test_node.is_some_and(|n| {
+                            n.parsed.markers.iter().any(|m| m == "cypress")
+                                || n.parsed.module_markers.iter().any(|m| m == "e2e")
+                        });
+                    dynamic_fe_config_dirs.iter().any(|(cfg_dir, cfg_prefix, scope)| {
+                        let scope_matches = match scope {
+                            FeConfigScope::AllFrontend => true,
+                            FeConfigScope::PlaywrightE2eOnly => is_pw_test,
+                            FeConfigScope::CypressE2eOnly => is_cy_test,
+                        };
+                        scope_matches
+                            && (cfg_dir.is_empty()
+                                || test_path.starts_with(cfg_prefix.as_str())
+                                || matches!(cfg_dir.as_str(), "config" | "configs" | ".config")
+                                || cfg_dir.ends_with("/config")
+                                || cfg_dir.ends_with("/configs"))
+                    })
+                };
             if has_untrackable_dep || has_untrackable_cargo || has_untrackable_cfg {
                 self.untrackable_tests.insert(test_path.clone());
             }
@@ -1301,6 +1391,239 @@ impl DependencyGraph {
         }
         changed
     }
+}
 
+#[cfg(test)]
+mod wp5_cacheability_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn rust_test_embedding_dynamic_browser_js_template_remains_cacheable() {
+        let mut graph = DependencyGraph::new();
+        graph.insert_file_bytes(
+            "console_rs/Cargo.toml",
+            b"[package]\nname = \"console_rs\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes(
+            "console_rs/templates/app.js",
+            b"export async function boot(name) { return await import(name); }\n",
+        );
+        graph.insert_file_bytes(
+            "console_rs/src/lib.rs",
+            b"const TPL: &str = include_str!(\"../templates/app.js\");\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert!(!super::TPL.is_empty()); } }\n",
+        );
+        graph.recompute_edges();
+        graph.recompute_all_test_hashes();
+
+        assert!(
+            !graph.untrackable_tests.contains("console_rs/src/lib.rs"),
+            "Rust test embedding static browser JS must stay cacheable: {:?}",
+            graph.untrackable_reasons_for("console_rs/src/lib.rs")
+        );
+    }
+
+    #[test]
+    fn cargo_path_dep_and_standalone_workspace_isolate_legacy_duplicate_build_rs() {
+        let mut graph = DependencyGraph::new();
+        graph.insert_file_bytes(
+            "crates/core/Cargo.toml",
+            b"[package]\nname = \"shared_core\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes("crates/core/src/lib.rs", b"pub fn val() -> u32 { 1 }\n");
+        graph.insert_file_bytes(
+            "crates/app/Cargo.toml",
+            b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nshared_core = { path = \"../core\" }\n",
+        );
+        graph.insert_file_bytes(
+            "crates/app/src/lib.rs",
+            b"use shared_core::val;\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(super::val(), 1); } }\n",
+        );
+        graph.insert_file_bytes(
+            "legacy/core/Cargo.toml",
+            b"[workspace]\n[package]\nname = \"shared_core\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes(
+            "legacy/core/build.rs",
+            b"fn main() { include!(concat!(env!(\"CUSTOM_DIR\"), \"/gen.rs\")); }\n",
+        );
+        graph.insert_file_bytes("legacy/core/src/lib.rs", b"pub fn val() -> u32 { 99 }\n");
+        graph.recompute_edges();
+        graph.recompute_all_test_hashes();
+
+        assert!(
+            !graph.untrackable_tests.contains("crates/app/src/lib.rs"),
+            "explicit Cargo path dep must not pull legacy duplicate crate build.rs: {:?}",
+            graph.untrackable_reasons_for("crates/app/src/lib.rs")
+        );
+    }
+
+    #[test]
+    fn multiline_renamed_ws_and_custom_lib_cargo_path_deps_preserve_edges() {
+        let mut graph = DependencyGraph::new();
+        graph.insert_file_bytes(
+            "Cargo.toml",
+            b"[workspace]\nmembers = [\"crates/app\"]\n[workspace.dependencies]\nshared-core = { path = \"subws/core\" }\n",
+        );
+        graph.insert_file_bytes(
+            "subws/core/Cargo.toml",
+            b"[workspace]\n[package]\nname = \"shared-core\"\nversion = \"0.1.0\"\n[lib]\nname = \"core_lib\"\n",
+        );
+        graph.insert_file_bytes("subws/core/src/lib.rs", b"pub fn val() -> u32 { 7 }\n");
+        graph.insert_file_bytes(
+            "subws/extra/Cargo.toml",
+            b"[workspace]\n[package]\nname = \"extra_pkg\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes("subws/extra/src/lib.rs", b"pub fn ex() -> u32 { 9 }\n");
+        graph.insert_file_bytes(
+            "crates/app/Cargo.toml",
+            b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nmy_core = { package = \"shared-core\", workspace = true }\nextra_pkg = {\n  path = \"../../subws/extra\"\n}\n",
+        );
+        graph.insert_file_bytes(
+            "crates/app/src/lib.rs",
+            b"use my_core::val;\nuse core_lib::val as v2;\nuse extra_pkg::ex;\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(super::val() + super::v2() + super::ex(), 23); } }\n",
+        );
+        graph.recompute_edges();
+        graph.recompute_all_test_hashes();
+
+        let deps = graph.transitive_deps_for("crates/app/src/lib.rs");
+        assert!(
+            deps.contains(&"subws/core/src/lib.rs".to_string()),
+            "renamed workspace dep & custom [lib] name must preserve edge: {deps:?}"
+        );
+        assert!(
+            deps.contains(&"subws/extra/src/lib.rs".to_string()),
+            "multiline inline table path dep must preserve edge: {deps:?}"
+        );
+    }
+
+    #[test]
+    fn rust_runtime_dir_literal_does_not_taint_unrelated_crates() {
+        let mut graph = DependencyGraph::new();
+        graph.insert_file_bytes(
+            "crates/tool/Cargo.toml",
+            b"[package]\nname = \"tool\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes(
+            "crates/tool/src/lib.rs",
+            b"pub fn probe(root: &std::path::Path) -> std::path::PathBuf { root.join(\"eval_harness\") }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert!(!super::probe(std::path::Path::new(\".\")).as_os_str().is_empty()); } }\n",
+        );
+        graph.insert_file_bytes(
+            "eval_harness/legacy/Cargo.toml",
+            b"[workspace]\n[package]\nname = \"legacy\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes(
+            "eval_harness/legacy/build.rs",
+            b"fn main() { include!(concat!(env!(\"CUSTOM\"), \"/gen.rs\")); }\n",
+        );
+        graph.recompute_edges();
+        graph.recompute_all_test_hashes();
+
+        assert!(
+            !graph.untrackable_tests.contains("crates/tool/src/lib.rs"),
+            "default-mode Rust runtime dir literal must not pull unrelated build.rs: {:?}",
+            graph.untrackable_reasons_for("crates/tool/src/lib.rs")
+        );
+    }
+
+    #[test]
+    fn rust_embedded_widget_js_does_not_traverse_api_route_into_unrelated_crate() {
+        let mut graph = DependencyGraph::new();
+        graph.insert_file_bytes(
+            "crates/web_app/Cargo.toml",
+            b"[package]\nname = \"web_app\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes(
+            "crates/web_app/static/widget.js",
+            b"export async function loadPreview() { return fetch('/api/preview'); }\n",
+        );
+        graph.insert_file_bytes(
+            "crates/web_app/src/lib.rs",
+            b"pub const WIDGET: &str = include_str!(\"../static/widget.js\");\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert!(!super::WIDGET.is_empty()); } }\n",
+        );
+        graph.insert_file_bytes(
+            "crates/e2e_harness/Cargo.toml",
+            b"[workspace]\n[package]\nname = \"e2e_harness\"\nversion = \"0.1.0\"\n",
+        );
+        graph.insert_file_bytes(
+            "crates/e2e_harness/build.rs",
+            b"fn main() { include!(concat!(env!(\"CUSTOM_DIR\"), \"/gen.rs\")); }\n",
+        );
+        graph.insert_file_bytes(
+            "crates/e2e_harness/src/sentinel.rs",
+            b"pub fn route() -> &'static str { \"/api/preview\" }\n",
+        );
+        graph.recompute_edges();
+        graph.recompute_all_test_hashes();
+
+        assert!(
+            !graph.untrackable_tests.contains("crates/web_app/src/lib.rs"),
+            "embedded widget.js must not leak api_route edge into unrelated crate build.rs: {:?}",
+            graph.untrackable_reasons_for("crates/web_app/src/lib.rs")
+        );
+        let affected_by_e2e = graph.affected_test_names(&[String::from(
+            "crates/e2e_harness/src/sentinel.rs",
+        )]);
+        assert!(
+            !affected_by_e2e.contains("crates/web_app/src/lib.rs"),
+            "editing unrelated api_route provider must not invalidate Rust embed consumer: {affected_by_e2e:?}"
+        );
+        let affected_by_widget = graph.affected_test_names(&[String::from(
+            "crates/web_app/static/widget.js",
+        )]);
+        assert!(
+            affected_by_widget.contains("crates/web_app/src/lib.rs"),
+            "direct edit to embedded widget.js MUST still invalidate Rust test: {affected_by_widget:?}"
+        );
+        let h1 = graph
+            .dep_hash_for_test
+            .get("crates/web_app/src/lib.rs")
+            .cloned()
+            .unwrap();
+        graph.insert_file_bytes(
+            "crates/web_app/static/widget.js",
+            b"export async function loadPreview() { return fetch('/api/preview?v=2'); }\n",
+        );
+        graph.recompute_edges();
+        graph.recompute_all_test_hashes();
+        let h2 = graph
+            .dep_hash_for_test
+            .get("crates/web_app/src/lib.rs")
+            .cloned()
+            .unwrap();
+        assert_ne!(h1, h2, "editing embedded widget.js must change Rust dep_hash");
+
+        // Also verify SCC-bitset path (>= 32 tests) and parallel path (>= 64 tests) AND barrel-before-seed
+        // ordering in `affected_tests()`.
+        graph.insert_file_bytes("crates/web_app/static/index.js", b"export const x = 1;\n");
+        graph.insert_file_bytes(
+            "crates/web_app/static/widget.js",
+            b"import { x } from './index.js';\nexport async function loadPreview() { return fetch('/api/preview') + x; }\n",
+        );
+        for idx in 0..66 {
+            graph.insert_file_bytes(
+                &format!("crates/web_app/tests/extra_{idx}.rs"),
+                b"#[test] fn ok() { assert_eq!(1, 1); }\n",
+            );
+        }
+        graph.recompute_edges();
+        graph.recompute_all_test_hashes();
+        assert!(
+            !graph.untrackable_tests.contains("crates/web_app/src/lib.rs"),
+            "parallel/SCC recompute_edges must also isolate embedded widget.js from api_route taint: {:?}",
+            graph.untrackable_reasons_for("crates/web_app/src/lib.rs")
+        );
+        let affected_barrel_first: BTreeSet<String> = graph
+            .affected_tests(&[
+                String::from("crates/web_app/static/index.js"),
+                String::from("crates/web_app/static/widget.js"),
+            ])
+            .into_iter()
+            .map(|a| a.test_file)
+            .collect();
+        assert!(
+            affected_barrel_first.contains("crates/web_app/src/lib.rs"),
+            "barrel preceding directly modified embedded asset must not hide Rust dependent: {affected_barrel_first:?}"
+        );
+    }
 }
 

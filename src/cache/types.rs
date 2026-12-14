@@ -88,7 +88,7 @@ pub struct CachedTestRecord {
     pub node_results: BTreeMap<String, CachedNodeResult>,
     #[serde(default)]
     pub external_module_stamps: BTreeMap<String, ExternalModuleStamp>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub exit_code: Option<i32>,
 }
 
@@ -189,6 +189,8 @@ pub struct RootCache {
     pub(super) configured_max_cached_results: usize,
     #[serde(skip)]
     pub(super) configured_max_cache_bytes: usize,
+    #[serde(skip)]
+    pub(super) needs_binary_migration: bool,
 }
 
 

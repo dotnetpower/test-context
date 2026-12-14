@@ -816,8 +816,25 @@ impl DependencyGraph {
 
         // For graphs up to 4K files with >= 32 test files (bounded by MAX_SCC_BITSET_BYTES),
         // compute SCC-condensed DAG bitset reachability once instead of O(T * (V + E)) BFS + sorts.
+        // In polyglot workspaces containing frontend/stylesheet assets, compute a separate Rust-safe
+        // SCC bitset with outbound edges from static frontend/stylesheet assets cleared so Rust `.rs`
+        // tests hash embedded asset bytes without traversing outbound JS/CSS/`api_route:` bridges.
         let scc_reach = if num_files > 0 && num_files <= 4_096 && test_files.len() >= 32 {
             compute_scc_reachability_bitsets(&self.forward_adj)
+        } else {
+            None
+        };
+        let rs_scc_reach = if scc_reach.is_some()
+            && has_fe
+            && test_files.iter().any(|p| p.ends_with(".rs"))
+        {
+            let mut rs_adj = self.forward_adj.clone();
+            for (idx, p) in self.file_index_to_path.iter().enumerate() {
+                if is_frontend_source_path(p) || is_stylesheet_path(p) {
+                    rs_adj[idx].clear();
+                }
+            }
+            compute_scc_reachability_bitsets(&rs_adj)
         } else {
             None
         };
@@ -831,6 +848,7 @@ impl DependencyGraph {
             let base_ref = &base_hasher;
             let non_py_base_ref = &non_py_base_hasher;
             let scc_ref = scc_reach.as_ref();
+            let rs_scc_ref = rs_scc_reach.as_ref();
             type TestEdgeOutcome = (String, Vec<String>, Vec<u32>, String);
             let chunk_outcomes: Vec<Vec<TestEdgeOutcome>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = test_files
@@ -854,7 +872,12 @@ impl DependencyGraph {
                             for test_path in chunk {
                                 let ancestor_conftests = ancestor_conftests_for(test_path, cf_ref);
                                 let self_id = this_ref.path_to_id.get(test_path).copied();
-                                let reachable_ids = if let Some((node_to_scc, scc_bits)) = scc_ref {
+                                let effective_scc = if test_path.ends_with(".rs") {
+                                    rs_scc_ref.or(scc_ref)
+                                } else {
+                                    scc_ref
+                                };
+                                let reachable_ids = if let Some((node_to_scc, scc_bits)) = effective_scc {
                                     scratch_bits.fill(0);
                                     if let Some(test_id) = self_id {
                                         let bits = &scc_bits[node_to_scc[test_id as usize] as usize];
@@ -899,7 +922,19 @@ impl DependencyGraph {
                                             queue.push_back(cf_id);
                                         }
                                     }
+                                    let is_rust_test = test_path.ends_with(".rs");
                                     while let Some(curr_id) = queue.pop_front() {
+                                        if is_rust_test
+                                            && this_ref
+                                                .file_index_to_path
+                                                .get(curr_id as usize)
+                                                .is_some_and(|p| {
+                                                    is_frontend_source_path(p)
+                                                        || is_stylesheet_path(p)
+                                                })
+                                        {
+                                            continue;
+                                        }
                                         for &next_id in &this_ref.forward_adj[curr_id as usize] {
                                             if visited_stamp[next_id as usize] != epoch {
                                                 visited_stamp[next_id as usize] = epoch;
@@ -987,7 +1022,12 @@ impl DependencyGraph {
             for test_path in test_files {
                 let ancestor_conftests = ancestor_conftests_for(&test_path, &conftests);
                 let self_id = self.path_to_id.get(&test_path).copied();
-                let reachable_ids = if let Some((ref node_to_scc, ref scc_bits)) = scc_reach {
+                let effective_scc = if test_path.ends_with(".rs") {
+                    rs_scc_reach.as_ref().or(scc_reach.as_ref())
+                } else {
+                    scc_reach.as_ref()
+                };
+                let reachable_ids = if let Some((node_to_scc, scc_bits)) = effective_scc {
                     scratch_bits.fill(0);
                     if let Some(test_id) = self_id {
                         let bits = &scc_bits[node_to_scc[test_id as usize] as usize];
@@ -1031,7 +1071,21 @@ impl DependencyGraph {
                         }
                     }
 
+                    let is_rust_test = test_path.ends_with(".rs");
                     while let Some(curr_id) = queue.pop_front() {
+                        if is_rust_test
+                            && self
+                                .file_index_to_path
+                                .get(curr_id as usize)
+                                .is_some_and(|p| {
+                                    is_frontend_source_path(p) || is_stylesheet_path(p)
+                                })
+                        {
+                            // A Rust test embedding/reading a static JS/TS/CSS asset depends ONLY
+                            // on that asset's content bytes, never on its outbound JS/CSS imports
+                            // or `api_route:` bridges into unrelated crates.
+                            continue;
+                        }
                         for &next_id in &self.forward_adj[curr_id as usize] {
                             if visited_stamp[next_id as usize] != epoch {
                                 visited_stamp[next_id as usize] = epoch;
@@ -1307,7 +1361,16 @@ impl DependencyGraph {
                     queue.push_back(id);
                 }
             }
+            let is_rust_test = test_path.ends_with(".rs");
             while let Some(id) = queue.pop_front() {
+                if is_rust_test
+                    && self
+                        .file_index_to_path
+                        .get(id as usize)
+                        .is_some_and(|p| is_frontend_source_path(p) || is_stylesheet_path(p))
+                {
+                    continue;
+                }
                 for &next in &self.forward_adj[id as usize] {
                     if visited_stamp[next as usize] != epoch {
                         visited_stamp[next as usize] = epoch;

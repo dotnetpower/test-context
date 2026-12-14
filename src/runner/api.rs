@@ -299,7 +299,14 @@ impl ManagedRoot {
                 self.lock_state()
             }
         };
-        if self.fs_wake_pending.load(Ordering::Acquire) || self.fs_overflow.load(Ordering::Acquire) {
+        // Only drain synchronously on overflow OR when the background worker cannot drain
+        // `fs_wake_pending` promptly (paused, disabled, or busy in a long build).
+        if self.fs_overflow.load(Ordering::Acquire)
+            || (self.fs_wake_pending.load(Ordering::Acquire)
+                && (env_paused
+                    || !guard.spec.policy.background_enabled
+                    || guard.background_running))
+        {
             self.drain_fs_events_locked(&mut guard);
         }
         self.sync_atomic_counters_locked(&guard);
@@ -323,7 +330,7 @@ impl ManagedRoot {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             && cached_key == status_key
-            && captured.elapsed() < Duration::from_secs(1)
+            && captured.elapsed() < Duration::from_secs(3)
         {
             let indexed_total_files = guard.graph.files.len();
             let policy_max_load = guard.spec.policy.background_max_load_ratio_percent;
@@ -431,6 +438,12 @@ impl ManagedRoot {
         let inventory_incomplete = guard.inventory_incomplete;
         let unreadable_files_count = guard.unreadable_files.len();
         let untrackable_test_files = guard.graph.untrackable_tests.len();
+        let top_untrackable_reasons: Vec<serde_json::Value> = guard
+            .graph
+            .top_untrackable_taint_sources(5)
+            .into_iter()
+            .map(|(reason, count)| serde_json::json!({ "reason": reason, "count": count }))
+            .collect();
         let cacheable_test_files = guard
             .graph
             .dep_hash_for_test
@@ -569,6 +582,7 @@ impl ManagedRoot {
         payload["background_pause_reason"] = serde_json::json!(background_pause_reason);
         payload["cacheable_test_files"] = serde_json::json!(cacheable_test_files);
         payload["untrackable_test_files"] = serde_json::json!(untrackable_test_files);
+        payload["top_untrackable_reasons"] = serde_json::json!(top_untrackable_reasons);
         payload["graph_incomplete"] = serde_json::json!(graph_incomplete);
         payload["discovery_budget_exceeded"] = serde_json::json!(discovery_budget_exceeded);
         payload["py_env_uncacheable"] = serde_json::json!(py_env_uncacheable);
@@ -591,7 +605,7 @@ impl ManagedRoot {
         self.touch_activity_locked(&mut guard);
         self.drain_fs_events_locked(&mut guard);
         let norm_file = normalize_target_for_root(&guard.workspace.root, file);
-        Self::ingest_explicit_paths_locked(&mut guard, std::slice::from_ref(&norm_file));
+        self.ingest_explicit_paths_locked(&mut guard, std::slice::from_ref(&norm_file));
         self.maybe_safety_reconcile_locked(&mut guard);
         guard.graph.file_graph_info(&norm_file).ok_or_else(|| {
             let suggestions = guard
@@ -615,7 +629,7 @@ impl ManagedRoot {
             let mut guard = self.lock_state();
             self.touch_activity_locked(&mut guard);
             self.drain_fs_events_locked(&mut guard);
-            Self::ingest_explicit_paths_locked(&mut guard, files);
+            self.ingest_explicit_paths_locked(&mut guard, files);
             self.maybe_foreground_safety_reconcile_locked(&mut guard);
             guard.workspace.root.clone()
         };
@@ -784,7 +798,7 @@ impl ManagedRoot {
             let mut guard = self.lock_state();
             self.touch_activity_locked(&mut guard);
             self.drain_fs_events_locked(&mut guard);
-            Self::ingest_explicit_paths_locked(&mut guard, files);
+            self.ingest_explicit_paths_locked(&mut guard, files);
             self.maybe_safety_reconcile_locked(&mut guard);
             let root_path = guard.workspace.root.clone();
             let norm_files = normalize_targets_for_root(&root_path, files);
@@ -995,12 +1009,18 @@ impl ManagedRoot {
         active_pgids: Option<&Mutex<BTreeSet<i32>>>,
     ) {
         for _attempt in 0..3 {
-            let (spec, uncached, expected_shas, start_cfg_gens, start_crate_gens) = {
-                let guard = self.lock_state();
+            let (spec, uncached, expected_shas, start_cfg_gens, start_crate_gens, rs_target_fps) = {
+                let mut guard = self.lock_state();
                 let mut uncached = Vec::new();
                 let mut expected_shas = BTreeMap::new();
                 let mut crate_gens: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();
+                let mut crate_fps: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                let mut rs_target_fps: BTreeMap<(String, String), (String, Vec<String>)> =
+                    BTreeMap::new();
+                let ws_root = guard.workspace.root.clone();
+                let rs_cfg_gen = guard.ruff_rs_config_gen;
                 for f in py_files {
                     if !f.ends_with(".py")
                         && !f.ends_with(".rs")
@@ -1008,21 +1028,68 @@ impl ManagedRoot {
                     {
                         continue;
                     }
-                    let Some(node) = guard.graph.files.get(f) else {
+                    let Some(sha) = guard.graph.files.get(f).map(|n| n.sha256.clone()) else {
                         continue;
                     };
                     if !guard
                         .ruff_cache
                         .get(f.as_str())
-                        .is_some_and(|entry| entry.sha256 == node.sha256)
+                        .is_some_and(|entry| entry.sha256 == sha)
                     {
-                        uncached.push(f.clone());
-                        expected_shas.insert(f.clone(), node.sha256.clone());
                         if f.ends_with(".rs") {
-                            let crate_dir = rust_crate_dir_on_disk(&guard.workspace.root, f);
-                            let cur_gen = guard.ruff_crate_generations.get(&crate_dir).copied().unwrap_or(0);
+                            let crate_dir = rust_crate_dir_on_disk(&ws_root, f);
+                            let cur_gen = guard
+                                .ruff_crate_generations
+                                .get(&crate_dir)
+                                .copied()
+                                .unwrap_or(0);
+                            let fp = crate_fps
+                                .entry(crate_dir.clone())
+                                .or_insert_with(|| {
+                                    super::clippy_cache::compute_crate_clippy_fingerprint(
+                                        &guard.graph,
+                                        &crate_dir,
+                                        rs_cfg_gen,
+                                        cur_gen,
+                                    )
+                                })
+                                .clone();
+                            if let Some(target_key) =
+                                super::clippy_cache::target_key_for_file(&ws_root, &crate_dir, f)
+                            {
+                                if let Some(mut cached_diags) = guard
+                                    .clippy_target_cache
+                                    .lookup_file(&crate_dir, &target_key, &fp, f)
+                                {
+                                    cached_diags.truncate(100);
+                                    guard.ruff_cache_tick =
+                                        guard.ruff_cache_tick.saturating_add(1);
+                                    let tick = guard.ruff_cache_tick;
+                                    guard.ruff_cache.insert(
+                                        f.clone(),
+                                        RuffCacheEntry {
+                                            sha256: sha,
+                                            diagnostics: cached_diags,
+                                            access_tick: tick,
+                                        },
+                                    );
+                                    continue;
+                                }
+                                rs_target_fps
+                                    .entry((crate_dir.clone(), target_key))
+                                    .or_insert_with(|| (fp, Vec::new()))
+                                    .1
+                                    .push(f.clone());
+                            }
+                            let cur_gen = guard
+                                .ruff_crate_generations
+                                .get(&crate_dir)
+                                .copied()
+                                .unwrap_or(0);
                             crate_gens.insert(crate_dir, cur_gen);
                         }
+                        uncached.push(f.clone());
+                        expected_shas.insert(f.clone(), sha);
                     }
                 }
                 (
@@ -1035,6 +1102,7 @@ impl ManagedRoot {
                         guard.ruff_fe_config_gen,
                     ),
                     crate_gens,
+                    rs_target_fps,
                 )
             };
             if uncached.is_empty() {
@@ -1094,6 +1162,46 @@ impl ManagedRoot {
                         access_tick: tick,
                     },
                 );
+            }
+            if !any_stale {
+                // Only cache per-(crate_dir, target_key) when a crate had strictly ONE target in
+                // this clippy invocation so `--lib --profile test` is never conflated with a
+                // multi-target batch where `--profile test` was omitted.
+                let mut targets_per_crate: BTreeMap<String, usize> = BTreeMap::new();
+                for (crate_dir, _) in rs_target_fps.keys() {
+                    *targets_per_crate.entry(crate_dir.clone()).or_insert(0) += 1;
+                }
+                for ((crate_dir, target_key), (fp, target_files)) in rs_target_fps {
+                    if targets_per_crate.get(&crate_dir).copied().unwrap_or(0) == 1
+                        && !target_files.is_empty()
+                        && target_files.iter().all(|f| checked_files.contains(f))
+                        && start_crate_gens.get(&crate_dir).copied().unwrap_or(0)
+                            == guard
+                                .ruff_crate_generations
+                                .get(&crate_dir)
+                                .copied()
+                                .unwrap_or(0)
+                    {
+                        let crate_prefix = if crate_dir.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{crate_dir}/")
+                        };
+                        let mut target_diags: BTreeMap<String, Vec<RuffDiagnostic>> =
+                            BTreeMap::new();
+                        for (df, dlist) in &by_file {
+                            if crate_prefix.is_empty() || df.starts_with(crate_prefix.as_str()) {
+                                target_diags.insert(df.clone(), dlist.clone());
+                            }
+                        }
+                        guard.clippy_target_cache.insert(
+                            crate_dir,
+                            target_key,
+                            fp,
+                            target_diags,
+                        );
+                    }
+                }
             }
             let max_entries = 4096usize.max(batch_size);
             if guard.ruff_cache.len() > max_entries {

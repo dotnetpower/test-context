@@ -636,36 +636,33 @@ pub(super) fn execute_cargo_test_batch(
         // list!) so directory targets (`["crates/a", "crates/b"]`) and full-workspace runs (`[]`)
         // execute cleanly while explicit `.rs` file/node selections across multiple unified crates
         // fail closed instead of silently widening!
-        let has_specific_rs_file_targets = has_explicit_node
-            || orig_slice_for_unif
-                .iter()
-                .any(|t| t.split("::").next().unwrap_or(t).ends_with(".rs"));
-        if has_specific_rs_file_targets {
-            return Err(invalid(
-                "UNIFIED_WORKSPACE_FILE_SCOPING: Selected .rs file or node targets span multiple Cargo workspace crates with unified features; target whole packages/workspace or run each crate separately.",
-            )
-            .into());
-        }
+        // Auto-partition explicit `.rs` file/node targets across multiple workspace crates instead
+        // of failing hard with `UNIFIED_WORKSPACE_FILE_SCOPING`: fall through to per-crate
+        // `files_by_crate` execution (which already scopes each crate via `-p <pkg>`).
+        let has_specific_rs_file_targets =
+            has_explicit_rs_file_targets(orig_slice_for_unif, has_explicit_node);
         let mut pkg_names: Vec<String> = Vec::new();
-        for crate_dir in &selected_crate_dirs_for_unif {
-            let cdir = if crate_dir.is_empty() || crate_dir == "." {
-                spec.root.clone()
-            } else {
-                spec.root.join(crate_dir)
-            };
-            let Some(pn) = cargo_manifest_package_name(&cdir)
-                .or_else(|| cargo_manifest_package_name_via_metadata(&cdir))
-            else {
-                return Err(invalid(format!(
-                    "UNRESOLVED_CARGO_PACKAGE_NAME: Cannot resolve Cargo package name for selected workspace crate '{crate_dir}'"
-                ))
-                .into());
-            };
-            if !pkg_names.contains(&pn) {
-                pkg_names.push(pn);
+        if !has_specific_rs_file_targets {
+            for crate_dir in &selected_crate_dirs_for_unif {
+                let cdir = if crate_dir.is_empty() || crate_dir == "." {
+                    spec.root.clone()
+                } else {
+                    spec.root.join(crate_dir)
+                };
+                let Some(pn) = cargo_manifest_package_name(&cdir)
+                    .or_else(|| cargo_manifest_package_name_via_metadata(&cdir))
+                else {
+                    return Err(invalid(format!(
+                        "UNRESOLVED_CARGO_PACKAGE_NAME: Cannot resolve Cargo package name for selected workspace crate '{crate_dir}'"
+                    ))
+                    .into());
+                };
+                if !pkg_names.contains(&pn) {
+                    pkg_names.push(pn);
+                }
             }
         }
-        if pkg_names.len() >= 2 {
+        if !has_specific_rs_file_targets && pkg_names.len() >= 2 {
             let mut cmd = Command::new(program);
             cmd.current_dir(&spec.root);
             apply_cargo_exec_env(&mut cmd, source_label);
@@ -698,7 +695,9 @@ pub(super) fn execute_cargo_test_batch(
             if has_k || has_ign || !harness_part.is_empty() {
                 cmd.arg("--");
                 if let Some(k) = k_expr.map(str::trim).filter(|k| !k.is_empty()) {
-                    cmd.arg(k);
+                    for term in crate::runner::k_pruner::split_rust_k_or_terms(k) {
+                        cmd.arg(term);
+                    }
                 }
                 if has_ign {
                     cmd.arg("--ignored");
@@ -1047,7 +1046,16 @@ pub(super) fn execute_cargo_test_batch(
     let mut precompiled_duration_ms: BTreeMap<String, u64> = BTreeMap::new();
 
     let mut workspace_batched_crates: BTreeSet<String> = BTreeSet::new();
+    let skip_ws_batch_for_partitioned_unified = is_cargo_workspace_root(&spec.root)
+        && selected_crate_dirs_for_unif.len() >= 2
+        && has_explicit_rs_file_targets(orig_slice_for_unif, has_explicit_node)
+        && workspace_needs_unified_cargo_features(
+            &spec.root,
+            &selected_crate_dirs_for_unif,
+            extra_args,
+        );
     if files_by_crate.len() >= 2
+        && !skip_ws_batch_for_partitioned_unified
         && cargo_args_eligible_for_ws_lib_batch(extra_args)
         && is_cargo_workspace_root(&spec.root)
     {
@@ -1626,6 +1634,11 @@ pub(super) fn execute_cargo_test_batch(
         let mut overall_success = true;
         let mut output_truncated = false;
         let mut group_exit_code = 101i32;
+        let grp_k_terms: Vec<&str> = k_expr
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(crate::runner::k_pruner::split_rust_k_or_terms)
+            .unwrap_or_default();
         for chunk_opt in run_chunks {
             let mut chunk_harness = harness_args.clone();
             if let Some(ref names) = chunk_opt {
@@ -1636,10 +1649,8 @@ pub(super) fn execute_cargo_test_batch(
                 let mut cmd = Command::new(exe_path);
                 cmd.current_dir(&workdir);
                 apply_direct_rust_exe_env(&mut cmd, &workdir, source_label);
-                if let Some(k) = k_expr
-                    && !k.trim().is_empty()
-                {
-                    cmd.arg(k);
+                for term in &grp_k_terms {
+                    cmd.arg(term);
                 }
                 cmd.args(&chunk_harness);
                 cmd
@@ -1652,16 +1663,19 @@ pub(super) fn execute_cargo_test_batch(
                 if let Some(ref pn) = grp_pkg_for_cwd {
                     cmd.arg("-p").arg(pn);
                 }
-                if let Some(k) = k_expr
-                    && !k.trim().is_empty()
-                {
-                    cmd.arg(k);
+                if grp_k_terms.len() == 1 {
+                    cmd.arg(grp_k_terms[0]);
                 }
                 for arg in grp_cargo_extra {
                     cmd.arg(arg);
                 }
-                if !chunk_harness.is_empty() {
+                if grp_k_terms.len() > 1 || !chunk_harness.is_empty() {
                     cmd.arg("--");
+                    if grp_k_terms.len() > 1 {
+                        for term in &grp_k_terms {
+                            cmd.arg(term);
+                        }
+                    }
                     cmd.args(&chunk_harness);
                 }
                 cmd
@@ -1771,11 +1785,15 @@ pub(super) fn execute_cargo_test_batch(
                 && stats.skipped == 0
                 && stats.errors == 0
                 && !mod_pfx.is_empty();
+            let k_filtered_out =
+                k_expr.is_some_and(|k| !k.trim().is_empty()) && zero_test_filtered;
             let outcome = if stats.failed > 0 {
                 TestOutcome::Failed
             } else if stats.errors > 0 {
                 TestOutcome::Error
-            } else if stats.passed > 0 && stats.skipped == 0 {
+            } else if (stats.passed > 0 && stats.skipped == 0)
+                || (k_filtered_out && overall_success)
+            {
                 TestOutcome::Passed
             } else if (stats.skipped > 0 || zero_test_filtered) && overall_success {
                 TestOutcome::Skipped
@@ -1812,7 +1830,7 @@ pub(super) fn execute_cargo_test_batch(
                 dynamic_dependencies: Vec::new(),
                 dynamic_dependencies_complete: overall_success
                     && !output_truncated
-                    && !zero_test_filtered,
+                    && (!zero_test_filtered || k_filtered_out),
                 node_results: stats.node_results,
                 external_module_stamps: BTreeMap::new(),
                 exit_code: if outcome.is_green() || outcome == TestOutcome::Skipped {
@@ -2158,6 +2176,7 @@ pub(super) fn execute_cargo_test_batch(
         seq_timeout: Duration,
         clear_node_results: bool,
         has_filter_for_zero_check: bool,
+        k_filtered_eligible: bool,
     }
     let mut pending_direct_jobs: Vec<PendingDirectExecJob> = Vec::new();
 
@@ -2568,15 +2587,14 @@ pub(super) fn execute_cargo_test_batch(
                                 continue;
                             }
                         }
-                        if let Some(k) = multi_k_trimmed {
-                            let matches_k = if multi_user_exact {
-                                name == k
-                            } else {
-                                name.contains(k)
-                            };
-                            if !matches_k {
-                                continue;
-                            }
+                        if let Some(k) = multi_k_trimmed
+                            && !crate::runner::k_pruner::rust_test_name_matches_k(
+                                name,
+                                k,
+                                multi_user_exact,
+                            )
+                        {
+                            continue;
                         }
                         names_vec.push(name.clone());
                     }
@@ -2617,7 +2635,9 @@ pub(super) fn execute_cargo_test_batch(
                     if multi_k_trimmed.is_some() || has_ign || !harness_extra_args.is_empty() {
                         bin_cmd.arg("--");
                         if let Some(k) = multi_k_trimmed {
-                            bin_cmd.arg(k);
+                            for term in crate::runner::k_pruner::split_rust_k_or_terms(k) {
+                                bin_cmd.arg(term);
+                            }
                         }
                         if has_ign {
                             bin_cmd.arg("--ignored");
@@ -3068,11 +3088,11 @@ pub(super) fn execute_cargo_test_batch(
                                         == Some(b"::"))
                         })
                     } else if let Some(k) = k_trimmed {
-                        if user_exact_flag {
-                            name == k
-                        } else {
-                            name.contains(k)
-                        }
+                        crate::runner::k_pruner::rust_test_name_matches_k(
+                            name,
+                            k,
+                            user_exact_flag,
+                        )
                     } else {
                         true
                     };
@@ -3105,15 +3125,14 @@ pub(super) fn execute_cargo_test_batch(
                         continue;
                     }
                 }
-                if let Some(k) = k_trimmed {
-                    let matches_k = if user_exact_flag {
-                        name == k
-                    } else {
-                        name.contains(k)
-                    };
-                    if !matches_k {
-                        continue;
-                    }
+                if let Some(k) = k_trimmed
+                    && !crate::runner::k_pruner::rust_test_name_matches_k(
+                        name,
+                        k,
+                        user_exact_flag,
+                    )
+                {
+                    continue;
                 }
                 matched.push(name.clone());
             }
@@ -3178,12 +3197,19 @@ pub(super) fn execute_cargo_test_batch(
             continue;
         }
 
-        let single_fallback_filter = if explicit_node_filters.is_empty() {
-            k_trimmed
-                .map(ToOwned::to_owned)
-                .or_else(|| file_mod_prefix.clone())
+        let single_fallback_filters: Vec<String> = if explicit_node_filters.is_empty() {
+            if let Some(k) = k_trimmed {
+                crate::runner::k_pruner::split_rust_k_or_terms(k)
+                    .into_iter()
+                    .map(ToOwned::to_owned)
+                    .collect()
+            } else if let Some(ref mp) = file_mod_prefix {
+                vec![mp.clone()]
+            } else {
+                Vec::new()
+            }
         } else {
-            None
+            Vec::new()
         };
         let direct_seq_exe: Option<PathBuf> = if !using_nextest
             && !is_single_custom_harness
@@ -3214,10 +3240,8 @@ pub(super) fn execute_cargo_test_batch(
             } else {
                 if !explicit_node_filters.is_empty() {
                     direct_args.extend(explicit_node_filters.iter().cloned());
-                } else if let Some(ref f) = single_fallback_filter
-                    && !f.trim().is_empty()
-                {
-                    direct_args.push(f.clone());
+                } else if !single_fallback_filters.is_empty() {
+                    direct_args.extend(single_fallback_filters.iter().cloned());
                 }
                 if mark_expr.is_some_and(|m| m == "ignore" || m == "ignored") {
                     direct_args.push("--ignored".to_string());
@@ -3239,6 +3263,8 @@ pub(super) fn execute_cargo_test_batch(
                 || rust_module_filter_for_file(test_file).is_some()
                 || !explicit_node_filters.is_empty()
                 || k_expr.is_some_and(|k| !k.trim().is_empty());
+            let k_filtered_eligible =
+                k_expr.is_some_and(|k| !k.trim().is_empty()) && explicit_node_filters.is_empty();
             pending_direct_jobs.push(PendingDirectExecJob {
                 test_file: test_file.clone(),
                 dep_hash: dep_hash.clone(),
@@ -3248,6 +3274,7 @@ pub(super) fn execute_cargo_test_batch(
                 seq_timeout,
                 clear_node_results,
                 has_filter_for_zero_check,
+                k_filtered_eligible,
             });
             continue;
         }
@@ -3278,10 +3305,10 @@ pub(super) fn execute_cargo_test_batch(
             };
             apply_target_args(&mut cmd);
             if using_nextest {
-                if let Some(ref f) = single_fallback_filter
-                    && !f.trim().is_empty()
-                {
-                    cmd.arg(f);
+                for f in &single_fallback_filters {
+                    if !f.trim().is_empty() {
+                        cmd.arg(f);
+                    }
                 }
                 for arg in extra_args {
                     cmd.arg(arg);
@@ -3309,21 +3336,26 @@ pub(super) fn execute_cargo_test_batch(
             } else {
                 if explicit_node_filters.len() == 1 {
                     cmd.arg(&explicit_node_filters[0]);
-                } else if let Some(ref f) = single_fallback_filter
-                    && !f.trim().is_empty()
+                } else if single_fallback_filters.len() == 1
+                    && !single_fallback_filters[0].trim().is_empty()
                 {
-                    cmd.arg(f);
+                    cmd.arg(&single_fallback_filters[0]);
                 }
                 for arg in cargo_extra_args {
                     cmd.arg(arg);
                 }
                 let needs_harness_sep = explicit_node_filters.len() > 1
+                    || single_fallback_filters.len() > 1
                     || mark_expr.is_some_and(|m| m == "ignore" || m == "ignored")
                     || !harness_extra_args.is_empty();
                 if needs_harness_sep {
                     cmd.arg("--");
                     if explicit_node_filters.len() > 1 {
                         for f in &explicit_node_filters {
+                            cmd.arg(f);
+                        }
+                    } else if single_fallback_filters.len() > 1 {
+                        for f in &single_fallback_filters {
                             cmd.arg(f);
                         }
                     }
@@ -3400,11 +3432,14 @@ pub(super) fn execute_cargo_test_batch(
                 || rust_module_filter_for_file(test_file).is_some()
                 || !explicit_node_filters.is_empty()
                 || k_expr.is_some_and(|k| !k.trim().is_empty()));
+        let k_filtered_out = k_expr.is_some_and(|k| !k.trim().is_empty())
+            && explicit_node_filters.is_empty()
+            && zero_test_filtered;
         let outcome = if stats.failed > 0 {
             TestOutcome::Failed
         } else if stats.errors > 0 {
             TestOutcome::Error
-        } else if stats.passed > 0 && stats.skipped == 0 {
+        } else if (stats.passed > 0 && stats.skipped == 0) || (k_filtered_out && overall_success) {
             TestOutcome::Passed
         } else if (stats.skipped > 0 || zero_test_filtered) && overall_success {
             // Unmatched path-derived module filter (e.g. `#[path = "real.rs"] mod renamed;`)
@@ -3523,11 +3558,14 @@ pub(super) fn execute_cargo_test_batch(
                 && stats.skipped == 0
                 && stats.errors == 0
                 && job.has_filter_for_zero_check;
+            let k_filtered_out = job.k_filtered_eligible && zero_test_filtered;
             let outcome = if stats.failed > 0 {
                 TestOutcome::Failed
             } else if stats.errors > 0 {
                 TestOutcome::Error
-            } else if stats.passed > 0 && stats.skipped == 0 {
+            } else if (stats.passed > 0 && stats.skipped == 0)
+                || (k_filtered_out && overall_success)
+            {
                 TestOutcome::Passed
             } else if (stats.skipped > 0 || zero_test_filtered) && overall_success {
                 TestOutcome::Skipped
@@ -3561,7 +3599,7 @@ pub(super) fn execute_cargo_test_batch(
                     started_unix_ms: started_ms,
                     completed_unix_ms: now,
                     dynamic_dependencies: Vec::new(),
-                    dynamic_dependencies_complete: !zero_test_filtered && !output_truncated,
+                    dynamic_dependencies_complete: (!zero_test_filtered || k_filtered_out) && !output_truncated,
                     node_results: stats.node_results,
                     external_module_stamps: BTreeMap::new(),
                     exit_code: if outcome.is_green() || outcome == TestOutcome::Skipped {

@@ -143,6 +143,19 @@ pub(super) fn compute_direct_dependencies(
                     .or_else(|| s.strip_prefix("fe_raw_fs:"))
             })
             .collect();
+        let rs_embed_refs: std::collections::HashSet<&str> = node
+            .parsed
+            .defined_symbols
+            .iter()
+            .filter_map(|s| {
+                s.strip_prefix("rust_raw_embed:")
+                    .or_else(|| s.strip_prefix("rust_raw_embed_crate:"))
+            })
+            .collect();
+        let is_rs_source = path.ends_with(".rs");
+        let is_rs_build_script = path == "build.rs" || path.ends_with("/build.rs");
+        let strict_rust_io =
+            std::env::var_os("TCTX_RUST_STRICT_DYNAMIC_IO").is_some_and(|v| v == "1");
         for data_ref in &node.parsed.data_refs {
             let is_url_source_only = url_raw_fs_refs.contains(data_ref.as_str())
                 && !cwd_raw_fs_refs.contains(data_ref.as_str());
@@ -155,6 +168,14 @@ pub(super) fn compute_direct_dependencies(
                 }
                 continue;
             }
+            // Match `data_refs.rs` default-mode parity: ordinary Rust runtime path literals
+            // (e.g. `root.join("eval_harness")`) link exact single-file matches, while recursive
+            // directory fanout is reserved for `build.rs` directives, compile-time embeds, or
+            // strict dynamic I/O mode so one runtime path literal never pulls unrelated crates.
+            let allow_dir_fanout = !is_rs_source
+                || is_rs_build_script
+                || strict_rust_io
+                || rs_embed_refs.contains(data_ref.as_str());
             if let Some(norm_root) = normalize_lexical_rel(Path::new(data_ref))
                 && files.contains_key(&norm_root)
                 && norm_root != path
@@ -167,16 +188,18 @@ pub(super) fn compute_direct_dependencies(
                 if files.contains_key(&relative) && relative != path {
                     deps.insert(relative.clone());
                 }
-                let dir_pfx = format!("{relative}/");
-                for (k, _) in files
-                    .range::<str, _>((
-                        std::ops::Bound::Included(dir_pfx.as_str()),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .take_while(|(k, _)| k.starts_with(&dir_pfx))
-                {
-                    if k != path {
-                        deps.insert(k.clone());
+                if allow_dir_fanout {
+                    let dir_pfx = format!("{relative}/");
+                    for (k, _) in files
+                        .range::<str, _>((
+                            std::ops::Bound::Included(dir_pfx.as_str()),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .take_while(|(k, _)| k.starts_with(&dir_pfx))
+                    {
+                        if k != path {
+                            deps.insert(k.clone());
+                        }
                     }
                 }
             }
@@ -187,7 +210,7 @@ pub(super) fn compute_direct_dependencies(
                 {
                     if files.contains_key(&base_rel) && base_rel != path {
                         deps.insert(base_rel);
-                    } else {
+                    } else if allow_dir_fanout {
                         let dir_pfx = format!("{base_rel}/");
                         for (k, _) in files
                             .range::<str, _>((
@@ -205,7 +228,7 @@ pub(super) fn compute_direct_dependencies(
             }
             // Also link all descendant files when `data_ref` refers to a workspace directory
             // (e.g. `cargo:rerun-if-changed=assets` or `cargo::rerun-if-changed=proto/`).
-            if let Some(norm_dir) = normalize_lexical_rel(Path::new(data_ref)) {
+            if allow_dir_fanout && let Some(norm_dir) = normalize_lexical_rel(Path::new(data_ref)) {
                 let dir_pfx = format!("{norm_dir}/");
                 for (k, _) in files
                     .range::<str, _>((

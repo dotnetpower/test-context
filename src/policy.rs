@@ -84,14 +84,27 @@ impl MemoryPolicy {
 }
 
 #[cfg(test)]
-mod bori_nl_oracle_mod_fe484df3 {
-    #[allow(unused_imports)]
+mod policy_validation_tests {
     use super::*;
 
     #[test]
-    fn bori_nl_oracle_case_fe484df3() {
-        assert!((crate::policy::MemoryPolicy { background_batch_size: 1000, ..Default::default() }.validate()).is_err());
-        assert!((crate::policy::MemoryPolicy { max_total_path_bytes: usize::MAX, ..Default::default() }.validate()).is_err());
-        assert!((crate::policy::MemoryPolicy::default().validate()).is_ok());
+    fn validates_memory_policy_bounds() {
+        assert!(
+            (MemoryPolicy {
+                background_batch_size: 1000,
+                ..Default::default()
+            }
+            .validate())
+            .is_err()
+        );
+        assert!(
+            (MemoryPolicy {
+                max_total_path_bytes: usize::MAX,
+                ..Default::default()
+            }
+            .validate())
+            .is_err()
+        );
+        assert!(MemoryPolicy::default().validate().is_ok());
     }
 }
