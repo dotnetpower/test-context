@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 mod types;
 mod lifecycle;
+mod root_ops;
 mod watcher;
 mod api;
 mod orchestrator;

@@ -34,6 +34,24 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+fn normalize_error_code(raw: &str) -> String {
+    let line = raw.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        return "unknown_error".to_string();
+    }
+    if let Some((prefix, _)) = line.split_once(':') {
+        let p = prefix.trim();
+        if !p.is_empty()
+            && p.len() <= 48
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
+        {
+            return p.to_string();
+        }
+    }
+    line.chars().take(48).collect()
+}
+
 /// Aggregates `metrics.jsonl.1` + `metrics.jsonl` inside `state_dir` over the trailing `hours`
 /// window (or all records when `hours == 0`).
 pub fn summarize_usage(state_dir: &Path, hours: u64) -> Result<Value> {
@@ -57,6 +75,7 @@ pub fn summarize_usage(state_dir: &Path, hours: u64) -> Result<Value> {
     let mut mode_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut instant_hit_latencies: Vec<u64> = Vec::new();
     let mut miss_reasons: BTreeMap<String, MissAgg> = BTreeMap::new();
+    let mut error_codes: BTreeMap<String, MissAgg> = BTreeMap::new();
     let mut by_root: BTreeMap<String, RootAgg> = BTreeMap::new();
 
     use std::io::Read;
@@ -113,6 +132,14 @@ pub fn summarize_usage(state_dir: &Path, hours: u64) -> Result<Value> {
             if ok == Some(false) {
                 error_requests = error_requests.saturating_add(1);
                 error_duration_ms = error_duration_ms.saturating_add(dur_ms);
+                let code = entry
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(normalize_error_code)
+                    .unwrap_or_else(|| "unknown_error".to_string());
+                let ec = error_codes.entry(code).or_default();
+                ec.count = ec.count.saturating_add(1);
+                ec.duration_ms = ec.duration_ms.saturating_add(dur_ms);
                 let agg = by_root.entry(root_key).or_default();
                 agg.errors = agg.errors.saturating_add(1);
                 agg.error_duration_ms = agg.error_duration_ms.saturating_add(dur_ms);
@@ -193,6 +220,18 @@ pub fn summarize_usage(state_dir: &Path, hours: u64) -> Result<Value> {
             )
         })
         .collect();
+    let error_codes_json: BTreeMap<String, Value> = error_codes
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                json!({
+                    "count": v.count,
+                    "duration_ms": v.duration_ms,
+                }),
+            )
+        })
+        .collect();
 
     let roots_json: BTreeMap<String, Value> = by_root
         .into_iter()
@@ -247,6 +286,7 @@ pub fn summarize_usage(state_dir: &Path, hours: u64) -> Result<Value> {
         "instant_cache_hit_p50_ms": percentile_u64(&instant_hit_latencies, 0.50),
         "instant_cache_hit_p95_ms": percentile_u64(&instant_hit_latencies, 0.95),
         "cache_miss_reasons": miss_json,
+        "error_codes": error_codes_json,
         "by_root": roots_json,
     }))
 }
@@ -322,6 +362,36 @@ pub fn format_usage_table(summary: &Value) -> String {
     let mut out = format!(
         "tctx usage (last {hours}h): reqs={reqs}, runs={runs}, errors={errs} ({err_pct:.1}%), time_efficiency={eff:.1}%, file_cache_hit={hit:.1}%, spent={dur_s:.1}s, saved={saved_s:.1}s, instant_hit_p50={p50}ms, instant_hit_p95={p95}ms\n"
     );
+    if let Some(misses) = summary.get("cache_miss_reasons").and_then(Value::as_object)
+        && !misses.is_empty()
+    {
+        let mut items: Vec<(&str, u64)> = misses
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.get("count").and_then(Value::as_u64).unwrap_or(0)))
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let parts: Vec<String> = items
+            .into_iter()
+            .take(4)
+            .map(|(k, c)| format!("{k}({c})"))
+            .collect();
+        out.push_str(&format!("  top_miss: [{}]\n", parts.join(", ")));
+    }
+    if let Some(errs_map) = summary.get("error_codes").and_then(Value::as_object)
+        && !errs_map.is_empty()
+    {
+        let mut items: Vec<(&str, u64)> = errs_map
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.get("count").and_then(Value::as_u64).unwrap_or(0)))
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let parts: Vec<String> = items
+            .into_iter()
+            .take(4)
+            .map(|(k, c)| format!("{k}({c})"))
+            .collect();
+        out.push_str(&format!("  top_errs: [{}]\n", parts.join(", ")));
+    }
     if let Some(roots) = summary.get("by_root").and_then(Value::as_object)
         && !roots.is_empty()
     {

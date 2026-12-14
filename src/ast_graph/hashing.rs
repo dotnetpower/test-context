@@ -35,6 +35,7 @@ impl DependencyGraph {
             discovery_budget_exceeded: false,
             untrackable_data_ref_files: BTreeSet::new(),
             untrackable_tests: BTreeSet::new(),
+            untrackable_config_reasons_by_test: BTreeMap::new(),
             skipped_oversized_inventory: false,
             unreadable_inventory_files: BTreeSet::new(),
             last_env_ref_digest: String::new(),
@@ -895,6 +896,7 @@ impl DependencyGraph {
     /// `fe_dynamic_env`). Called at the end of EVERY full, incremental, and hash-only update.
     pub fn refresh_untrackable_tests(&mut self) {
         self.untrackable_tests.clear();
+        self.untrackable_config_reasons_by_test.clear();
         // Build `FrontendModuleIndex` lazily when ANY frontend config, frontend source, OR
         // stylesheet file has imports so we can fail closed on unresolved relative imports,
         // unresolved configured aliases (e.g. `@gen/*` -> gitignored file or `../shared`),
@@ -1168,7 +1170,7 @@ impl DependencyGraph {
                 (p.clone(), dir)
             })
             .collect();
-        let untrackable_cargo_dirs: Vec<(String, String)> = self
+        let untrackable_cargo_dirs: Vec<(String, String, String)> = self
             .untrackable_data_ref_files
             .iter()
             .filter(|p| *p == "Cargo.toml" || p.ends_with("/Cargo.toml"))
@@ -1182,7 +1184,7 @@ impl DependencyGraph {
                 } else {
                     format!("{dir}/")
                 };
-                (dir, prefix)
+                (p.clone(), dir, prefix)
             })
             .collect();
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1191,7 +1193,7 @@ impl DependencyGraph {
             PlaywrightE2eOnly,
             CypressE2eOnly,
         }
-        let dynamic_fe_config_dirs: Vec<(String, String, FeConfigScope)> = dynamic_fe_configs
+        let dynamic_fe_config_dirs: Vec<(String, String, String, FeConfigScope)> = dynamic_fe_configs
             .into_iter()
             .map(|(cfg_path, cfg_dir)| {
                 let fname = Path::new(&cfg_path)
@@ -1210,7 +1212,7 @@ impl DependencyGraph {
                 } else {
                     format!("{cfg_dir}/")
                 };
-                (cfg_dir, prefix, scope)
+                (cfg_path, cfg_dir, prefix, scope)
             })
             .collect();
         let strict_rust_io = self.rust_strict_dynamic_io
@@ -1251,53 +1253,65 @@ impl DependencyGraph {
                                 && is_unresolved_code_rel_import(p, n))
                     })
             });
-            let has_untrackable_cargo = !untrackable_cargo_dirs.is_empty()
-                && test_path.ends_with(".rs")
-                && untrackable_cargo_dirs.iter().any(|(cdir, cprefix)| {
-                    cdir.is_empty()
+            let mut cfg_reasons: Vec<String> = Vec::new();
+            if !untrackable_cargo_dirs.is_empty() && test_path.ends_with(".rs") {
+                for (cargo_path, cdir, cprefix) in &untrackable_cargo_dirs {
+                    let matches = cdir.is_empty()
                         || test_path.starts_with(cprefix.as_str())
                         || reachable_ids.iter().any(|&dep_id| {
                             self.file_index_to_path
                                 .get(dep_id as usize)
                                 .is_some_and(|p| p.starts_with(cprefix.as_str()))
-                        })
-                });
-            let has_untrackable_cfg = !dynamic_fe_config_dirs.is_empty()
-                && is_frontend_source_path(test_path)
-                && {
-                    let test_node = self.files.get(test_path);
-                    let is_pw_test = test_path.contains("/e2e/")
-                        || test_path.starts_with("e2e/")
-                        || test_path.contains("/playwright/")
-                        || test_path.contains(".spec.")
-                        || test_node.is_some_and(|n| {
-                            n.parsed.markers.iter().any(|m| m == "playwright")
-                                || n.parsed.module_markers.iter().any(|m| m == "e2e")
                         });
-                    let is_cy_test = test_path.contains("/cypress/")
-                        || test_path.starts_with("cypress/")
-                        || test_path.contains("/e2e/")
-                        || test_path.contains(".cy.")
-                        || test_node.is_some_and(|n| {
-                            n.parsed.markers.iter().any(|m| m == "cypress")
-                                || n.parsed.module_markers.iter().any(|m| m == "e2e")
-                        });
-                    dynamic_fe_config_dirs.iter().any(|(cfg_dir, cfg_prefix, scope)| {
-                        let scope_matches = match scope {
-                            FeConfigScope::AllFrontend => true,
-                            FeConfigScope::PlaywrightE2eOnly => is_pw_test,
-                            FeConfigScope::CypressE2eOnly => is_cy_test,
-                        };
-                        scope_matches
-                            && (cfg_dir.is_empty()
-                                || test_path.starts_with(cfg_prefix.as_str())
-                                || matches!(cfg_dir.as_str(), "config" | "configs" | ".config")
-                                || cfg_dir.ends_with("/config")
-                                || cfg_dir.ends_with("/configs"))
-                    })
-                };
-            if has_untrackable_dep || has_untrackable_cargo || has_untrackable_cfg {
+                    if matches {
+                        cfg_reasons.push(format!("{cargo_path}:untrackable_cargo_toml"));
+                    }
+                }
+            }
+            if !dynamic_fe_config_dirs.is_empty() && is_frontend_source_path(test_path) {
+                let test_node = self.files.get(test_path);
+                let is_pw_test = test_path.contains("/e2e/")
+                    || test_path.starts_with("e2e/")
+                    || test_path.contains("/playwright/")
+                    || test_path.contains(".spec.")
+                    || test_node.is_some_and(|n| {
+                        n.parsed.markers.iter().any(|m| m == "playwright")
+                            || n.parsed.module_markers.iter().any(|m| m == "e2e")
+                    });
+                let is_cy_test = test_path.contains("/cypress/")
+                    || test_path.starts_with("cypress/")
+                    || test_path.contains("/e2e/")
+                    || test_path.contains(".cy.")
+                    || test_node.is_some_and(|n| {
+                        n.parsed.markers.iter().any(|m| m == "cypress")
+                            || n.parsed.module_markers.iter().any(|m| m == "e2e")
+                    });
+                for (cfg_path, cfg_dir, cfg_prefix, scope) in &dynamic_fe_config_dirs {
+                    let scope_matches = match scope {
+                        FeConfigScope::AllFrontend => true,
+                        FeConfigScope::PlaywrightE2eOnly => is_pw_test,
+                        FeConfigScope::CypressE2eOnly => is_cy_test,
+                    };
+                    if scope_matches
+                        && (cfg_dir.is_empty()
+                            || test_path.starts_with(cfg_prefix.as_str())
+                            || matches!(cfg_dir.as_str(), "config" | "configs" | ".config")
+                            || cfg_dir.ends_with("/config")
+                            || cfg_dir.ends_with("/configs"))
+                    {
+                        cfg_reasons.push(format!("{cfg_path}:dynamic_fe_config"));
+                    }
+                }
+            }
+            let has_untrackable_cfg_or_cargo = !cfg_reasons.is_empty();
+            if has_untrackable_dep || has_untrackable_cfg_or_cargo {
                 self.untrackable_tests.insert(test_path.clone());
+                if has_untrackable_cfg_or_cargo {
+                    cfg_reasons.sort();
+                    cfg_reasons.dedup();
+                    self.untrackable_config_reasons_by_test
+                        .insert(test_path.clone(), cfg_reasons);
+                }
             }
         }
     }

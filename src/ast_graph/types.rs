@@ -170,6 +170,9 @@ pub struct DependencyGraph {
     /// (e.g. computed `import(expr)` or untracked data_ref), so cache reuse is disabled ONLY for
     /// those affected tests rather than globally across unrelated workspace tests.
     pub untrackable_tests: BTreeSet<String>,
+    /// Governing dynamic/untrackable config reasons per untrackable test file (recomputed on
+    /// `refresh_untrackable_tests` so diagnostics attribute root config files directly).
+    pub untrackable_config_reasons_by_test: BTreeMap<String, Vec<String>>,
     /// Set to `true` when initial workspace inventory skipped more oversized eligible files than
     /// could be tracked individually in `unreadable_inventory_files`.
     pub skipped_oversized_inventory: bool,

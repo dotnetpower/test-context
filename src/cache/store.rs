@@ -334,7 +334,12 @@ impl RootCache {
         if record.outcome == TestOutcome::Skipped || record.skipped > 0 {
             return;
         }
-        truncate_utf8(&mut record.output_snippet, 8 * 1024);
+        let snippet_cap = if record.outcome.is_green() {
+            1024
+        } else {
+            8 * 1024
+        };
+        truncate_utf8(&mut record.output_snippet, snippet_cap);
         record.failed_nodeids.truncate(10_000);
         // Skip sorting/deduping when already strictly sorted (common on WAL replay / canonical inserts).
         let already_strictly_sorted = record

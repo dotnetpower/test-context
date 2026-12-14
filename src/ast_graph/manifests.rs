@@ -781,9 +781,10 @@ pub(super) fn parse_manifest_metadata(text: &str, file_name: &str) -> ParsedPyth
         // inline `defineConfig({ base: `https://example/`, root: './client' })`, quoted property
         // keys (`'root' : './client'`), and spread configs (`{ ...shared }`) parse accurately.
         let cleaned_cfg = strip_js_comments_preserving_newlines(text);
-        if cleaned_cfg.contains("...") {
-            // Spread object in Vite config (`defineConfig({ ...shared })`) can supply arbitrary
-            // `alias`, `root`, or `envDir` from another module -> fail closed for affected FE tests.
+        if vite_config_spread::has_unsafe_vite_config_spread(&cleaned_cfg) {
+            // Unsafe spread in Vite/Vitest/Jest config (`defineConfig({ ...shared })`,
+            // `resolve: { alias: { ...extra } }`, etc.) can supply arbitrary `alias`, `root`,
+            // or `envDir` -> fail closed for affected FE tests.
             parsed.defined_symbols.push("fe_dynamic_import".to_string());
         }
         // Extract property value at a specific object nesting depth (e.g. `top_level_only = true`

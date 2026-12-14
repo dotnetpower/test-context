@@ -18,8 +18,22 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
         defined_symbols.insert("fe_dynamic_import".to_string());
     }
 
+    let safe_create_require_imports =
+        static_create_require::extract_safe_static_create_require_imports(&tokens);
+    let skip_create_require_taint = safe_create_require_imports.is_some();
+    if let Some(ref specs) = safe_create_require_imports {
+        for spec in specs {
+            imports.insert(ImportSpec {
+                level: 0,
+                module: spec.clone(),
+                symbols: Vec::new(),
+            });
+        }
+    }
+
     for (idx, tok) in tokens.iter().enumerate() {
-        if let JsToken::Ident(id) = tok
+        if !skip_create_require_taint
+            && let JsToken::Ident(id) = tok
             && id == "createRequire"
         {
             // Node.js `createRequire(...)` creates an arbitrarily-named `require` function
@@ -29,11 +43,12 @@ pub fn parse_frontend_source(source: &str) -> ParsedPythonFile {
             defined_symbols.insert("fe_dynamic_env".to_string());
         }
         if let JsToken::StringLit(lit) = tok {
-            if lit.trim() == "createRequire" {
+            if !skip_create_require_taint && lit.trim() == "createRequire" {
                 defined_symbols.insert("fe_dynamic_import".to_string());
                 defined_symbols.insert("fe_dynamic_env".to_string());
             }
-            if matches!(lit.trim(), "module" | "node:module")
+            if !skip_create_require_taint
+                && matches!(lit.trim(), "module" | "node:module")
                 && ((idx > 0
                     && matches!(
                         tokens.get(idx - 1),

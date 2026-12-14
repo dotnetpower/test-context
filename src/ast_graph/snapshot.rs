@@ -1,7 +1,7 @@
 //! Layer: L6 | Domain: auto_healed
 use super::*;
 
-pub(crate) const AST_SNAPSHOT_SCHEMA: u32 = 184;
+pub(crate) const AST_SNAPSHOT_SCHEMA: u32 = 185;
 pub(super) const MAX_AST_SNAPSHOT_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
